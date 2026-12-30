@@ -593,33 +593,70 @@ export function createFolioMcpServer(engine: FolioEngine, principal: AuthPrincip
       async (args) => {
         try {
           if (args.updates && args.updates.length > 0) {
+            const seenIds = new Set<string>();
+            for (const u of args.updates) {
+              if (seenIds.has(u.itemId)) {
+                return jsonToolResult(
+                  {
+                    ok: false,
+                    error: {
+                      code: 2,
+                      type: 'validation_error',
+                      message: `Duplicate itemId '${u.itemId}' inside batch updates.`,
+                      recoverable: true,
+                    },
+                  },
+                  true
+                );
+              }
+              seenIds.add(u.itemId);
+            }
             let sharedRunId: string | undefined;
             const results: Array<Record<string, unknown>> = [];
-            for (const u of args.updates) {
-              const res = await engine.updateItem(principal, u.itemId, {
-                ...u,
-                runId: sharedRunId,
-                reason: args.reason,
-              });
-              if (res.mode === 'proposed') {
-                sharedRunId = sharedRunId ?? res.proposal.runId;
-                results.push({
-                  itemId: u.itemId,
-                  mode: 'proposed',
-                  proposalId: res.proposal.id,
-                  serverDiffSummary: res.proposal.serverDiffSummary,
+            try {
+              for (const u of args.updates) {
+                const res = await engine.updateItem(principal, u.itemId, {
+                  ...u,
+                  runId: sharedRunId,
+                  reason: args.reason,
                 });
-              } else {
-                sharedRunId = sharedRunId ?? res.runId;
-                results.push({
-                  itemId: res.item.id,
-                  mode: 'applied',
-                  status: res.item.status,
-                  horizon: res.item.horizon,
-                  listSlug: res.item.listSlug,
-                  etag: res.item.etag,
-                });
+                if (res.mode === 'proposed') {
+                  sharedRunId = sharedRunId ?? res.proposal.runId;
+                  results.push({
+                    itemId: u.itemId,
+                    mode: 'proposed',
+                    proposalId: res.proposal.id,
+                    serverDiffSummary: res.proposal.serverDiffSummary,
+                  });
+                } else {
+                  sharedRunId = sharedRunId ?? res.runId;
+                  results.push({
+                    itemId: res.item.id,
+                    mode: 'applied',
+                    status: res.item.status,
+                    horizon: res.item.horizon,
+                    listSlug: res.item.listSlug,
+                    etag: res.item.etag,
+                  });
+                }
               }
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : 'Batch update failed';
+              return jsonToolResult(
+                {
+                  ok: false,
+                  runId: sharedRunId,
+                  appliedBeforeError: results.length,
+                  results,
+                  error: {
+                    code: err instanceof FolioError ? err.code : 1,
+                    type: err instanceof FolioError ? err.type : 'internal_error',
+                    message: errMsg,
+                    recoverable: true,
+                  },
+                },
+                true
+              );
             }
             return jsonToolResult({
               ok: true,

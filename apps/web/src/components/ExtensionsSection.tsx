@@ -369,7 +369,7 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
             )}
 
             <div className="forge-fields" style={{ marginTop: 12 }}>
-              <label className="meta-field" style={{ gridColumn: 'span 2' }}>
+              <label className="meta-field forge-field-span2">
                 <span className="meta-label">
                   覆盖 API Key（可选，留空直接使用服务端密钥；填入后 AES-256-GCM 加密保存）
                 </span>
@@ -483,7 +483,7 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
             <input
               type="text"
               className="meta-input mono"
-              placeholder="粘贴 Fish Audio reference_id 或兼容 voice 名"
+              placeholder="Fish Audio reference_id 或 voice 名"
               value={newVoiceId}
               onChange={(e) => setNewVoiceId(e.target.value)}
             />

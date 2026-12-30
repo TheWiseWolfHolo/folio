@@ -240,7 +240,7 @@ interface AttachmentRow {
   created_at: string;
 }
 
-export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MiB per file cap
+export const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MiB cap (Worker-safe for AES-GCM binary encryption)
 
 const DAY_MS = 86_400_000;
 
@@ -800,8 +800,9 @@ export class FolioEngine {
     const existing = await this.db.get<ListRow>(`SELECT * FROM lists WHERE slug = ?1`, [cleanSlug]);
     if (existing) {
       if (!isOwner && existing.ai_hidden === 1) {
+        // Uniform conflict response so private custom list slugs are never revealed as an existence oracle
         throw new FolioError({
-          message: `Group '${cleanSlug}' is unavailable.`,
+          message: `Group '${cleanSlug}' already exists.`,
           type: 'conflict',
           httpStatus: 409,
           exitCode: 5,
@@ -834,11 +835,23 @@ export class FolioEngine {
     const pinned = Boolean(input.pinned);
     const authoredBy: 'human' | 'agent' = isOwner ? 'human' : 'agent';
 
-    await this.db.run(
-      `INSERT INTO lists (id, slug, name, icon, tone, kind, description, is_starter, pinned, ai_hidden, archived_at, authored_by, sort_rank, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, NULL, ?10, ?11, ?12, ?13)`,
-      [id, cleanSlug, input.name.trim(), icon, tone, kind, description, pinned ? 1 : 0, input.aiHidden ? 1 : 0, authoredBy, rank, now, now]
-    );
+    try {
+      await this.db.run(
+        `INSERT INTO lists (id, slug, name, icon, tone, kind, description, is_starter, pinned, ai_hidden, archived_at, authored_by, sort_rank, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, NULL, ?10, ?11, ?12, ?13)`,
+        [id, cleanSlug, input.name.trim(), icon, tone, kind, description, pinned ? 1 : 0, input.aiHidden ? 1 : 0, authoredBy, rank, now, now]
+      );
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        throw new FolioError({
+          message: `Group '${cleanSlug}' already exists.`,
+          type: 'conflict',
+          httpStatus: 409,
+          exitCode: 5,
+        });
+      }
+      throw err;
+    }
     await this.recordAuditAndBumpRev({
       principal,
       runId,
@@ -909,6 +922,14 @@ export class FolioEngine {
     }
 
     const isSystemAnchor = row.slug === 'inbox' || row.slug === 'private' || row.kind === 'system';
+    if (isSystemAnchor && !isOwner) {
+      throw new FolioError({
+        message: `System group '${row.slug}' can only be edited by the owner.`,
+        type: 'human_only_action',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
     if (isSystemAnchor && input.archived === true) {
       throw new FolioError({
         message: `System group '${row.slug}' cannot be archived.`,
@@ -1022,9 +1043,17 @@ export class FolioEngine {
     rawInput: unknown
   ): Promise<{ sourceSlug: string; targetSlug: string; movedCount: number; archivedSource: boolean; runId: string }> {
     const isOwner = isOwnerPrincipal(principal);
-    await this.assertCanManageLists(principal);
     if (!isOwner) {
+      assertScope(principal, 'lists:manage');
       assertScope(principal, 'tasks:organize');
+      assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read']);
+      if (principal.writeMode === 'read_only') {
+        throw new FolioError({ message: 'Read-only tokens cannot merge lists.', type: 'read_only_token', httpStatus: 403, exitCode: 4 });
+      }
+      this.assertNotProposeOnly(principal, 'lists:manage');
+      if (principal.allowedLists.size > 0) {
+        throw new FolioError({ message: 'List-restricted tokens cannot merge workspace groups.', type: 'list_scope_restricted', httpStatus: 403, exitCode: 4 });
+      }
     }
     const input = MergeListInputSchema.parse(rawInput);
 
@@ -1068,6 +1097,22 @@ export class FolioEngine {
       });
     }
 
+    // Never silently strand owner's private items inside a newly archived source group
+    if (!isOwner && shouldArchiveSource) {
+      const privInSource = await this.db.get<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM items WHERE list_slug = ?1 AND visibility = 'private' AND status NOT IN ('done','wont_do','archived')`,
+        [sourceRow.slug]
+      );
+      if (Number(privInSource?.cnt ?? 0) > 0) {
+        throw new FolioError({
+          message: `Group '${sourceRow.slug}' contains protected items and cannot be archived by an Agent; pass archiveSource: false to move standard items only.`,
+          type: 'private_vault_restricted',
+          httpStatus: 403,
+          exitCode: 4,
+        });
+      }
+    }
+
     const runId = input.runId ?? prefixedId('run');
     await this.assertRunIdOwnership(principal, runId);
 
@@ -1078,8 +1123,8 @@ export class FolioEngine {
       [sourceRow.slug]
     );
 
-    if (!isOwner && candidateRows.length > 0) {
-      await enforceAgentWriteGuard(this.db, principal, candidateRows.length);
+    if (!isOwner) {
+      await enforceAgentWriteGuard(this.db, principal, Math.max(1, candidateRows.length + (shouldArchiveSource ? 1 : 0)));
     }
 
     let movedCount = 0;
@@ -2270,6 +2315,33 @@ export class FolioEngine {
           // ignore malformed legacy JSON
         }
       }
+      // Re-encrypt any plaintext attachments linked to this item when moving standard -> private!
+      const plainAtts = await this.db.all<AttachmentRow>(
+        `SELECT * FROM attachments WHERE item_id = ?1 AND encrypted = 0`,
+        [current.id]
+      );
+      for (const att of plainAtts) {
+        const oldKey = att.storage_key;
+        const newKey = `attachments/${att.id}.enc`;
+        if (this.archive.backendName !== 'none') {
+          const rawBytes = await this.archive.get(oldKey);
+          if (rawBytes) {
+            const encBlob = await encryptBinaryBlob(this.encryptionKey!, rawBytes, `attachment:${att.id}`);
+            await this.archive.put(newKey, encBlob, { contentType: 'application/octet-stream' });
+            if (oldKey !== newKey) {
+              await this.archive.delete(oldKey).catch(() => {});
+            }
+          }
+        }
+        const encFn = await this.maybeEncrypt(att.filename, `attachment:${att.id}:filename`, true);
+        const encTr = att.transcript
+          ? await this.maybeEncrypt(att.transcript, `attachment:${att.id}:transcript`, true)
+          : { value: null };
+        stmts.push({
+          sql: `UPDATE attachments SET visibility = 'private', encrypted = 1, storage_key = ?1, filename = ?2, transcript = ?3 WHERE id = ?4`,
+          params: [newKey, encFn.value, encTr.value, att.id],
+        });
+      }
     }
 
     if (stmts.length > 0) {
@@ -3071,10 +3143,21 @@ export class FolioEngine {
       } else if (evt.entity_type === 'list' && evt.op === 'list.create') {
         const row = await this.db.get<ListRow>(`SELECT * FROM lists WHERE id = ?1`, [evt.entity_id]);
         if (!row) continue;
-        if (!isOwner && row.ai_hidden === 1) continue;
+        if (!isOwner && (!principal.scopes.has('lists:manage') || principal.allowedLists.size > 0 || row.ai_hidden === 1)) {
+          skippedConflicts.push({ entityId: evt.entity_id, reason: 'Token lacks permission to revert group creation; preserved safely.' });
+          continue;
+        }
         if (row.slug === 'inbox' || row.slug === 'private' || row.kind === 'system') continue;
         if (!isOwner && row.authored_by === 'human') {
           skippedConflicts.push({ entityId: evt.entity_id, reason: 'Human subsequently edited this group; preserved safely.' });
+          continue;
+        }
+        const liveItems = await this.db.get<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt FROM items WHERE list_slug = ?1 AND status NOT IN ('done','wont_do','archived')`,
+          [row.slug]
+        );
+        if (Number(liveItems?.cnt ?? 0) > 0) {
+          skippedConflicts.push({ entityId: evt.entity_id, reason: 'Group still contains active items; preserved safely.' });
           continue;
         }
         await this.db.run(`UPDATE lists SET archived_at = ?1, updated_at = ?1 WHERE id = ?2`, [now, row.id]);
@@ -3082,7 +3165,10 @@ export class FolioEngine {
       } else if (evt.entity_type === 'list' && evt.op === 'list.update' && before) {
         const row = await this.db.get<ListRow>(`SELECT * FROM lists WHERE id = ?1`, [evt.entity_id]);
         if (!row) continue;
-        if (!isOwner && row.ai_hidden === 1) continue;
+        if (!isOwner && (!principal.scopes.has('lists:manage') || principal.allowedLists.size > 0 || row.ai_hidden === 1)) {
+          skippedConflicts.push({ entityId: evt.entity_id, reason: 'Token lacks permission to revert group update; preserved safely.' });
+          continue;
+        }
         let conflictField: string | null = null;
         if (after.name !== undefined && after.name !== '[private]' && row.name !== after.name) conflictField = 'name';
         else if (after.icon !== undefined && row.icon !== after.icon) conflictField = 'icon';
@@ -3548,7 +3634,12 @@ export class FolioEngine {
   ): Promise<AttachmentRecord> {
     const isOwner = isOwnerPrincipal(principal);
     if (!isOwner) {
-      assertScope(principal, 'capture:append');
+      if (input.itemId) {
+        assertScope(principal, 'tasks:annotate');
+        this.assertNotProposeOnly(principal, 'attachment:create');
+      } else {
+        assertScope(principal, 'capture:append');
+      }
       await enforceAgentWriteGuard(this.db, principal, 1);
     }
     if (this.archive.backendName === 'none') {
@@ -3591,7 +3682,7 @@ export class FolioEngine {
     }
     this.assertPrivateEncryptionAvailable(resolvedVisibility);
 
-    const safeMime = (input.mimeType || 'application/octet-stream').trim().toLowerCase().slice(0, 120);
+    const safeMime = (input.mimeType || 'application/octet-stream').split(';')[0]!.replace(/[\r\n]+/g, '').trim().toLowerCase().slice(0, 100) || 'application/octet-stream';
     const kind: AttachmentKind = safeMime.startsWith('image/')
       ? 'image'
       : safeMime.startsWith('audio/')
@@ -3613,54 +3704,92 @@ export class FolioEngine {
       contentType: isPrivate ? 'application/octet-stream' : safeMime,
     });
 
-    const encFilename = await this.maybeEncrypt(cleanFilename, `attachment:${id}:filename`, isPrivate);
-    const encTranscript = input.transcript?.trim()
-      ? await this.maybeEncrypt(input.transcript.trim().slice(0, 20000), `attachment:${id}:transcript`, isPrivate)
-      : { value: null };
+    try {
+      const encFilename = await this.maybeEncrypt(cleanFilename, `attachment:${id}:filename`, isPrivate);
+      const encTranscript = input.transcript?.trim()
+        ? await this.maybeEncrypt(input.transcript.trim().slice(0, 20000), `attachment:${id}:transcript`, isPrivate)
+        : { value: null };
 
-    await this.db.run(
-      `INSERT INTO attachments (
-        id, capture_id, item_id, filename, mime_type, kind, size_bytes, sha256, storage_key,
-        visibility, encrypted, duration_ms, transcript, actor_id, created_at
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
-      [
-        id,
-        input.captureId ?? null,
-        input.itemId ?? null,
-        encFilename.value,
-        safeMime,
-        kind,
-        input.bytes.byteLength,
-        digest,
-        storageKey,
-        resolvedVisibility,
-        isPrivate ? 1 : 0,
-        input.durationMs != null && Number.isFinite(input.durationMs) ? Math.max(0, Math.round(input.durationMs)) : null,
-        encTranscript.value,
-        principal.actorId,
-        now,
-      ]
-    );
+      await this.db.run(
+        `INSERT INTO attachments (
+          id, capture_id, item_id, filename, mime_type, kind, size_bytes, sha256, storage_key,
+          visibility, encrypted, duration_ms, transcript, actor_id, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
+        [
+          id,
+          input.captureId ?? null,
+          input.itemId ?? null,
+          encFilename.value,
+          safeMime,
+          kind,
+          input.bytes.byteLength,
+          digest,
+          storageKey,
+          resolvedVisibility,
+          isPrivate ? 1 : 0,
+          input.durationMs != null && Number.isFinite(input.durationMs) ? Math.max(0, Math.round(input.durationMs)) : null,
+          encTranscript.value,
+          principal.actorId,
+          now,
+        ]
+      );
 
-    await this.recordAuditAndBumpRev({
-      principal,
-      entityType: input.itemId ? 'item' : 'capture',
-      entityId: input.itemId ?? input.captureId ?? id,
-      op: 'attachment.create',
-      before: null,
-      after: {
-        attachmentId: id,
-        kind,
-        sizeBytes: input.bytes.byteLength,
-        visibility: resolvedVisibility,
-        itemId: input.itemId ?? null,
-        captureId: input.captureId ?? null,
-      },
-      summary: isPrivate ? 'Uploaded encrypted attachment' : `Uploaded ${kind} attachment (${cleanFilename})`,
-    });
+      await this.recordAuditAndBumpRev({
+        principal,
+        entityType: input.itemId ? 'item' : 'capture',
+        entityId: input.itemId ?? input.captureId ?? id,
+        op: 'attachment.create',
+        before: null,
+        after: {
+          attachmentId: id,
+          kind,
+          sizeBytes: input.bytes.byteLength,
+          visibility: resolvedVisibility,
+          itemId: input.itemId ?? null,
+          captureId: input.captureId ?? null,
+        },
+        summary: isPrivate ? 'Uploaded encrypted attachment' : `Uploaded ${kind} attachment (${cleanFilename})`,
+      });
+    } catch (err) {
+      await this.archive.delete(storageKey).catch(() => {});
+      throw err;
+    }
 
     const row = await this.db.get<AttachmentRow>(`SELECT * FROM attachments WHERE id = ?1`, [id]);
     return this.hydrateAttachment(row!);
+  }
+
+  private async isAttachmentVisibleToNonOwner(
+    principal: AuthPrincipal,
+    row: AttachmentRow,
+    hiddenLists: Set<string>
+  ): Promise<boolean> {
+    if (row.visibility === 'private' || row.encrypted === 1) return false;
+    const canReadItems =
+      principal.scopes.has('tasks:read') || principal.scopes.has('inbox:read') || principal.scopes.has('vault:read');
+    const canReadCaptures = principal.scopes.has('capture:read');
+
+    if (row.item_id) {
+      if (!canReadItems) return false;
+      const item = await this.db.get<{ visibility: string; list_slug: string }>(
+        `SELECT visibility, list_slug FROM items WHERE id = ?1`,
+        [row.item_id]
+      );
+      if (!item || item.visibility === 'private' || hiddenLists.has(item.list_slug)) return false;
+      if (principal.allowedLists.size > 0 && !principal.allowedLists.has(item.list_slug)) return false;
+    }
+    if (row.capture_id) {
+      if (!canReadCaptures) return false;
+      const cap = await this.db.get<{ visibility: string }>(
+        `SELECT visibility FROM raw_captures WHERE id = ?1`,
+        [row.capture_id]
+      );
+      if (!cap || cap.visibility === 'private') return false;
+    }
+    if (!row.item_id && !row.capture_id && !canReadCaptures) {
+      return false;
+    }
+    return true;
   }
 
   async listAttachments(
@@ -3673,7 +3802,7 @@ export class FolioEngine {
     const params: SqlParam[] = [];
     let p = 1;
     if (!isOwner) {
-      where.push(`visibility = 'standard'`);
+      where.push(`visibility = 'standard' AND encrypted = 0`);
     }
     if (filter.itemId) {
       where.push(`item_id = ?${p++}`);
@@ -3686,7 +3815,17 @@ export class FolioEngine {
     const limit = sanitizeLimit(filter.limit, 100, 300);
     const sql = `SELECT * FROM attachments ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT ${limit}`;
     const rows = await this.db.all<AttachmentRow>(sql, params);
-    return Promise.all(rows.map((r) => this.hydrateAttachment(r)));
+    if (isOwner) {
+      return Promise.all(rows.map((r) => this.hydrateAttachment(r)));
+    }
+    const hiddenLists = await this.getHiddenListSlugs();
+    const visible: AttachmentRow[] = [];
+    for (const r of rows) {
+      if (await this.isAttachmentVisibleToNonOwner(principal, r, hiddenLists)) {
+        visible.push(r);
+      }
+    }
+    return Promise.all(visible.map((r) => this.hydrateAttachment(r)));
   }
 
   async getAttachmentBlob(
@@ -3696,8 +3835,14 @@ export class FolioEngine {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read']);
     const isOwner = isOwnerPrincipal(principal);
     const row = await this.db.get<AttachmentRow>(`SELECT * FROM attachments WHERE id = ?1`, [attachmentId]);
-    if (!row || (!isOwner && row.visibility === 'private')) {
+    if (!row) {
       throw new FolioError({ message: 'Attachment not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (!isOwner) {
+      const hiddenLists = await this.getHiddenListSlugs();
+      if (!(await this.isAttachmentVisibleToNonOwner(principal, row, hiddenLists))) {
+        throw new FolioError({ message: 'Attachment not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+      }
     }
     const record = await this.hydrateAttachment(row);
     const rawBytes = await this.archive.get(row.storage_key);
@@ -3725,7 +3870,9 @@ export class FolioEngine {
     if (!row) {
       throw new FolioError({ message: 'Attachment not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
     }
-    await this.archive.delete(row.storage_key).catch(() => {});
+    if (this.archive.backendName !== 'none') {
+      await this.archive.delete(row.storage_key);
+    }
     await this.db.run(`DELETE FROM attachments WHERE id = ?1`, [attachmentId]);
     await this.recordAuditAndBumpRev({
       principal,
@@ -3811,8 +3958,19 @@ export class FolioEngine {
       }
     }
     if (input.customHttp?.url && input.customHttp.url.trim()) {
+      const rawCustomUrl = input.customHttp.url.trim();
+      const authEnd = rawCustomUrl.indexOf('/', rawCustomUrl.indexOf('://') + 3);
+      const authPart = authEnd === -1 ? rawCustomUrl : rawCustomUrl.slice(0, authEnd);
+      if (/\{\{/.test(authPart)) {
+        throw new FolioError({
+          message: '自定义 HTTP 模板不允许在协议或域名部分使用占位符。',
+          type: 'validation_error',
+          httpStatus: 400,
+          exitCode: 2,
+        });
+      }
       try {
-        assertSafeUpstreamUrl(input.customHttp.url.trim().replace(/\{\{[^}]+\}\}/g, 'x'));
+        assertSafeUpstreamUrl(rawCustomUrl.replace(/\{\{[^}]+\}\}/g, 'x'));
       } catch (err) {
         throw new FolioError({
           message: err instanceof Error ? err.message : 'Invalid custom HTTP URL',

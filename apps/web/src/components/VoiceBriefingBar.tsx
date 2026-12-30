@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, Pause, Play, RefreshCw, Settings2, Volume2, X } from 'lucide-react';
+import { ChevronDown, Loader2, Pause, Play, RefreshCw, Settings2, Volume2, X } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatDurationMs, speakWithBrowserSpeech, stopBrowserSpeech } from '../lib/media';
 import type { BriefingMode, ExtensionsConfigView } from '../lib/types';
@@ -268,6 +268,21 @@ export function VoiceBriefingBar({ open, onClose, onOpenSettings, onError, onNot
               audio.currentTime = (ratio * durationMs) / 1000;
               setProgressMs(ratio * durationMs);
             }}
+            onKeyDown={(e) => {
+              const audio = audioRef.current;
+              if (!audio || !durationMs) return;
+              const durSec = durationMs / 1000;
+              let nextSec: number | null = null;
+              if (e.key === 'ArrowRight') nextSec = Math.min(durSec, audio.currentTime + 5);
+              else if (e.key === 'ArrowLeft') nextSec = Math.max(0, audio.currentTime - 5);
+              else if (e.key === 'Home') nextSec = 0;
+              else if (e.key === 'End') nextSec = durSec;
+              if (nextSec !== null) {
+                e.preventDefault();
+                audio.currentTime = nextSec;
+                setProgressMs(nextSec * 1000);
+              }
+            }}
           >
             <div className="voice-track-fill" style={{ width: `${pct}%` }} />
           </div>
@@ -289,21 +304,24 @@ export function VoiceBriefingBar({ open, onClose, onOpenSettings, onError, onNot
 
         <div className="voice-bar-selectors">
           {extCfg && extCfg.voicePresets.length > 0 && extCfg.ttsDriver !== 'browser' && (
-            <select
-              className="voice-mini-select"
-              aria-label="选择播报音色"
-              value={voicePresetId}
-              onChange={(e) => {
-                setVoicePresetId(e.target.value);
-                stopPlayback();
-              }}
-            >
-              {extCfg.voicePresets.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.name}
-                </option>
-              ))}
-            </select>
+            <span className="folio-select-wrap">
+              <select
+                className="voice-mini-select"
+                aria-label="选择播报音色"
+                value={voicePresetId}
+                onChange={(e) => {
+                  setVoicePresetId(e.target.value);
+                  stopPlayback();
+                }}
+              >
+                {extCfg.voicePresets.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown size={12} strokeWidth={1.8} className="folio-select-chevron" aria-hidden="true" />
+            </span>
           )}
           <button
             type="button"
@@ -316,7 +334,7 @@ export function VoiceBriefingBar({ open, onClose, onOpenSettings, onError, onNot
               stopPlayback();
             }}
           >
-            {speed.toFixed(speed === 1 ? 1 : 2).replace(/0$/, '')}×
+            {speed === 1 ? '1.0' : String(speed)}×
           </button>
           <button
             type="button"

@@ -4122,8 +4122,8 @@ select:focus-visible,
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    flex-wrap: nowrap;
+    gap: 8px 10px;
+    flex-wrap: wrap;
   }
 
   .composer-footer-left > .bare-mode-switcher,
@@ -4177,10 +4177,10 @@ select:focus-visible,
 }
 
 .vault-list-btn[data-quiet='true'] {
-  opacity: 0.68;
+  color: var(--faint);
 }
 .vault-list-btn[data-quiet='true']:hover {
-  opacity: 1;
+  color: var(--ink);
 }
 
 .vault-list-actions {
@@ -4513,6 +4513,63 @@ select:focus-visible,
    VOICE BRIEFING BAR, R2 ATTACHMENTS & EXTENSIONS STUDIO
    ========================================================================== */
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.forge-fields {
+  align-items: end;
+}
+
+.forge-field-span2 {
+  grid-column: span 2;
+}
+
+@media (max-width: 959px) {
+  .forge-field-span2 {
+    grid-column: auto;
+  }
+}
+
+.folio-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.folio-select-wrap > select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 26px;
+  cursor: pointer;
+}
+
+.folio-select-wrap > .folio-select-chevron {
+  position: absolute;
+  right: 7px;
+  pointer-events: none;
+  color: var(--muted);
+}
+
+.prop-select-with-glyph {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 8px;
+}
+
+.prop-select-with-glyph .prop-select {
+  padding-left: 0;
+}
+
 .voice-masthead-btn {
   display: inline-flex;
   align-items: center;
@@ -4532,7 +4589,8 @@ select:focus-visible,
   background: var(--signal-soft);
 }
 
-.voice-briefing-bar {
+.liquid-surface.voice-briefing-bar {
+  --glass-r: var(--r-lg);
   margin: 14px 0 20px;
   padding: 14px 16px;
   border-radius: var(--r-lg);
@@ -4686,9 +4744,11 @@ select:focus-visible,
 }
 
 .voice-mini-select {
+  appearance: none;
+  -webkit-appearance: none;
   height: 28px;
-  max-width: 148px;
-  padding: 0 8px;
+  max-width: 158px;
+  padding: 0 24px 0 9px;
   border-radius: var(--r-xs);
   border: 1px solid var(--line);
   background: var(--surface);
@@ -4825,6 +4885,12 @@ select:focus-visible,
   gap: 7px;
   font-size: 12.5px;
   color: var(--ink-2);
+  min-width: 0;
+}
+
+.att-audio-meta > svg,
+.att-file-row > svg {
+  flex-shrink: 0;
 }
 
 .att-file-row {
@@ -4834,7 +4900,13 @@ select:focus-visible,
   background: var(--surface);
 }
 
+.att-file-row .ghost-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .att-filename {
+  flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4847,10 +4919,44 @@ select:focus-visible,
   flex-shrink: 0;
 }
 
-.att-audio-player {
-  width: 100%;
-  height: 32px;
-  margin-top: 7px;
+.att-custom-audio {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 8px;
+}
+
+.att-audio-play-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--canvas);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background var(--dur-micro), border-color var(--dur-micro);
+}
+.att-audio-play-btn:hover {
+  border-color: var(--signal-line);
+  background: var(--signal-soft);
+}
+
+.att-audio-track {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.att-audio-fill {
+  height: 100%;
+  background: var(--signal);
+  border-radius: 999px;
 }
 
 .att-transcript {
@@ -5019,7 +5125,7 @@ select:focus-visible,
 .voice-add-form {
   display: grid;
   grid-template-columns: 1fr 1.35fr 1fr auto;
-  gap: 8px;
+  gap: 12px;
   margin-top: 12px;
   align-items: center;
 }

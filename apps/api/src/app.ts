@@ -3,6 +3,7 @@ import {
   assertAnyReadScope,
   assertHumanOnly,
   assertRealtimeOwner,
+  assertScope,
   authenticateBearerToken,
   buildSpokenBriefingScript,
   createCapabilityToken,
@@ -12,6 +13,8 @@ import {
   isOwnerPrincipal,
   listCapabilityTokens,
   listTtsDrivers,
+  MAX_ATTACHMENT_BYTES,
+  normalizeSafeAudioMime,
   OWNER_PRINCIPAL,
   revokeCapabilityToken,
   signSessionCookie,
@@ -170,7 +173,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     if (c.res.status === 101) return;
     c.header(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'"
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'"
     );
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-Frame-Options', 'DENY');
@@ -907,16 +910,51 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
 
   app.post('/api/v1/attachments', async (c) => {
     const principal = await resolvePrincipal(c);
-    const form = await c.req.formData();
+    // Pre-authz & pre-buffer Content-Length guard (prevents OOM DoS by read-only or unauthorized callers)
+    if (!isOwnerPrincipal(principal!)) {
+      if (principal!.writeMode === 'read_only') {
+        throw new FolioError({ message: 'Read-only tokens cannot upload attachments.', type: 'read_only_token', httpStatus: 403, exitCode: 4 });
+      }
+      if (!principal!.scopes.has('capture:append') && !principal!.scopes.has('tasks:annotate')) {
+        assertScope(principal!, 'capture:append');
+      }
+    }
+    const contentLenHeader = c.req.header('content-length');
+    if (contentLenHeader) {
+      const declared = Number(contentLenHeader);
+      if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES + 1_048_576) {
+        throw new FolioError({
+          message: `单个附件不能超过 ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB。`,
+          type: 'validation_error',
+          httpStatus: 413,
+          exitCode: 2,
+        });
+      }
+    }
+    let form: FormData;
+    try {
+      form = await c.req.formData();
+    } catch {
+      throw new FolioError({ message: '请使用 multipart/form-data 上传附件。', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
     const fileField = form.get('file');
     if (!fileField || typeof fileField === 'string') {
       throw new FolioError({ message: 'Missing multipart `file` field.', type: 'validation_error', httpStatus: 400, exitCode: 2 });
     }
     const blobLike = fileField as unknown as {
       arrayBuffer(): Promise<ArrayBuffer>;
+      size?: number;
       name?: string;
       type?: string;
     };
+    if (typeof blobLike.size === 'number' && blobLike.size > MAX_ATTACHMENT_BYTES) {
+      throw new FolioError({
+        message: `单个附件不能超过 ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB。`,
+        type: 'validation_error',
+        httpStatus: 413,
+        exitCode: 2,
+      });
+    }
     const bytes = new Uint8Array(await blobLike.arrayBuffer());
     const itemId = typeof form.get('itemId') === 'string' ? String(form.get('itemId')).trim() || null : null;
     const captureId = typeof form.get('captureId') === 'string' ? String(form.get('captureId')).trim() || null : null;
@@ -943,14 +981,17 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     const principal = await resolvePrincipal(c);
     const { record, bytes } = await engine.getAttachmentBlob(principal!, c.req.param('id'));
     const headers = new Headers();
-    const isSafeInline = SAFE_INLINE_MIMES.has(record.mimeType.split(';')[0]!.trim().toLowerCase());
-    headers.set('Content-Type', isSafeInline ? record.mimeType : 'application/octet-stream');
+    const baseMime = record.mimeType.split(';')[0]!.trim().toLowerCase();
+    const isSafeInline = SAFE_INLINE_MIMES.has(baseMime);
+    headers.set('Content-Type', isSafeInline ? baseMime : 'application/octet-stream');
     headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
     headers.set('Cache-Control', record.encrypted ? 'private, no-store' : 'private, max-age=3600');
-    const encodedName = encodeURIComponent(record.filename);
+    const asciiFallback = record.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_') || 'attachment';
+    const encodedName = encodeURIComponent(record.filename).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
     headers.set(
       'Content-Disposition',
-      `${isSafeInline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodedName}`
+      `${isSafeInline ? 'inline' : 'attachment'}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
     );
     headers.set('Content-Length', String(bytes.byteLength));
     return new Response(bytes as unknown as ConstructorParameters<typeof Response>[0], { status: 200, headers });
@@ -964,11 +1005,22 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
 
   // ==================== EXTENSIONS & SPEECH PROVIDER DRIVERS (OWNER-ONLY) ====================
 
-  const resolveDriverApiKeys = async (driverId: string, customKeyEnc: string | null): Promise<string[]> => {
+  const resolveDriverApiKeys = async (
+    driverId: string,
+    baseUrl: string,
+    customKeyEnc: string | null
+  ): Promise<string[]> => {
     const keys: string[] = [];
     const customPlain = await engine.decryptExtensionKey(customKeyEnc, 'tts');
     if (customPlain) keys.push(customPlain);
-    if (driverId === 'fish-audio' && deps.providerSecrets?.fishAudioKeys?.length) {
+    // Only send server-managed Fish Audio secrets to official api.fish.audio origin (prevents exfiltration via custom ttsBaseUrl)
+    let isOfficialFishOrigin = false;
+    try {
+      isOfficialFishOrigin = new URL(baseUrl || 'https://api.fish.audio').origin === 'https://api.fish.audio';
+    } catch {
+      isOfficialFishOrigin = false;
+    }
+    if (driverId === 'fish-audio' && isOfficialFishOrigin && deps.providerSecrets?.fishAudioKeys?.length) {
       for (const k of deps.providerSecrets.fishAudioKeys) {
         if (k && k.trim()) keys.push(k.trim());
       }
@@ -1009,7 +1061,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     if (!driver?.listVoices) {
       return c.json({ ok: true, supported: false, voices: [] });
     }
-    const apiKeys = await resolveDriverApiKeys(driverId, cfg.ttsApiKeyEnc);
+    const apiKeys = await resolveDriverApiKeys(driverId, cfg.ttsBaseUrl, cfg.ttsApiKeyEnc);
     const voices = await driver.listVoices({
       config: cfg,
       apiKeys,
@@ -1023,13 +1075,14 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
   app.post('/api/v1/speech/tts', async (c) => {
     const principal = await resolvePrincipal(c);
     assertHumanOnly(principal!, 'settings:admin');
-    const body = (await c.req.json().catch(() => ({}))) as {
-      mode?: BriefingMode;
-      text?: string;
-      voicePresetId?: string;
-      voiceId?: string;
-      model?: string;
-      speed?: number;
+    const rawBody = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = {
+      mode: typeof rawBody.mode === 'string' ? rawBody.mode : undefined,
+      text: typeof rawBody.text === 'string' ? rawBody.text : undefined,
+      voicePresetId: typeof rawBody.voicePresetId === 'string' ? rawBody.voicePresetId.slice(0, 64) : undefined,
+      voiceId: typeof rawBody.voiceId === 'string' ? rawBody.voiceId.replace(/[\r\n]+/g, '').slice(0, 160) : undefined,
+      model: typeof rawBody.model === 'string' ? rawBody.model.replace(/[\r\n]+/g, '').slice(0, 80) : undefined,
+      speed: typeof rawBody.speed === 'number' && Number.isFinite(rawBody.speed) ? rawBody.speed : undefined,
     };
     const cfg = await engine.getExtensionsConfig(principal!);
     const mode: BriefingMode =
@@ -1057,10 +1110,11 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
       spokenText = spokenText.slice(0, 1500);
     }
 
-    const preset =
-      cfg.voicePresets.find((p) => p.id === (body.voicePresetId || cfg.activeVoicePresetId)) ??
-      cfg.voicePresets[0];
     const resolvedDriverId = cfg.ttsDriver;
+    const matchingPresets = cfg.voicePresets.filter((p) => p.driver === resolvedDriverId);
+    const preset =
+      matchingPresets.find((p) => p.id === (body.voicePresetId || cfg.activeVoicePresetId)) ??
+      matchingPresets[0];
 
     if (resolvedDriverId === 'browser') {
       return c.json({ ok: true, fallback: 'browser', text: spokenText, usedDriver: 'browser', usedModel: 'system-speech' });
@@ -1071,7 +1125,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
       return c.json({ ok: true, fallback: 'browser', text: spokenText, usedDriver: 'browser', usedModel: 'system-speech' });
     }
 
-    const apiKeys = await resolveDriverApiKeys(resolvedDriverId, cfg.ttsApiKeyEnc);
+    const apiKeys = await resolveDriverApiKeys(resolvedDriverId, cfg.ttsBaseUrl, cfg.ttsApiKeyEnc);
     if (apiKeys.length === 0 && resolvedDriverId !== 'custom-http') {
       return c.json({
         ok: true,
@@ -1101,11 +1155,12 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     });
 
     const headers = new Headers();
-    headers.set('Content-Type', result.contentType);
-    headers.set('Cache-Control', 'private, max-age=300');
-    headers.set('X-Folio-Speech-Driver', result.usedDriver);
-    headers.set('X-Folio-Speech-Model', result.usedModel);
-    headers.set('X-Folio-Speech-Text', encodeURIComponent(spokenText));
+    headers.set('Content-Type', normalizeSafeAudioMime(result.contentType, 'audio/mpeg'));
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Cache-Control', 'private, no-store');
+    headers.set('X-Folio-Speech-Driver', result.usedDriver.replace(/[\r\n]+/g, ''));
+    headers.set('X-Folio-Speech-Model', result.usedModel.replace(/[\r\n]+/g, '').slice(0, 80));
+    headers.set('X-Folio-Speech-Text', encodeURIComponent(spokenText.slice(0, 180)));
     headers.set('Content-Length', String(result.audio.byteLength));
     return new Response(result.audio as unknown as ConstructorParameters<typeof Response>[0], { status: 200, headers });
   });

@@ -583,6 +583,7 @@ export function VaultView({
               <label className="group-pin-toggle">
                 <input
                   type="checkbox"
+                  className="custom-check"
                   checked={formPinned}
                   onChange={(e) => setFormPinned(e.target.checked)}
                 />

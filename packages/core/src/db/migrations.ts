@@ -343,11 +343,16 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
   if (!existingColNames.has('authored_by')) {
     listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN authored_by TEXT NOT NULL DEFAULT 'system'` });
   }
-  if (listAlters.length > 0) {
-    await db.batch(listAlters);
+  for (const alter of listAlters) {
+    try {
+      await db.run(alter.sql);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column name/i.test(msg)) throw err;
+    }
   }
 
-  // Idempotent starter seed & metadata backfill (only updates untouched legacy starter rows)
+  // Idempotent starter seed & metadata backfill (only updates untouched system-authored starter rows)
   const backfillStatements: Array<{ sql: string; params: Array<string | number | null> }> =
     LIST_DEFAULT_SLUGS.map((item) => ({
       sql: `UPDATE lists
@@ -355,9 +360,9 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
                 tone = CASE WHEN tone = 'ink' THEN ?2 ELSE tone END,
                 kind = CASE WHEN kind = 'area' THEN ?3 ELSE kind END,
                 description = CASE WHEN description = '' THEN ?4 ELSE description END,
-                is_starter = CASE WHEN authored_by = 'system' THEN ?5 ELSE is_starter END,
+                is_starter = ?5,
                 name = CASE WHEN name = ?6 THEN ?7 ELSE name END
-            WHERE slug = ?8`,
+            WHERE slug = ?8 AND authored_by = 'system'`,
       params: [
         item.icon,
         item.tone,

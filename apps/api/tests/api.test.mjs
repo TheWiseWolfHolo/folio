@@ -604,6 +604,77 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
     const ttsJson = await ttsRes.json();
     assert.equal(ttsJson.fallback, 'browser');
     assert.equal(ttsJson.text.includes('314159'), false);
+
+    // 21. Audit security regressions: attachment standard->private re-encryption, IPv6/host-template SSRF blocks, propose_only/ro upload guards
+    const stdItem = await engine.createItem(OWNER_PRINCIPAL, { title: 'Item with attachment to move private', listSlug: 'ai', horizon: 'today' });
+    const stdAttForm = new FormData();
+    stdAttForm.append('file', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7])], { type: 'image/png' }), 'doc.png');
+    stdAttForm.append('itemId', stdItem.id);
+    const stdAttUp = await app.request('http://127.0.0.1:8787/api/v1/attachments', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+      body: stdAttForm,
+    });
+    assert.equal(stdAttUp.status, 201);
+    const stdAttJson = await stdAttUp.json();
+    assert.equal(stdAttJson.attachment.encrypted, false);
+    const oldKey = stdAttJson.attachment.storageKey;
+
+    // Move parent item standard -> private: attachment MUST re-encrypt to FLB1, delete old .bin, and disappear from Agents!
+    await engine.updateItem(OWNER_PRINCIPAL, stdItem.id, { listSlug: 'private', visibility: 'private' });
+    assert.equal(await archive.get(oldKey), null);
+    const agentAfterPriv = await app.request(`http://127.0.0.1:8787/api/v1/attachments/${stdAttJson.attachment.id}/blob`, {
+      headers: { Authorization: `Bearer ${agentBearer}` },
+    });
+    assert.equal(agentAfterPriv.status, 404);
+    const ownerAfterPriv = await app.request(`http://127.0.0.1:8787/api/v1/attachments/${stdAttJson.attachment.id}/blob`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(ownerAfterPriv.status, 200);
+    assert.deepEqual(Array.from(new Uint8Array(await ownerAfterPriv.arrayBuffer())), [0x89, 0x50, 0x4e, 0x47, 9, 8, 7]);
+
+    // Non-multipart POST /api/v1/attachments returns 400 (not 500)
+    const badMimeUp = await app.request('http://127.0.0.1:8787/api/v1/attachments', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(badMimeUp.status, 400);
+
+    // IPv6 & trailing-dot & host-template SSRF bypasses ALL blocked (400)
+    for (const badUrl of [
+      'https://[::1]/v1/tts',
+      'https://[::ffff:127.0.0.1]/v1/tts',
+      'https://[::ffff:7f00:1]/v1/tts',
+      'https://localhost./v1/tts',
+      'https://100.64.0.1/v1/tts',
+    ]) {
+      const r = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+        body: JSON.stringify({ ttsBaseUrl: badUrl }),
+      });
+      assert.equal(r.status, 400, `Expected 400 for SSRF URL ${badUrl}`);
+    }
+    const hostTplBad = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ customHttp: { url: 'https://{{model}}/tts' } }),
+    });
+    assert.equal(hostTplBad.status, 400);
+
+    // Fish Audio typo model fails closed (400) instead of billing paid s3-pro
+    await app.request('http://127.0.0.1:8787/api/v1/extensions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ ttsDriver: 'fish-audio', ttsModel: 's3-pro-freee' }),
+    });
+    const typoTts = await app.request('http://127.0.0.1:8787/api/v1/speech/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ mode: 'custom', text: '测试拼写拦截' }),
+    });
+    assert.equal(typoTts.status, 400);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

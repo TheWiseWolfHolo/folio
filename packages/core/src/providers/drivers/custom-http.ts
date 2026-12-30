@@ -1,14 +1,25 @@
 import { FolioError } from '../../types.js';
 import {
   assertSafeUpstreamUrl,
+  MAX_TTS_AUDIO_BYTES,
+  normalizeSafeAudioMime,
+  readBoundedResponseBytes,
+  safeUpstreamFetch,
+  SAFE_AUDIO_MIMES,
   type ProviderDriverMeta,
   type TtsProviderDriver,
   type TtsSynthesizeInput,
   type TtsSynthesizeResult,
 } from '../types.js';
 
-function applyStringTemplate(template: string, vars: Record<string, string>): string {
-  return template.replace(/\{\{(text|voiceId|model|speed|format|apiKey)\}\}/g, (_, k: string) => vars[k] ?? '');
+const FORBIDDEN_HEADER_NAMES = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'cookie']);
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function applyStringTemplate(template: string, vars: Record<string, string>, encodeUrl = false): string {
+  return template.replace(/\{\{(text|voiceId|model|speed|format|apiKey)\}\}/g, (_, k: string) => {
+    const val = vars[k] ?? '';
+    return encodeUrl ? encodeURIComponent(val) : val;
+  });
 }
 
 function applyJsonTemplate(node: unknown, vars: Record<string, string | number>): unknown {
@@ -25,8 +36,9 @@ function applyJsonTemplate(node: unknown, vars: Record<string, string | number>)
   }
   if (Array.isArray(node)) return node.map((item) => applyJsonTemplate(item, vars));
   if (node && typeof node === 'object') {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(node)) {
+      if (FORBIDDEN_JSON_KEYS.has(k)) continue;
       out[k] = applyJsonTemplate(v, vars);
     }
     return out;
@@ -91,7 +103,18 @@ export const customHttpDriver: TtsProviderDriver = {
       apiKey,
     };
 
-    const resolvedUrl = assertSafeUpstreamUrl(applyStringTemplate(rawUrl, strVars));
+    // Forbid template expressions in scheme/authority (prevents host-substitution SSRF)
+    const authorityEnd = rawUrl.indexOf('/', rawUrl.indexOf('://') + 3);
+    const authorityPart = authorityEnd === -1 ? rawUrl : rawUrl.slice(0, authorityEnd);
+    if (/\{\{/.test(authorityPart)) {
+      throw new FolioError({
+        message: '自定义 HTTP 模板不允许在协议或域名部分使用占位符。',
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+    const resolvedUrl = assertSafeUpstreamUrl(applyStringTemplate(rawUrl, strVars, true));
 
     const headers: Record<string, string> = {};
     if (cfg.headersJson?.trim()) {
@@ -108,7 +131,11 @@ export const customHttpDriver: TtsProviderDriver = {
       }
       if (parsedHeaders && typeof parsedHeaders === 'object' && !Array.isArray(parsedHeaders)) {
         for (const [k, v] of Object.entries(parsedHeaders)) {
-          if (typeof v === 'string') headers[k] = applyStringTemplate(v, strVars);
+          const cleanKey = k.trim();
+          if (!cleanKey || FORBIDDEN_HEADER_NAMES.has(cleanKey.toLowerCase()) || /[\r\n]/.test(cleanKey)) continue;
+          if (typeof v === 'string') {
+            headers[cleanKey] = applyStringTemplate(v, strVars).replace(/[\r\n]+/g, ' ');
+          }
         }
       }
     }
@@ -136,11 +163,15 @@ export const customHttpDriver: TtsProviderDriver = {
       }
     }
 
-    const res = await fetch(resolvedUrl.toString(), {
-      method: cfg.method || 'POST',
-      headers,
-      body,
-    });
+    const res = await safeUpstreamFetch(
+      resolvedUrl.toString(),
+      {
+        method: cfg.method || 'POST',
+        headers,
+        body,
+      },
+      30_000
+    );
     if (!res.ok) {
       const detail = (await res.text().catch(() => '')).slice(0, 240);
       throw new FolioError({
@@ -152,8 +183,18 @@ export const customHttpDriver: TtsProviderDriver = {
       });
     }
 
-    const buf = new Uint8Array(await res.arrayBuffer());
-    const contentType = res.headers.get('content-type') || cfg.responseContentType || 'audio/mpeg';
+    const rawCt = (res.headers.get('content-type') || '').split(';')[0]!.trim().toLowerCase();
+    if (rawCt && !SAFE_AUDIO_MIMES.has(rawCt) && rawCt !== 'application/octet-stream') {
+      throw new FolioError({
+        message: `自定义 HTTP 上游返回了非音频类型 (${rawCt})。`,
+        type: 'provider_error',
+        httpStatus: 502,
+        exitCode: 1,
+      });
+    }
+
+    const buf = await readBoundedResponseBytes(res, MAX_TTS_AUDIO_BYTES);
+    const contentType = normalizeSafeAudioMime(rawCt || cfg.responseContentType, 'audio/mpeg');
     return {
       audio: buf,
       contentType,

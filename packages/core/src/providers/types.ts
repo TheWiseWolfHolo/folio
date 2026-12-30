@@ -162,6 +162,77 @@ export const UpdateExtensionsInputSchema = z.object({
     .optional(),
 });
 
+export const MAX_TTS_AUDIO_BYTES = 15 * 1024 * 1024; // 15 MiB audio response cap
+
+export const SAFE_AUDIO_MIMES = new Set([
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/ogg',
+  'audio/opus',
+  'audio/webm',
+  'audio/aac',
+  'audio/mp4',
+  'audio/flac',
+]);
+
+export function normalizeSafeAudioMime(raw: string | null | undefined, fallback = 'audio/mpeg'): string {
+  const base = (raw || '').split(';')[0]!.trim().toLowerCase();
+  if (SAFE_AUDIO_MIMES.has(base)) return base;
+  return fallback;
+}
+
+function isPrivateIpv4(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function parseIpv4Literal(host: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as [number, number, number, number];
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts;
+}
+
+function isPrivateIpv6(rawBracketless: string): boolean {
+  const lower = rawBracketless.toLowerCase();
+  if (lower === '::' || lower === '::1') return true;
+  // IPv4-mapped IPv6 dotted: ::ffff:127.0.0.1
+  const dottedMapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(lower);
+  if (dottedMapped) {
+    const v4 = parseIpv4Literal(dottedMapped[1]!);
+    return !v4 || isPrivateIpv4(v4[0], v4[1]);
+  }
+  // IPv4-mapped IPv6 hex (WHATWG normalized): ::ffff:7f00:1 or ::ffff:a9fe:a9fe
+  const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
+  if (hexMapped) {
+    const hi = Number.parseInt(hexMapped[1]!, 16);
+    const a = (hi >> 8) & 0xff;
+    const b = hi & 0xff;
+    return isPrivateIpv4(a, b);
+  }
+  const firstGroup = lower.split(':')[0] || '';
+  if (/^[0-9a-f]{1,4}$/.test(firstGroup)) {
+    const val = Number.parseInt(firstGroup, 16);
+    // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+    if ((val & 0xfe00) === 0xfc00) return true;
+    if ((val & 0xffc0) === 0xfe80) return true;
+    if ((val & 0xffc0) === 0xfec0) return true;
+    if ((val & 0xff00) === 0xff00) return true;
+  }
+  // Block unspecified / loopback hex variants like 0:0:0:0:0:0:0:1
+  if (/^(0+:){1,7}0*1?$/.test(lower)) return true;
+  return false;
+}
+
 export function assertSafeUpstreamUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
@@ -172,23 +243,101 @@ export function assertSafeUpstreamUrl(rawUrl: string): URL {
   if (parsed.protocol !== 'https:') {
     throw new Error('Upstream extension endpoints must use https://.');
   }
-  const host = parsed.hostname.toLowerCase();
+  if (parsed.username || parsed.password) {
+    throw new Error('Upstream URLs must not embed credentials.');
+  }
+  const normalizedHost = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!normalizedHost) {
+    throw new Error('Upstream URL host is missing.');
+  }
+
+  // IPv6 literal (WHATWG keeps brackets "[...]")
+  if (normalizedHost.startsWith('[') && normalizedHost.endsWith(']')) {
+    const inner = normalizedHost.slice(1, -1);
+    if (isPrivateIpv6(inner)) {
+      throw new Error('Private/loopback IPv6 upstream endpoints are blocked for security.');
+    }
+    return parsed;
+  }
+
   if (
-    host === 'localhost' ||
-    host === '0.0.0.0' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === '::1' ||
-    host.startsWith('127.') ||
-    host.startsWith('10.') ||
-    host.startsWith('192.168.') ||
-    host.startsWith('169.254.') ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    host.startsWith('fc') ||
-    host.startsWith('fd') ||
-    host.startsWith('fe80')
+    normalizedHost === 'localhost' ||
+    normalizedHost.endsWith('.localhost') ||
+    normalizedHost.endsWith('.local') ||
+    normalizedHost.endsWith('.internal') ||
+    normalizedHost === 'metadata.google.internal'
   ) {
-    throw new Error('Private/loopback upstream endpoints are blocked for security.');
+    throw new Error('Local/internal upstream endpoints are blocked for security.');
+  }
+
+  // Block integer/hex/octal single-label IP forms
+  if (/^(0x[0-9a-f]+|\d+)$/.test(normalizedHost)) {
+    throw new Error('Numeric IP hostnames are blocked for security.');
+  }
+
+  const ipv4 = parseIpv4Literal(normalizedHost);
+  if (ipv4) {
+    if (isPrivateIpv4(ipv4[0], ipv4[1])) {
+      throw new Error('Private/loopback IPv4 upstream endpoints are blocked for security.');
+    }
   }
   return parsed;
+}
+
+export async function safeUpstreamFetch(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 25_000
+): Promise<Response> {
+  assertSafeUpstreamUrl(url);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      redirect: 'error',
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function readBoundedResponseBytes(res: Response, maxBytes = MAX_TTS_AUDIO_BYTES): Promise<Uint8Array> {
+  const lenHeader = res.headers.get('content-length');
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`Upstream response exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+    }
+  }
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Upstream response exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Upstream response exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+      }
+      chunks.push(value);
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    out.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return out;
 }

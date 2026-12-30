@@ -451,7 +451,7 @@ export function SideFolio({
 
             <div className="prop-row">
               <span className="prop-key">分组</span>
-              <div className="prop-select-wrap" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <div className="prop-select-wrap prop-select-with-glyph">
                 <ListGlyph list={lists.find((l) => l.slug === item.listSlug)} size={13} />
                 <select
                   className="prop-select"

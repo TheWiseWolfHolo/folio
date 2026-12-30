@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ChevronDown,
   ChevronUp,
   Copy,
   Database,
@@ -190,6 +191,8 @@ const EXTRA_CAPABILITIES: Array<{ scope: string; label: string }> = [
   { scope: 'runs:rollback', label: '允许自我撤销' },
 ];
 
+const DEFAULT_AGENT_PRESET = ROLE_PRESETS.find((p) => p.id === 'assistant') ?? ROLE_PRESETS[0]!;
+
 export function SecurityView({
   settings,
   lists,
@@ -209,11 +212,11 @@ export function SecurityView({
     objects: [],
   });
   const [forgeOpen, setForgeOpen] = useState(false);
-  const [activePreset, setActivePreset] = useState('assistant');
+  const [activePreset, setActivePreset] = useState(DEFAULT_AGENT_PRESET.id);
   const [name, setName] = useState('');
-  const [kind, setKind] = useState<'cap' | 'ro' | 'agt' | 'pat'>('agt');
-  const [writeMode, setWriteMode] = useState<'direct_safe' | 'propose_only' | 'read_only'>('direct_safe');
-  const [scopes, setScopes] = useState<string[]>(ROLE_PRESETS[2]!.scopes);
+  const [kind, setKind] = useState<'cap' | 'ro' | 'agt' | 'pat'>(DEFAULT_AGENT_PRESET.kind);
+  const [writeMode, setWriteMode] = useState<'direct_safe' | 'propose_only' | 'read_only'>(DEFAULT_AGENT_PRESET.writeMode);
+  const [scopes, setScopes] = useState<string[]>(DEFAULT_AGENT_PRESET.scopes);
   const [dailyLimitInput, setDailyLimitInput] = useState('300');
   const [minuteLimit, setMinuteLimit] = useState(30);
   const [ttlDays, setTtlDays] = useState('90');
@@ -423,7 +426,7 @@ export function SecurityView({
           : backups.backend;
   const hiddenLists = lists.filter((l) => l.aiHidden).map((l) => displayListName(l));
   const extraHidden = hiddenLists.filter((n) => n !== '私密');
-  const currentPreset = ROLE_PRESETS.find((p) => p.id === activePreset) ?? ROLE_PRESETS[2]!;
+  const currentPreset = ROLE_PRESETS.find((p) => p.id === activePreset) ?? DEFAULT_AGENT_PRESET;
   const pairingUri =
     revealedToken?.kind === 'pat'
       ? `folio://pair?server=${encodeURIComponent(origin)}&token=${encodeURIComponent(revealedToken.token)}`
@@ -779,16 +782,19 @@ export function SecurityView({
                         <div className="meta-field">
                           <span className="meta-label">有效期</span>
                           <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                            <select
-                              className="meta-input"
-                              style={{ flex: 1, minWidth: 110 }}
-                              value={editTtlMode}
-                              onChange={(e) => setEditTtlMode(e.target.value as 'keep' | 'forever' | 'days')}
-                            >
-                              {t.expiresAt && <option value="keep">保留原到期日</option>}
-                              <option value="forever">长期有效</option>
-                              <option value="days">重新指定天数</option>
-                            </select>
+                            <span className="folio-select-wrap" style={{ flex: 1, minWidth: 110 }}>
+                              <select
+                                className="meta-input"
+                                style={{ width: '100%' }}
+                                value={editTtlMode}
+                                onChange={(e) => setEditTtlMode(e.target.value as 'keep' | 'forever' | 'days')}
+                              >
+                                {t.expiresAt && <option value="keep">保留原到期日</option>}
+                                <option value="forever">长期有效</option>
+                                <option value="days">重新指定天数</option>
+                              </select>
+                              <ChevronDown size={13} strokeWidth={1.75} className="folio-select-chevron" aria-hidden="true" />
+                            </span>
                             {editTtlMode === 'days' && (
                               <input
                                 type="text"

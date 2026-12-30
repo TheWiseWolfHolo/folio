@@ -1,6 +1,10 @@
 import { FolioError } from '../../types.js';
 import {
   assertSafeUpstreamUrl,
+  MAX_TTS_AUDIO_BYTES,
+  normalizeSafeAudioMime,
+  readBoundedResponseBytes,
+  safeUpstreamFetch,
   type ProviderDriverMeta,
   type ProviderVoiceEntry,
   type TtsProviderDriver,
@@ -15,6 +19,9 @@ export const FISH_AUDIO_MODELS = [
   { id: 's2.1-pro', label: 'S2.1 Pro', free: false },
   { id: 'drama-3', label: 'Drama 3（演绎）', free: false },
 ] as const;
+
+const ALLOWED_FISH_MODELS = new Set<string>(FISH_AUDIO_MODELS.map((m) => m.id));
+const SAFE_FISH_MODEL_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export const fishAudioDriver: TtsProviderDriver = {
   meta: {
@@ -47,6 +54,14 @@ export const fishAudioDriver: TtsProviderDriver = {
 
     const base = assertSafeUpstreamUrl(input.config.ttsBaseUrl || this.meta.defaultBaseUrl).origin;
     const model = (input.model || input.config.ttsModel || 's3-pro-free').trim();
+    if (!ALLOWED_FISH_MODELS.has(model)) {
+      throw new FolioError({
+        message: `不支持的 Fish Audio 模型名「${model}」（为避免误拼触发按量计费，仅允许：${Array.from(ALLOWED_FISH_MODELS).join('、')}）。`,
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
     const format = input.format === 'wav' ? 'wav' : 'mp3';
     const speed = Math.min(2.0, Math.max(0.5, Number.isFinite(input.speed) ? Number(input.speed) : input.config.ttsSpeed || 1.0));
 
@@ -69,23 +84,27 @@ export const fishAudioDriver: TtsProviderDriver = {
 
     for (let i = 0; i < keys.length; i += 1) {
       const apiKey = keys[i]!;
-      const res = await fetch(`${base}/v1/tts`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          model,
+      const res = await safeUpstreamFetch(
+        `${base}/v1/tts`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            model,
+          },
+          body: JSON.stringify(payload),
         },
-        body: JSON.stringify(payload),
-      });
+        model.endsWith('-free') ? 55_000 : 25_000
+      );
 
       const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (res.ok && !ct.startsWith('application/json')) {
-        const buf = new Uint8Array(await res.arrayBuffer());
+      if (res.ok && !ct.startsWith('application/json') && !ct.startsWith('text/')) {
+        const buf = await readBoundedResponseBytes(res, MAX_TTS_AUDIO_BYTES);
         if (buf.byteLength > 0) {
           return {
             audio: buf,
-            contentType: format === 'wav' ? 'audio/wav' : 'audio/mpeg',
+            contentType: normalizeSafeAudioMime(ct, format === 'wav' ? 'audio/wav' : 'audio/mpeg'),
             usedDriver: 'fish-audio',
             usedModel: model,
             keySlot: i + 1,
@@ -132,7 +151,16 @@ export const fishAudioDriver: TtsProviderDriver = {
     for (const apiKey of keys) {
       let url = `${base}/model?page_size=24&page_number=1`;
       if (ctx.id?.trim()) {
-        url = `${base}/model/${encodeURIComponent(ctx.id.trim())}`;
+        const cleanId = ctx.id.trim();
+        if (!SAFE_FISH_MODEL_ID_RE.test(cleanId)) {
+          throw new FolioError({
+            message: '无效的音色 ID 格式。',
+            type: 'validation_error',
+            httpStatus: 400,
+            exitCode: 2,
+          });
+        }
+        url = `${base}/model/${encodeURIComponent(cleanId)}`;
       } else {
         const qs = new URLSearchParams({ page_size: '24', page_number: '1' });
         if (ctx.query?.trim()) qs.set('title', ctx.query.trim());
@@ -140,10 +168,14 @@ export const fishAudioDriver: TtsProviderDriver = {
         url = `${base}/model?${qs.toString()}`;
       }
 
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
+      const res = await safeUpstreamFetch(
+        url,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${apiKey}` },
+        },
+        15_000
+      );
       if (!res.ok) {
         if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) continue;
         throw new FolioError({
@@ -191,10 +223,14 @@ export const fishAudioDriver: TtsProviderDriver = {
     const apiKey = ctx.apiKeys.map((k) => k.trim()).find(Boolean);
     if (!apiKey) return null;
     const base = assertSafeUpstreamUrl(ctx.config.ttsBaseUrl || this.meta.defaultBaseUrl).origin;
-    const res = await fetch(`${base}/wallet/self/api-credit`, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey}` },
-    });
+    const res = await safeUpstreamFetch(
+      `${base}/wallet/self/api-credit`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+      },
+      15_000
+    );
     if (!res.ok) return null;
     const data = (await res.json()) as { available_credit?: number | string };
     const amount = typeof data.available_credit === 'string' ? Number(data.available_credit) : data.available_credit;

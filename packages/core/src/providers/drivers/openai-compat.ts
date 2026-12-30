@@ -1,6 +1,11 @@
 import { FolioError } from '../../types.js';
 import {
   assertSafeUpstreamUrl,
+  MAX_TTS_AUDIO_BYTES,
+  normalizeSafeAudioMime,
+  readBoundedResponseBytes,
+  safeUpstreamFetch,
+  SAFE_AUDIO_MIMES,
   type ProviderDriverMeta,
   type TtsProviderDriver,
   type TtsSynthesizeInput,
@@ -45,20 +50,24 @@ export const openaiCompatDriver: TtsProviderDriver = {
     const format = input.format || input.config.ttsFormat || 'mp3';
     const speed = Math.min(2.0, Math.max(0.5, Number.isFinite(input.speed) ? Number(input.speed) : input.config.ttsSpeed || 1.0));
 
-    const res = await fetch(safeUrl.toString(), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
+    const res = await safeUpstreamFetch(
+      safeUrl.toString(),
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          voice: (input.voiceId || 'alloy').trim(),
+          input: input.text,
+          response_format: format,
+          speed,
+        }),
       },
-      body: JSON.stringify({
-        model,
-        voice: (input.voiceId || 'alloy').trim(),
-        input: input.text,
-        response_format: format,
-        speed,
-      }),
-    });
+      30_000
+    );
 
     if (!res.ok) {
       const detail = (await res.text().catch(() => '')).slice(0, 240);
@@ -71,10 +80,21 @@ export const openaiCompatDriver: TtsProviderDriver = {
       });
     }
 
-    const buf = new Uint8Array(await res.arrayBuffer());
-    const contentType =
-      res.headers.get('content-type') ||
-      (format === 'wav' ? 'audio/wav' : format === 'opus' ? 'audio/ogg' : 'audio/mpeg');
+    const rawCt = (res.headers.get('content-type') || '').split(';')[0]!.trim().toLowerCase();
+    if (rawCt && !SAFE_AUDIO_MIMES.has(rawCt) && rawCt !== 'application/octet-stream') {
+      throw new FolioError({
+        message: `兼容 TTS 上游返回了非音频类型 (${rawCt})。`,
+        type: 'provider_error',
+        httpStatus: 502,
+        exitCode: 1,
+      });
+    }
+
+    const buf = await readBoundedResponseBytes(res, MAX_TTS_AUDIO_BYTES);
+    const contentType = normalizeSafeAudioMime(
+      rawCt,
+      format === 'wav' ? 'audio/wav' : format === 'opus' ? 'audio/ogg' : 'audio/mpeg'
+    );
     return {
       audio: buf,
       contentType,
