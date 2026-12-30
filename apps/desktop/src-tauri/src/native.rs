@@ -36,16 +36,44 @@ pub fn confirm(text: &str) -> bool {
     }
 }
 
-fn dark() -> bool {
+pub fn dark() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
         .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
         .is_ok_and(|v| v == 0)
 }
 
-pub fn backdrop(hwnd: HWND, overlay: bool) {
+// Win32 COLORREF stores red in the low byte.
+const fn color_ref(rgb: u32) -> u32 {
+    rgb.swap_bytes() >> 8
+}
+
+fn paper(is_dark: bool) -> u32 {
+    if is_dark {
+        0x12110f
+    } else {
+        0xefebe3
+    }
+}
+
+fn ink(is_dark: bool) -> u32 {
+    if is_dark {
+        0xf2efe9
+    } else {
+        0x1a1815
+    }
+}
+
+pub fn background(is_dark: bool) -> tauri::window::Color {
+    let [_, r, g, b] = paper(is_dark).to_be_bytes();
+    tauri::window::Color(r, g, b, 255)
+}
+
+pub fn backdrop(hwnd: HWND, overlay: bool, is_dark: bool) {
     for (attr, value) in [
-        (DWMWA_USE_IMMERSIVE_DARK_MODE, dark() as i32),
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, is_dark as i32),
+        (DWMWA_CAPTION_COLOR, color_ref(paper(is_dark)) as i32),
+        (DWMWA_TEXT_COLOR, color_ref(ink(is_dark)) as i32),
         (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND),
         (
             DWMWA_SYSTEMBACKDROP_TYPE,
@@ -104,13 +132,25 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             PostMessageW(hwnd, DONE, 2, 0);
             0
         }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            let is_dark = dark();
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != is_dark as isize {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, is_dark as isize);
+                backdrop(hwnd, false, is_dark);
+                RedrawWindow(
+                    hwnd,
+                    null_mut(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_ERASEBKGND => {
-            let dark = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0;
-            let (bg, ink, accent, field) = if dark {
-                (0x0f1112, 0xe3ebef, 0x3c64f0, 0x211f1d)
-            } else {
-                (0xe3ebef, 0x15181a, 0x2049d8, 0xf5f9fb)
-            };
+            let is_dark = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0;
+            let bg = color_ref(paper(is_dark));
+            let accent = color_ref(if is_dark { 0xf06a42 } else { 0xde4b24 });
+            let field = color_ref(if is_dark { 0x1e1c19 } else { 0xfbf9f5 });
             let dc = wp as HDC;
             let color = if msg == WM_CTLCOLOREDIT { field } else { bg };
             let brush = GetStockObject(DC_BRUSH);
@@ -127,7 +167,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if GetDlgCtrlID(lp as HWND) == 10 {
                     accent
                 } else {
-                    ink
+                    color_ref(ink(is_dark))
                 },
             );
             brush as isize
@@ -183,8 +223,9 @@ pub fn form(initial: &str, pairing: bool) -> io::Result<Option<(String, String)>
         if window.is_null() {
             return Err(io::Error::last_os_error());
         }
-        SetWindowLongPtrW(window, GWLP_USERDATA, dark() as isize);
-        backdrop(window, false);
+        let is_dark = dark();
+        SetWindowLongPtrW(window, GWLP_USERDATA, is_dark as isize);
+        backdrop(window, false, is_dark);
         let font = |size, weight| {
             CreateFontW(
                 -px(size),

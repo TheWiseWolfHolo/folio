@@ -2,16 +2,28 @@ const invoke = window.__TAURI__.core.invoke
 const field = document.querySelector("textarea")
 const statusLine = document.querySelector("output")
 const tags = [...document.querySelectorAll("[data-tag]")]
-const tokens = () => field.value.match(/@私密|!今日|!今晚/g) || []
+const shortcuts = /@私密|!今日|!今晚|(?:(?<!\S)|(?<=@私密|!今日|!今晚))@(?:今日|今|今晚|晚|现在|today|evening|now|private)(?=\s|$|@私密|!今日|!今晚)/gi
+const aliases = {
+  "!今日": "@今日", "@今": "@今日", "@today": "@今日",
+  "!今晚": "@今晚", "@晚": "@今晚", "@evening": "@今晚",
+  "@now": "@现在", "@private": "@私密",
+}
+const canonical = token => aliases[token.toLowerCase()] || token
+function selected() {
+  const tokens = (field.value.match(shortcuts) || []).map(canonical)
+  return [tokens.includes("@私密") && "@私密", tokens.findLast(token => token !== "@私密")]
+}
 function refresh() {
-  for (const button of tags) button.setAttribute("aria-pressed", tokens().includes(button.dataset.tag))
+  const active = selected()
+  for (const button of tags) button.setAttribute("aria-pressed", active.includes(button.dataset.tag))
 }
 for (const button of tags) {
   button.onclick = () => {
     if (field.disabled) return
     const tag = button.dataset.tag
-    const remove = tokens().includes(tag)
-    const text = field.value.replace(tag.startsWith("!") ? /!今日|!今晚/g : /@私密/g, "")
+    const remove = selected().includes(tag)
+    const text = field.value.replace(shortcuts, token =>
+      (canonical(token) === "@私密") === (tag === "@私密") ? "" : token)
     field.value = remove ? text.trimStart() : tag + " " + text.trimStart()
     refresh()
     field.focus()
