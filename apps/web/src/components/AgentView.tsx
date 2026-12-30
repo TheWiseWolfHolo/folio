@@ -19,7 +19,12 @@ const FIELD_ZH: Record<string, string> = {
   bodyMd: '备注',
   firstStep: '第一步',
   horizon: '时间',
-  listSlug: '分组',
+  listSlug: '清单',
+  groupId: '所在分组',
+  billing: '续费账单',
+  billingChanged: '续费账单有改动',
+  schedule: '周期安排',
+  recurrenceRule: '重复',
   slug: '标识',
   name: '名称',
   icon: '图标',
@@ -48,7 +53,14 @@ const FIELD_ZH: Record<string, string> = {
   skippedConflictCount: '跳过冲突',
 };
 
-const SKIPPED_AUDIT_KEYS = new Set(['serverDiffSummary', 'runId', 'sourceCaptureId']);
+const SKIPPED_AUDIT_KEYS = new Set([
+  'serverDiffSummary',
+  'runId',
+  'sourceCaptureId',
+  'recurrenceSeriesId',
+  'recurrenceSeq',
+  'remindOrigin',
+]);
 
 const OP_ZH: Record<string, string> = {
   'item.create': '新增条目',
@@ -63,8 +75,12 @@ const OP_ZH: Record<string, string> = {
   'run.revert': '撤销批次',
   'step.create': '添加步骤',
   'step.update': '更新步骤',
-  'list.create': '新建分组',
-  'list.update': '更新分组',
+  'list.create': '新建清单',
+  'list.update': '更新清单',
+  'group.create': '新建分组',
+  'group.update': '更新分组',
+  'group.delete': '解散分组',
+  'group.reorder': '调整清单顺序',
   'settings.update': '更新设置',
 };
 

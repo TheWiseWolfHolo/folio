@@ -1,17 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
-  Bell,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
   Cpu,
   Inbox,
-  Lock,
   Moon,
   Plus,
-  Repeat,
   Search,
   Shield,
   Sun,
@@ -19,14 +16,9 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError, enqueueOfflineCapture, flushOfflineOutbox, readOfflineOutbox } from './lib/api';
-import {
-  displayListName,
-  formatRecurrenceRule,
-  formatRemindBadge,
-  formatUserError,
-  HORIZON_LABELS,
-  isLocalToday,
-} from './lib/format';
+import { dateInZone, deadlineDay, tryDateInZone, weekdayOf } from './lib/dates';
+import { displayListName, formatDay, formatRemindBadge, formatUserError, HORIZON_LABELS } from './lib/format';
+import { CLOSED_STATUSES, useCollapsedKeys, WorkspaceContext } from './lib/workspace';
 import { playCompleteChime } from './lib/sound';
 import { handleOpticalSheenLeave, handleOpticalSheenMove } from './hooks/useOpticalSheen';
 import {
@@ -39,10 +31,12 @@ import type {
   FocusMode,
   FolioItem,
   Horizon,
+  LibraryView,
   ListBucket,
   PushStatusResponse,
   ReceiptToast,
   ReminderDeliverySummary,
+  RenewChoice,
   ViewTab,
   WorkspaceSnapshot,
 } from './lib/types';
@@ -50,9 +44,12 @@ import { DropComposer, type CaptureSubmitPayload } from './components/DropCompos
 import { SideFolio } from './components/SideFolio';
 import { CommandPalette } from './components/CommandPalette';
 import { AgentView } from './components/AgentView';
+import { DueBand } from './components/DueBand';
+import { InboxView } from './components/InboxView';
+import { LedgerRow } from './components/LedgerRow';
+import { RenewSheet } from './components/RenewSheet';
 import { VaultView } from './components/VaultView';
 import { SecurityView } from './components/SecurityView';
-import { InkCheck } from './components/InkCheck';
 import { OrbitalClock, MeridianHairline } from './components/OrbitalClock';
 import { ChronographDial } from './components/ChronographDial';
 import { FolioBrandRoute, FolioGlyph } from './components/FolioMark';
@@ -60,26 +57,14 @@ import { GlassOptics, LiquidSurface, ScrollVeil } from './components/LiquidSurfa
 import { LiquidLensBar, type LiquidLensItem } from './components/LiquidLensBar';
 import { ListGlyph } from './components/ListGlyph';
 
-const CLOSED_STATUSES = new Set(['done', 'wont_do', 'archived']);
-
 const FOCUS_MODES: ReadonlyArray<{ id: FocusMode; label: string }> = [
   { id: 'standard', label: '标准' },
   { id: 'floor', label: '精简' },
   { id: 'rescue', label: '专注' },
 ];
 
-function formatDeadline(date: string): string {
-  return `${Number(date.slice(5, 7))} 月 ${Number(date.slice(8, 10))} 日`;
-}
-
-function formatMastheadDate(iso: string) {
-  const d = new Date(iso);
-  const dayNum = String(d.getDate());
-  const monthLabel = `${d.getMonth() + 1}月`;
-  const weekday = d.toLocaleDateString('zh-CN', { weekday: 'short' });
-  const dateLabel = d.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' });
-  return { dayNum, monthLabel, weekday, dateLabel };
-}
+const DUE_LIMIT = 3;
+const isLightItem = (i: FolioItem) => (i.effortMin !== null && i.effortMin <= 15) || i.energyLevel === 'low';
 
 export function App() {
   const [authState, setAuthState] = useState<'loading' | 'locked' | 'offline_boot' | 'ready'>('loading');
@@ -94,6 +79,14 @@ export function App() {
   const [activeListSlug, setActiveListSlug] = useState<string | null>(null);
   const [focusMode, setFocusMode] = useState<FocusMode>('standard');
   const [rescueOffset, setRescueOffset] = useState(0);
+  /** A due item brought into focus mode without being planned for today. */
+  const [rescuePinnedId, setRescuePinnedId] = useState<string | null>(null);
+  const [libraryView, setLibraryView] = useState<LibraryView>('items');
+  const [renewItemId, setRenewItemId] = useState<string | null>(null);
+  /** An opened item the snapshot does not carry, such as an old search hit. */
+  const [detachedItem, setDetachedItem] = useState<FolioItem | null>(null);
+  const [autoChargeIds, setAutoChargeIds] = useState<string[]>([]);
+  const { collapsed: collapsedLists, toggle: toggleListCollapsed } = useCollapsedKeys('folio-today-collapsed-lists');
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [highlightCaptureId, setHighlightCaptureId] = useState<string | null>(null);
   const [completingIds, setCompletingIds] = useState<Record<string, boolean>>({});
@@ -382,6 +375,53 @@ export function App() {
     };
   }, [authState, realtimeMode, pushReceipt, refreshSnapshot]);
 
+  // The workspace day turns over at its own midnight, wherever the browser is.
+  const nextDayAt = snapshot?.nextDayAt;
+  useEffect(() => {
+    if (authState !== 'ready' || !nextDayAt) return;
+    const targetMs = Date.parse(nextDayAt);
+    if (!Number.isFinite(targetMs)) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let cancelled = false;
+    const turnPage = async () => {
+      if ((await refreshSnapshot()) === 'offline' && !cancelled) timer = setTimeout(turnPage, 60_000);
+    };
+    timer = setTimeout(turnPage, Math.max(1000, targetMs - Date.now() + 1000));
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [authState, nextDayAt, refreshSnapshot]);
+
+  // A quiet extra line. Without encryption or billing access Today simply goes without it.
+  const rev = snapshot?.rev ?? 0;
+  const zone = snapshot?.settings.timezone ?? '';
+  const workspaceDate =
+    snapshot?.workspaceDate && /^\d{4}-\d{2}-\d{2}$/.test(snapshot.workspaceDate)
+      ? snapshot.workspaceDate
+      : dateInZone(snapshot?.serverTime ?? new Date().toISOString(), zone);
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    const controller = new AbortController();
+    api
+      .getBillingSummary(30, controller.signal)
+      .then((summary) => {
+        if (controller.signal.aborted) return;
+        setAutoChargeIds(
+          summary.todayAutoCount > 0
+            ? (summary.byCard ?? [])
+                .flatMap((card) => card.items)
+                .filter((entry) => entry.settle === 'auto' && entry.date === summary.workspaceDate)
+                .map((entry) => entry.itemId)
+            : []
+        );
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setAutoChargeIds([]);
+      });
+    return () => controller.abort();
+  }, [authState, rev, workspaceDate]);
+
   // Input-Modality Detection (`data-kbd` disables list transition lag during rapid keyboard traversal)
   useEffect(() => {
     let lastX = 0;
@@ -414,10 +454,11 @@ export function App() {
     applyTheme(theme === 'dark' ? 'light' : 'dark');
   }, [applyTheme, theme]);
 
-  const changeFocusMode = useCallback((nextMode: FocusMode) => {
+  const changeFocusMode = useCallback((nextMode: FocusMode, pinnedId: string | null = null) => {
     const apply = () => {
       setFocusMode(nextMode);
       setRescueOffset(0);
+      setRescuePinnedId(pinnedId);
     };
     const doc = document as Document & { startViewTransition?: (cb: () => void) => void };
     if (doc.startViewTransition && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -440,6 +481,20 @@ export function App() {
     [tab, focusMode]
   );
 
+  const goToTab = useCallback((nextTab: ViewTab) => {
+    setTab(nextTab);
+    // Leaving the library, or asking for it by name, starts it from the top again.
+    setActiveListSlug(null);
+    setLibraryView('items');
+  }, []);
+
+  const openLibrary = useCallback((view: LibraryView) => {
+    setTab('vault');
+    setLibraryView(view);
+    setActiveListSlug(null);
+    window.scrollTo({ top: 0 });
+  }, []);
+
   const handleSelectTab = useCallback(
     (nextId: string) => {
       const nextTab = nextId as ViewTab;
@@ -447,19 +502,47 @@ export function App() {
         changeFocusMode('standard');
         return;
       }
-      setTab(nextTab);
-      if (nextTab !== 'vault') setActiveListSlug(null);
+      goToTab(nextTab);
     },
-    [tab, focusMode, changeFocusMode]
+    [tab, focusMode, changeFocusMode, goToTab]
   );
 
   const allItems = snapshot?.allItems ?? [];
   const allCaptures = snapshot?.allCaptures ?? [];
-  const allAttachments = snapshot?.attachments ?? [];
+  const allAttachments = useMemo(() => snapshot?.attachments ?? [], [snapshot?.attachments]);
+  // `allItems` is capped, and surfaced items can sit past that cap. Every lookup goes through this index.
+  const snapshotItemsById = useMemo(() => {
+    const index = new Map<string, FolioItem>();
+    if (snapshot) {
+      for (const source of [
+        snapshot.allItems ?? [],
+        snapshot.eveningItems ?? [],
+        snapshot.dueTodayItems ?? [],
+        snapshot.todayItems ?? [],
+      ]) {
+        for (const item of source) index.set(item.id, item);
+      }
+    }
+    return index;
+  }, [snapshot]);
+  const itemsById = useMemo(() => {
+    const index = new Map(snapshotItemsById);
+    if (detachedItem && !index.has(detachedItem.id)) index.set(detachedItem.id, detachedItem);
+    return index;
+  }, [snapshotItemsById, detachedItem]);
+  const liveItems = useMemo(() => [...itemsById.values()], [itemsById]);
   const listsMap = useMemo(
     () => new Map<string, ListBucket>((snapshot?.lists ?? []).map((l) => [l.slug, l])),
     [snapshot?.lists]
   );
+
+  const workspace = useMemo(() => {
+    const attachmentCounts = new Map<string, number>();
+    for (const a of allAttachments) {
+      if (a.itemId) attachmentCounts.set(a.itemId, (attachmentCounts.get(a.itemId) ?? 0) + 1);
+    }
+    return { today: workspaceDate, zone, listsMap, attachmentCounts };
+  }, [allAttachments, workspaceDate, zone, listsMap]);
 
   const refreshReminderMeta = useCallback(async () => {
     try {
@@ -485,15 +568,40 @@ export function App() {
     [pushReceipt]
   );
   useReminderNotifications({
-    items: allItems,
+    items: liveItems,
     enabled: notificationsEnabled,
     onToast: notifyReminderToast,
   });
 
   const selectedItem = useMemo(
-    () => allItems.find((i) => i.id === selectedItemId) ?? null,
-    [allItems, selectedItemId]
+    () => (selectedItemId ? itemsById.get(selectedItemId) ?? null : null),
+    [itemsById, selectedItemId]
   );
+  const renewItem = renewItemId ? itemsById.get(renewItemId) ?? null : null;
+  const targetLookupId =
+    renewItemId && snapshot && !snapshotItemsById.has(renewItemId)
+      ? renewItemId
+      : selectedItemId && snapshot && !snapshotItemsById.has(selectedItemId)
+        ? selectedItemId
+        : null;
+  useEffect(() => {
+    if (!targetLookupId) return;
+    let cancelled = false;
+    api
+      .getItem(targetLookupId)
+      .then((res) => {
+        if (!cancelled) setDetachedItem(res.item);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setSelectedItemId((cur) => (cur === targetLookupId ? null : cur));
+        setRenewItemId((cur) => (cur === targetLookupId ? null : cur));
+        handleApiError(err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetLookupId, rev, handleApiError]);
   const selectedSourceCapture = useMemo(
     () =>
       selectedItem?.sourceCaptureId
@@ -502,17 +610,11 @@ export function App() {
     [selectedItem, allCaptures]
   );
 
-  const activeTodayPool = useMemo(
-    () =>
-      allItems
-        .filter((i) => !CLOSED_STATUSES.has(i.status) && (i.horizon === 'now' || i.horizon === 'today'))
-        .sort((a, b) => {
-          if (a.horizon === 'now' && b.horizon !== 'now') return -1;
-          if (b.horizon === 'now' && a.horizon !== 'now') return 1;
-          return 0;
-        }),
-    [allItems]
-  );
+  // The server already orders these and leaves out bills that only live in the ledger.
+  const activeTodayPool = useMemo(() => snapshot?.todayItems ?? [], [snapshot]);
+  const dueItems = useMemo(() => snapshot?.dueTodayItems ?? [], [snapshot]);
+  const pinnedRescueItem = rescuePinnedId ? itemsById.get(rescuePinnedId) ?? null : null;
+  const rescuePinned = pinnedRescueItem && !CLOSED_STATUSES.has(pinnedRescueItem.status) ? pinnedRescueItem : null;
 
   const activeFocusItems = useMemo(() => {
     if (focusMode === 'floor') {
@@ -525,26 +627,43 @@ export function App() {
       return sorted.slice(0, 3);
     }
     if (focusMode === 'rescue') {
+      if (rescuePinned) return [rescuePinned];
       if (activeTodayPool.length === 0) return [];
       const pick = activeTodayPool[rescueOffset % activeTodayPool.length]!;
       return [pick];
     }
     if (quickFilter15m) {
-      return activeTodayPool.filter(
-        (i) => (i.effortMin !== null && i.effortMin <= 15) || i.energyLevel === 'low'
-      );
+      return activeTodayPool.filter(isLightItem);
     }
     return activeTodayPool;
-  }, [activeTodayPool, focusMode, rescueOffset, quickFilter15m]);
+  }, [activeTodayPool, focusMode, rescueOffset, rescuePinned, quickFilter15m]);
 
   const eveningItems = useMemo(
-    () => allItems.filter((i) => !CLOSED_STATUSES.has(i.status) && i.horizon === 'evening'),
-    [allItems]
+    () => {
+      const surfaced = new Set(dueItems.map((i) => i.id));
+      return liveItems.filter(
+        (i) =>
+          !CLOSED_STATUSES.has(i.status) &&
+          i.horizon === 'evening' &&
+          i.billing?.mode !== 'forecast_only' &&
+          !surfaced.has(i.id) &&
+          (!quickFilter15m || isLightItem(i))
+      );
+    },
+    [liveItems, dueItems, quickFilter15m]
   );
 
   const doneTodayItems = useMemo(
-    () => allItems.filter((i) => i.status === 'done' && isLocalToday(i.completedAt)),
-    [allItems]
+    () =>
+      liveItems.filter(
+        (i) => i.status === 'done' && tryDateInZone(i.completedAt, zone) === workspaceDate
+      ),
+    [liveItems, zone, workspaceDate]
+  );
+
+  const paymentAliases = useMemo(
+    () => [...new Set(liveItems.flatMap((i) => (i.billing ? [i.billing.paymentAlias] : [])))],
+    [liveItems]
   );
 
   const vaultCount = useMemo(
@@ -572,9 +691,11 @@ export function App() {
     async (itemId: string, patch: Record<string, unknown>, etag: string): Promise<FolioItem | null> => {
       try {
         const res = await api.updateItem(itemId, patch, etag);
+        const saved = res.item;
+        if (saved) setDetachedItem((prev) => (prev?.id === itemId ? saved : prev));
         await refreshSnapshot();
         if (patch.status === 'done' && res.nextOccurrenceItemId) {
-          pushReceipt('已完成 · 已自动生成下一期');
+          pushReceipt('已完成', '下一期已经排好');
         } else if (patch.status === 'wont_do') {
           pushReceipt('已标记为不做', undefined, '撤销', () => {
             void api.updateItem(itemId, { status: 'open' }).then(refreshSnapshot).catch(handleApiError);
@@ -597,7 +718,7 @@ export function App() {
       try {
         const res = await api.snoozeReminder(itemId, body);
         await Promise.all([refreshSnapshot(), refreshReminderMeta()]);
-        const label = formatRemindBadge(res.item.remindAt);
+        const label = formatRemindBadge(res.item.remindAt, zone, workspaceDate);
         pushReceipt(label ? `提醒已设为 ${label}` : '提醒时间已更新');
         return res.item;
       } catch (err) {
@@ -605,7 +726,89 @@ export function App() {
         return null;
       }
     },
-    [handleApiError, pushReceipt, refreshReminderMeta, refreshSnapshot]
+    [handleApiError, pushReceipt, refreshReminderMeta, refreshSnapshot, workspaceDate, zone]
+  );
+
+  // Unsaved drawer edits go first, so the renewal starts from the version on screen.
+  const openRenew = useCallback(async (itemId: string) => {
+    if (sideFolioFlushRef.current && !(await sideFolioFlushRef.current())) return;
+    setRenewItemId(itemId);
+  }, []);
+
+  const handleRenew = useCallback(
+    async (item: FolioItem, choice: RenewChoice) => {
+      try {
+        const { nextItem } = await api.renewItem(item.id, item.etag, choice);
+        playCompleteChime();
+        await refreshSnapshot();
+        setRenewItemId((cur) => (cur === item.id ? null : cur));
+        setSelectedItemId((open) => (open === item.id ? nextItem?.id ?? null : open));
+        const nextDay =
+          nextItem &&
+          deadlineDay(
+            nextItem.hardDeadlineAt ?? nextItem.remindAt ?? nextItem.snoozedUntil,
+            nextItem.schedule?.timeZone || zone
+          );
+        const receiptLabel = !nextItem
+          ? '已完成，不再续'
+          : nextDay
+            ? `已续费，下一期 ${formatDay(nextDay, workspaceDate)}`
+            : '已续费，下一期已排好';
+        pushReceipt(
+          receiptLabel,
+          item.title.slice(0, 28),
+          '撤销',
+          () => {
+            // Stopping cleared the series, so its undo has to hand the rule back.
+            const restore =
+              'stopRenewing' in choice ? { recurrenceRule: item.recurrenceRule ?? null, schedule: item.schedule } : {};
+            void api
+              .updateItem(item.id, { status: 'open', ...restore })
+              .then(refreshSnapshot)
+              .catch(handleApiError);
+          }
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          setRenewItemId((cur) => (cur === item.id ? null : cur));
+          pushReceipt('这一期已经处理过', '列表已刷新', undefined, undefined, 'signal');
+          await refreshSnapshot();
+        } else if (err instanceof ApiError && err.status === 412) {
+          // The sheet stays open on the fresh version. One more tap finishes it.
+          const refreshed = await refreshSnapshot();
+          if (refreshed === 'ok') {
+            pushReceipt('这一项刚被改过，已换成最新内容', '核对日期后再点一次', undefined, undefined, 'signal');
+          } else {
+            pushReceipt('这一项刚被改过，但刷新失败', '请稍后再试', undefined, undefined, 'danger');
+          }
+        } else {
+          handleApiError(err);
+        }
+      }
+    },
+    [handleApiError, pushReceipt, refreshSnapshot, workspaceDate, zone]
+  );
+
+  const handleMergeList = useCallback(
+    async (source: ListBucket, target: ListBucket): Promise<boolean> => {
+      try {
+        const res = await api.mergeList(source.slug, target.slug);
+        await refreshSnapshot();
+        pushReceipt(
+          `已并入「${displayListName(target)}」`,
+          `移过去 ${res.movedCount} 项，「${displayListName(source)}」已隐藏`,
+          '撤销',
+          () => {
+            void api.rollbackRun(res.runId).then(refreshSnapshot).catch(handleApiError);
+          }
+        );
+        return true;
+      } catch (err) {
+        handleApiError(err);
+        return false;
+      }
+    },
+    [handleApiError, pushReceipt, refreshSnapshot]
   );
 
   const handleResolveCarryover = useCallback(
@@ -690,6 +893,10 @@ export function App() {
           setCmdOpen(false);
           return;
         }
+        if (renewItemId) {
+          setRenewItemId(null);
+          return;
+        }
         if (composerSheetOpen) {
           setComposerSheetOpen(false);
           return;
@@ -700,16 +907,16 @@ export function App() {
         }
       }
 
-      if (editable || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (editable || renewItemId || e.metaKey || e.ctrlKey || e.altKey) return;
       const k = e.key.toLowerCase();
 
       if (chordPrefixRef.current && Date.now() - chordPrefixRef.current.at < 900 && chordPrefixRef.current.key === 'g') {
         chordPrefixRef.current = null;
-        if (k === 'f') { setTab('focus'); setActiveListSlug(null); return; }
-        if (k === 'i') { setTab('inbox'); return; }
-        if (k === 'v') { setTab('vault'); return; }
-        if (k === 'a') { setTab('agent'); return; }
-        if (k === 's') { setTab('security'); return; }
+        const target = ({ f: 'focus', i: 'inbox', v: 'vault', a: 'agent', s: 'security' } as const)[k];
+        if (target) {
+          goToTab(target);
+          return;
+        }
       }
       if (k === 'g') {
         chordPrefixRef.current = { key: 'g', at: Date.now() };
@@ -734,18 +941,23 @@ export function App() {
         e.preventDefault();
         const nextH: Horizon = selectedItem.horizon === 'now' ? 'today' : 'now';
         void handleUpdateItem(selectedItem.id, { horizon: nextH }, selectedItem.etag);
-      } else if ((k === 'j' || e.key === 'ArrowDown') && tab === 'focus' && activeFocusItems.length > 0) {
+      } else if (
+        (tab === 'focus' || tab === 'vault') &&
+        (k === 'j' || k === 'k' || e.key === 'ArrowDown' || e.key === 'ArrowUp')
+      ) {
+        // Walk the rows as they stand on the page, whichever sections are open.
+        const rows = new Map<string, HTMLElement>();
+        for (const row of document.querySelectorAll<HTMLElement>('.editorial-main [data-item-id]')) {
+          if (!rows.has(row.dataset.itemId!)) rows.set(row.dataset.itemId!, row);
+        }
+        const ids = [...rows.keys()];
+        if (ids.length === 0) return;
         e.preventDefault();
-        const cur = activeFocusItems.findIndex((i) => i.id === selectedItemId);
-        const next = activeFocusItems[Math.min(activeFocusItems.length - 1, cur + 1)] ?? activeFocusItems[0]!;
-        void selectItemSafely(next.id);
-        document.getElementById(`ledger-row-${next.id}`)?.scrollIntoView({ block: 'nearest' });
-      } else if ((k === 'k' || e.key === 'ArrowUp') && tab === 'focus' && activeFocusItems.length > 0) {
-        e.preventDefault();
-        const cur = activeFocusItems.findIndex((i) => i.id === selectedItemId);
-        const prev = activeFocusItems[Math.max(0, cur - 1)] ?? activeFocusItems[0]!;
-        void selectItemSafely(prev.id);
-        document.getElementById(`ledger-row-${prev.id}`)?.scrollIntoView({ block: 'nearest' });
+        const step = k === 'j' || e.key === 'ArrowDown' ? 1 : -1;
+        const cur = selectedItemId ? ids.indexOf(selectedItemId) : -1;
+        const nextId = ids[Math.min(ids.length - 1, Math.max(0, cur + step))]!;
+        void selectItemSafely(nextId);
+        rows.get(nextId)!.scrollIntoView({ block: 'nearest' });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -756,8 +968,9 @@ export function App() {
     composerSheetOpen,
     selectedItemId,
     selectedItem,
+    renewItemId,
     tab,
-    activeFocusItems,
+    goToTab,
     changeFocusMode,
     toggleTheme,
     handleUpdateItem,
@@ -890,7 +1103,7 @@ export function App() {
         if (nextStatus === 'done') {
           pushReceipt(
             `已完成 · ${item.title.slice(0, 22)}`,
-            res.nextOccurrenceItemId ? '周期事项已自动生成下一期' : undefined,
+            res.nextOccurrenceItemId ? '下一期已经排好' : undefined,
             '撤销',
             () => {
               void api.updateItem(item.id, { status: 'open' }).then(refreshSnapshot).catch(handleApiError);
@@ -1100,7 +1313,8 @@ export function App() {
     );
   }
 
-  const { dayNum, monthLabel, weekday } = formatMastheadDate(snapshot?.serverTime ?? new Date().toISOString());
+  const carryoverCount =
+    snapshot?.resurface.morningCarryoverCount ?? snapshot?.resurface.morningCarryover.length ?? 0;
   const capacityLimit = snapshot?.settings.todayCapacityLimit ?? 5;
   const agentPaused = snapshot ? !snapshot.settings.agentWritesEnabled : false;
   const isFreshWorkspace = allItems.length === 0 && allCaptures.length === 0;
@@ -1120,9 +1334,13 @@ export function App() {
       : tab === 'inbox'
         ? '收件箱'
         : tab === 'vault'
-          ? activeListSlug
-            ? displayListName(activeListSlug, listsMap)
-            : '资料库'
+          ? libraryView === 'agenda'
+            ? '接下来'
+            : libraryView === 'billing'
+              ? '续费账页'
+              : activeListSlug
+                ? displayListName(activeListSlug, listsMap)
+                : '资料库'
           : tab === 'agent'
             ? 'Agent'
             : '安全';
@@ -1130,127 +1348,58 @@ export function App() {
   const mobileDockKey = tab === 'security' ? null : tab;
   const isRescue = tab === 'focus' && focusMode === 'rescue';
 
-  const renderLedgerRow = (it: FolioItem, isEvening = false) => {
-    const isCompleting = Boolean(completingIds[it.id]);
-    const isChecked = isCompleting || it.status === 'done';
-    const activeSteps = (it.steps ?? []).filter((s) => s.acceptanceState !== 'dismissed');
-    const remindBadge = !isChecked ? formatRemindBadge(it.remindAt) : null;
-    const recBadge = formatRecurrenceRule(it.recurrenceRule, true);
-    const showSubmeta =
-      it.listSlug !== 'inbox' ||
-      Boolean(it.hardDeadlineAt) ||
-      Boolean(remindBadge) ||
-      Boolean(recBadge) ||
-      activeSteps.length > 0;
+  const renderLedgerRow = (it: FolioItem) => (
+    <LedgerRow
+      key={it.id}
+      item={it}
+      selected={selectedItemId === it.id}
+      completing={Boolean(completingIds[it.id])}
+      action={
+        CLOSED_STATUSES.has(it.status)
+          ? undefined
+          : {
+              label: it.horizon === 'evening' ? '移至今日' : it.horizon === 'now' ? '取消进行中' : '现在做',
+              onRun: () =>
+                void handleUpdateItem(it.id, { horizon: it.horizon === 'today' ? 'now' : 'today' }, it.etag),
+            }
+      }
+      onSelect={(target) => void selectItemSafely(target.id)}
+      onComplete={(target) => void handleCalmComplete(target)}
+    />
+  );
 
-    return (
-      <div
-        key={it.id}
-        id={`ledger-row-${it.id}`}
-        role="listitem"
-        tabIndex={0}
-        className="ledger-row"
-        data-item-id={it.id}
-        data-selected={selectedItemId === it.id ? 'true' : undefined}
-        data-agent-unclaimed={it.authoredBy === 'agent' ? 'true' : undefined}
-        data-completing={isCompleting ? 'true' : undefined}
-        onClick={() => void selectItemSafely(it.id)}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === 'Enter' || e.key.toLowerCase() === 'e') {
-            e.preventDefault();
-            void selectItemSafely(it.id);
-          } else if (e.key === ' ') {
-            e.preventDefault();
-            void handleCalmComplete(it);
-          }
-        }}
-      >
-        <InkCheck
-          checked={isChecked}
-          horizon={it.horizon}
-          label={`${isChecked ? '取消完成' : '勾选完成'} ${it.title}`}
-          onToggle={(e) => {
-            e.stopPropagation();
-            void handleCalmComplete(it);
-          }}
-        />
+  const renderDueBand = (limit: number) => (
+    <DueBand
+      items={dueItems.filter((i) => i.id !== rescuePinned?.id)}
+      reasonsById={snapshot?.todayReasonsById ?? {}}
+      limit={limit}
+      selectedItemId={selectedItemId}
+      completingIds={completingIds}
+      onSelect={(it) => void selectItemSafely(it.id)}
+      onComplete={(it) => void handleCalmComplete(it)}
+      onFocusItem={(it) => {
+        if (selectedItemId) void selectItemSafely(null);
+        if (focusMode !== 'rescue') changeFocusMode('rescue', it.id);
+        else setRescuePinnedId(it.id);
+      }}
+      onRenew={(it) => void openRenew(it.id)}
+      onSnooze={(id, preset) => handleSnoozeReminder(id, { preset })}
+    />
+  );
 
-        <div className="row-body">
-          <div className="row-title-line">
-            <span
-              className="row-title"
-              data-authored={it.authoredBy}
-              data-done={isChecked ? 'true' : undefined}
-              data-uncertain={it.confidence !== null && it.confidence < 0.85 ? 'true' : undefined}
-            >
-              <span className="row-title-text">{it.title}</span>
-            </span>
-            {it.visibility === 'private' && (
-              <span className="private-icon" title="私密条目">
-                <Lock size={11} strokeWidth={1.8} />
-              </span>
-            )}
-            <div className="row-telemetry">
-              <button
-                type="button"
-                className="row-action-btn"
-                title={isEvening ? '移至今日' : it.horizon === 'now' ? '取消进行中' : '设为现在做 (N)'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const nextHorizon: Horizon = isEvening ? 'today' : it.horizon === 'now' ? 'today' : 'now';
-                  void handleUpdateItem(it.id, { horizon: nextHorizon }, it.etag);
-                }}
-              >
-                {isEvening ? '移至今日' : it.horizon === 'now' ? '取消进行中' : '现在做'}
-              </button>
-              {it.effortMin != null && <span className="telemetry-num">{it.effortMin} 分钟</span>}
-              {it.dwellDays > 0 && <span className="telemetry-num">{it.dwellDays} 天</span>}
-              {it.horizon === 'now' && <span className="now-pip" title="正在进行" />}
-            </div>
-          </div>
-
-          {(it.firstStep || showSubmeta) && (
-            <div className="row-sub-line">
-              {it.firstStep && <span className="row-first-step">{it.firstStep}</span>}
-              {showSubmeta && (
-                <span className="row-submeta">
-                  {activeSteps.length > 0 && (
-                    <span>
-                      {activeSteps.filter((s) => s.isDone).length}/{activeSteps.length} 步
-                    </span>
-                  )}
-                  {remindBadge && (
-                    <span className="row-remind-chip mono">
-                      <Bell size={10.5} strokeWidth={1.85} />
-                      <span>{remindBadge}</span>
-                    </span>
-                  )}
-                  {recBadge && (
-                    <span className="row-rec-chip">
-                      <Repeat size={10.5} strokeWidth={1.85} />
-                      <span>{recBadge}</span>
-                    </span>
-                  )}
-                  {it.hardDeadlineAt && (
-                    <span className="deadline-chip">截止 {formatDeadline(it.hardDeadlineAt)}</span>
-                  )}
-                  {it.listSlug !== 'inbox' && (
-                    <span className="row-list-chip">
-                      <ListGlyph list={listsMap.get(it.listSlug)} size={11.5} />
-                      <span>{displayListName(it.listSlug, listsMap)}</span>
-                    </span>
-                  )}
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  };
+  // Charges already listed above are not "other" ones.
+  const quietChargeCount = autoChargeIds.filter((id) => !dueItems.some((i) => i.id === id)).length;
+  const whispers: Array<{ text: string; action: string; run: () => void; signal?: boolean }> = [];
+  if (proposalCount > 0) {
+    whispers.push({ text: `Agent 提交了 ${proposalCount} 项待确认修改`, action: '去确认', run: () => goToTab('agent'), signal: true });
+  }
+  if (rawCount > 0) whispers.push({ text: `收件箱有 ${rawCount} 条待整理`, action: '去整理', run: () => goToTab('inbox') });
+  if (focusMode === 'standard' && activeTodayPool.length > capacityLimit) {
+    whispers.push({ text: `今日排了 ${activeTodayPool.length} 项，超过 ${capacityLimit} 项`, action: '切到精简', run: () => changeFocusMode('floor') });
+  }
 
   return (
+    <WorkspaceContext.Provider value={workspace}>
     <div className="folio-stage">
       {/* 1. Window-light field: the thing every glass surface refracts */}
       <div className="desk-atmosphere" aria-hidden="true" />
@@ -1270,8 +1419,7 @@ export function App() {
               if (tab === 'focus' && focusMode === 'rescue') {
                 changeFocusMode('standard');
               }
-              setTab('focus');
-              setActiveListSlug(null);
+              goToTab('focus');
             }}
           />
         </div>
@@ -1359,7 +1507,7 @@ export function App() {
               type="button"
               className="liquid-surface mobile-util-btn"
               data-active={tab === 'security' ? 'true' : undefined}
-              onClick={() => setTab(tab === 'security' ? 'focus' : 'security')}
+              onClick={() => goToTab(tab === 'security' ? 'focus' : 'security')}
               aria-label="安全设置"
             >
               <GlassOptics />
@@ -1371,7 +1519,15 @@ export function App() {
 
       {/* 4. Centered Editorial Reading Canvas */}
       <main className="editorial-main" data-inspector-open={selectedItem ? 'true' : undefined}>
-        <div className={tab === 'agent' || tab === 'security' ? 'editorial-measure-wide' : 'editorial-measure'}>
+        <div
+          className={
+            tab === 'vault'
+              ? 'editorial-measure-library'
+              : tab === 'agent' || tab === 'security'
+                ? 'editorial-measure-wide'
+                : 'editorial-measure'
+          }
+        >
           {tab === 'focus' && (
             <>
               {focusMode !== 'rescue' ? (
@@ -1379,11 +1535,11 @@ export function App() {
                   {/* Editorial Masthead: Huge Instrument Serif Day + Carter Telemetry + PDA Bare Mode Switcher */}
                   <header className="masthead">
                     <div className="masthead-date-row">
-                      <h1 className="masthead-day">{dayNum}</h1>
+                      <h1 className="masthead-day">{Number(workspaceDate.slice(8, 10))}</h1>
                       <div className="masthead-date-meta">
                         <div className="masthead-month-row">
-                          <span className="masthead-month">{monthLabel}</span>
-                          <span className="masthead-weekday">{weekday}</span>
+                          <span className="masthead-month">{Number(workspaceDate.slice(5, 7))}月</span>
+                          <span className="masthead-weekday">{weekdayOf(workspaceDate)}</span>
                         </div>
                         <div className="telemetry-whisper">
                           {activeTodayPool.length > 0 ? `${activeTodayPool.length} 项待办` : '没有待办'}
@@ -1419,46 +1575,27 @@ export function App() {
                     capacityLimit={capacityLimit}
                   />
 
-                  {/* Quiet Action Whisper Bar (only when actionable) */}
-                  {(proposalCount > 0 || rawCount > 0) && (
-                    <div className="whisper-bar" data-tone={proposalCount > 0 ? 'signal' : 'sage'}>
-                      <div className="whisper-left">
-                        <span className="whisper-dot" aria-hidden="true" />
-                        <span className="whisper-text">
-                          {proposalCount > 0
-                            ? `Agent 提交了 ${proposalCount} 项待确认修改`
-                            : `收件箱有 ${rawCount} 条待整理记录`}
-                        </span>
-                      </div>
-                      <div className="whisper-actions">
-                        {proposalCount > 0 && (
-                          <button type="button" className="whisper-link" onClick={() => setTab('agent')}>
-                            去确认
+                  {/* Everything that wants an answer shares one quiet strip */}
+                  {whispers.length > 0 && (
+                    <div className="whisper-bar">
+                      {whispers.map((w) => (
+                        <div key={w.action} className="whisper-item">
+                          <span className="whisper-dot" data-signal={w.signal ? 'true' : undefined} aria-hidden="true" />
+                          <span className="whisper-text">{w.text}</span>
+                          <button type="button" className="whisper-link" onClick={w.run}>
+                            {w.action}
                           </button>
-                        )}
-                        {rawCount > 0 && (
-                          <button type="button" className="whisper-link" onClick={() => setTab('inbox')}>
-                            查看 ({rawCount})
-                          </button>
-                        )}
-                      </div>
+                        </div>
+                      ))}
                     </div>
                   )}
 
-                  {focusMode === 'standard' && activeTodayPool.length > capacityLimit && (
-                    <div className="whisper-bar">
-                      <div className="whisper-left">
-                        <span className="whisper-dot" aria-hidden="true" />
-                        <span className="whisper-text">
-                          今日已安排 {activeTodayPool.length} 项（上限 {capacityLimit}）
-                        </span>
-                      </div>
-                      <div className="whisper-actions">
-                        <button type="button" className="whisper-link" onClick={() => changeFocusMode('floor')}>
-                          切到精简
-                        </button>
-                      </div>
-                    </div>
+                  {renderDueBand(DUE_LIMIT)}
+                  {quietChargeCount > 0 && (
+                    <button type="button" className="charge-line" onClick={() => openLibrary('billing')}>
+                      今日另有 {quietChargeCount} 项自动扣费参考
+                      <ChevronRight size={13} aria-hidden="true" />
+                    </button>
                   )}
 
                   {/* Sleek Desktop Inline Borderless Quick-Drop */}
@@ -1486,7 +1623,7 @@ export function App() {
                               >
                                 {carryoverExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                                 <span>
-                                  昨天留下 {snapshot.resurface.morningCarryoverCount ?? snapshot.resurface.morningCarryover.length} 件
+                                  昨天留下 {carryoverCount} 件
                                 </span>
                               </button>
                               <div className="carryover-quick-actions">
@@ -1510,6 +1647,13 @@ export function App() {
                             </div>
                             {carryoverExpanded && (
                               <div className="stale-list">
+                                {carryoverCount > snapshot.resurface.morningCarryover.length && (
+                                  <p className="section-note carryover-note">
+                                    这里列出最早的 {snapshot.resurface.morningCarryover.length} 件，另有{' '}
+                                    {carryoverCount - snapshot.resurface.morningCarryover.length} 件。上面的按钮会一次处理全部{' '}
+                                    {carryoverCount} 件。
+                                  </p>
+                                )}
                                 {snapshot.resurface.morningCarryover.map((ci) => (
                                   <div key={ci.id} className="stale-row">
                                     <button
@@ -1620,7 +1764,7 @@ export function App() {
                                 className="quick-15m-toggle"
                                 aria-pressed={quickFilter15m}
                                 onClick={() => setQuickFilter15m((v) => !v)}
-                                title="仅看低精力或 15 分钟内可完成的小事"
+                                title="只看低精力或 15 分钟内能做完的事，今晚的也一起筛"
                               >
                                 ≤15分
                               </button>
@@ -1676,7 +1820,7 @@ export function App() {
                           {quickFilter15m
                             ? '点一下关闭筛选就能回到完整今日列表'
                             : isFreshWorkspace
-                            ? '随手记下一件，或者交给 Agent 整理'
+                              ? '随手记下一件，或者交给 Agent 整理'
                             : doneTodayItems.length > 0
                               ? `今天已完成 ${doneTodayItems.length} 项`
                               : vaultCount > 0
@@ -1726,7 +1870,7 @@ export function App() {
                                 <button
                                   type="button"
                                   className="bare-link"
-                                  onClick={() => setTab('vault')}
+                                  onClick={() => goToTab('vault')}
                                 >
                                   查看资料库
                                 </button>
@@ -1737,38 +1881,42 @@ export function App() {
                       </div>
                     ) : focusMode === 'standard' && todayGrouped ? (
                       <div>
-                        {Array.from(
-                          activeFocusItems.reduce((acc, it) => {
-                            const key = it.listSlug || 'inbox';
-                            const arr = acc.get(key) ?? [];
-                            arr.push(it);
-                            acc.set(key, arr);
-                            return acc;
-                          }, new Map<string, FolioItem[]>())
-                        ).map(([slug, groupItems]) => {
-                          const bucket = listsMap.get(slug);
+                        {(snapshot?.lists ?? []).map((bucket) => {
+                          const groupItems = activeFocusItems.filter((it) => it.listSlug === bucket.slug);
+                          if (groupItems.length === 0) return null;
+                          const open = !collapsedLists.has(bucket.slug);
                           return (
-                            <div key={slug} className="today-group-block">
+                            <div key={bucket.slug} className="today-group-block">
                               <div className="today-group-head">
-                                <span className="today-group-title">
+                                <button
+                                  type="button"
+                                  className="today-group-title"
+                                  aria-expanded={open}
+                                  onClick={() => toggleListCollapsed(bucket.slug)}
+                                >
+                                  {open ? (
+                                    <ChevronDown size={13} aria-hidden="true" />
+                                  ) : (
+                                    <ChevronRight size={13} aria-hidden="true" />
+                                  )}
                                   <ListGlyph list={bucket} size={13} />
-                                  <span>{displayListName(slug, listsMap)}</span>
+                                  <span>{displayListName(bucket)}</span>
                                   <span className="mono list-index-count">{groupItems.length}</span>
-                                </span>
-                                {bucket?.description && (
-                                  <span className="today-group-desc">{bucket.description}</span>
-                                )}
+                                </button>
+                                {bucket.description && <span className="today-group-desc">{bucket.description}</span>}
                               </div>
-                              <div className="ledger-list" role="list">
-                                {groupItems.map((it) => renderLedgerRow(it, false))}
-                              </div>
+                              {open && (
+                                <div className="ledger-list" role="list">
+                                  {groupItems.map(renderLedgerRow)}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
                       </div>
                     ) : (
                       <div className="ledger-list" role="list">
-                        {activeFocusItems.map((it) => renderLedgerRow(it, false))}
+                        {activeFocusItems.map(renderLedgerRow)}
                       </div>
                     )}
                   </section>
@@ -1789,7 +1937,7 @@ export function App() {
                       </div>
                       {eveningExpanded && (
                         <div className="ledger-list" role="list">
-                          {eveningItems.map((it) => renderLedgerRow(it, true))}
+                          {eveningItems.map(renderLedgerRow)}
                         </div>
                       )}
                     </section>
@@ -1811,21 +1959,26 @@ export function App() {
                       </div>
                       {doneExpanded && (
                         <div className="ledger-list" role="list">
-                          {doneTodayItems.map((it) => renderLedgerRow(it, false))}
+                          {doneTodayItems.map(renderLedgerRow)}
                         </div>
                       )}
                     </section>
                   )}
                 </>
-              ) : rescueItem ? (
+              ) : (
+                <>
+              {rescueItem ? (
                 /* Pure Full-Screen Sanctuary Instrument */
                 <ChronographDial
                   item={rescueItem}
-                  index={rescueOffset % activeTodayPool.length}
-                  total={activeTodayPool.length}
+                  index={rescuePinned ? 0 : rescueOffset % activeTodayPool.length}
+                  total={rescuePinned ? 1 : activeTodayPool.length}
                   listsMap={listsMap}
                   onComplete={() => void handleCalmComplete(rescueItem)}
-                  onNext={() => setRescueOffset((n) => (n + 1) % activeTodayPool.length)}
+                  onNext={() => {
+                    if (rescuePinned) setRescuePinnedId(null);
+                    else setRescueOffset((n) => (n + 1) % activeTodayPool.length);
+                  }}
                   onOpenDetail={() => void selectItemSafely(rescueItem.id)}
                   onExit={() => changeFocusMode('standard')}
                   onTimerFinished={() => {
@@ -1860,6 +2013,9 @@ export function App() {
                   </div>
                 </div>
               )}
+              {renderDueBand(1)}
+                </>
+              )}
             </>
           )}
 
@@ -1869,19 +2025,11 @@ export function App() {
             </header>
           )}
 
-          {(tab === 'inbox' || tab === 'vault') && (
-            <VaultView
-              mode={tab}
+          {tab === 'inbox' && (
+            <InboxView
               captures={allCaptures}
-              items={allItems}
-              lists={snapshot?.lists ?? []}
               attachments={allAttachments}
-              activeListSlug={activeListSlug}
-              forgottenGems={snapshot?.resurface.forgottenGems ?? []}
               highlightCaptureId={highlightCaptureId}
-              onSelectListSlug={(slug) => setActiveListSlug(slug)}
-              onClearListFilter={() => setActiveListSlug(null)}
-              onSelectItem={(it) => void selectItemSafely(it.id)}
               onQuickTriage={async (cap, horizon, kind) => {
                 try {
                   const res = await api.triageCapture(cap.id, {
@@ -1929,13 +2077,43 @@ export function App() {
                   handleApiError(err);
                 }
               }}
+              onChanged={async () => {
+                await refreshSnapshot();
+              }}
+              onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
+              onError={handleApiError}
+            />
+          )}
+
+          {tab === 'vault' && (
+            <VaultView
+              view={libraryView}
+              rev={rev}
+              items={liveItems}
+              itemsById={itemsById}
+              lists={snapshot?.lists ?? []}
+              groups={snapshot?.listGroups ?? []}
+              activeListSlug={activeListSlug}
+              forgottenGems={snapshot?.resurface.forgottenGems ?? []}
+              selectedItemId={selectedItemId}
+              completingIds={completingIds}
+              onOpenView={openLibrary}
+              onOpenList={(slug) => {
+                setLibraryView('items');
+                setActiveListSlug(slug);
+              }}
+              onOpenItem={(id) => void selectItemSafely(id)}
+              onComplete={(it) => void handleCalmComplete(it)}
+              onRenew={(id) => void openRenew(id)}
+              onMergeList={handleMergeList}
+              onGoToday={() => goToTab('focus')}
               onPromoteItem={async (it, horizon) => {
                 const updated = await handleUpdateItem(it.id, { horizon }, it.etag);
                 if (updated) {
                   pushReceipt(`已将「${it.title.slice(0, 18)}」移至${HORIZON_LABELS[horizon]}`);
                 }
               }}
-              onListsChanged={async () => {
+              onChanged={async () => {
                 await refreshSnapshot();
               }}
               onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
@@ -2133,6 +2311,8 @@ export function App() {
           onOutsideClick={switchItemAt}
           onUpdate={handleUpdateItem}
           onSnoozeReminder={handleSnoozeReminder}
+          onRenew={() => void openRenew(selectedItem.id)}
+          paymentAliases={paymentAliases}
           onAddStep={async (id, title, isStarter) => {
             try {
               await api.addStep(id, title, isStarter);
@@ -2157,14 +2337,23 @@ export function App() {
         />
       )}
 
+      {renewItem && (
+        <RenewSheet
+          key={renewItem.id}
+          item={renewItem}
+          onClose={() => setRenewItemId(null)}
+          onRenew={(choice) => handleRenew(renewItem, choice)}
+        />
+      )}
+
       {/* 7b. Command Palette (Cmd/Ctrl+K) */}
       <CommandPalette
         open={cmdOpen}
         onClose={() => setCmdOpen(false)}
-        onNavigate={(nextTab) => {
-          setTab(nextTab);
-          if (nextTab !== 'vault') setActiveListSlug(null);
-        }}
+        localItems={liveItems}
+        localCaptures={allCaptures}
+        onNavigate={goToTab}
+        onOpenLibrary={openLibrary}
         onSetFocusMode={(m) => {
           setTab('focus');
           changeFocusMode(m);
@@ -2218,5 +2407,6 @@ export function App() {
         ))}
       </div>
     </div>
+    </WorkspaceContext.Provider>
   );
 }

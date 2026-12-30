@@ -1,8 +1,13 @@
 import type {
+  AgendaResponse,
+  BillingSummaryResponse,
   CapabilityTokenRecord,
   ChangeProposal,
   FolioItem,
+  ListBucket,
+  ListGroup,
   RawCapture,
+  RenewChoice,
   WorkspaceSettings,
   WorkspaceSnapshot,
 } from './types';
@@ -27,11 +32,22 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
     credentials: 'same-origin',
   });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    error?: { type?: string; message?: string };
-  } & T;
-  if (!res.ok) {
+  let data: ({ ok?: boolean; error?: { type?: string; message?: string } } & T) | undefined;
+  try {
+    data = (await res.json()) as {
+      ok?: boolean;
+      error?: { type?: string; message?: string };
+    } & T;
+  } catch (err) {
+    if (init.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw err;
+    }
+    if (res.ok) {
+      throw new ApiError(res.status, 'invalid_json', '服务器返回了无法解析的内容');
+    }
+    data = {} as { ok?: boolean; error?: { type?: string; message?: string } } & T;
+  }
+  if (!res.ok || data.ok === false) {
     throw new ApiError(res.status, data.error?.type || 'http_error', data.error?.message || `请求失败（${res.status}）`);
   }
   return data;
@@ -128,10 +144,27 @@ export const api = {
 
   getSnapshot: () => apiFetch<{ ok: boolean } & WorkspaceSnapshot>('/api/v1/snapshot'),
 
-  search: (q: string, signal?: AbortSignal) =>
+  getAgenda: (days: number, signal?: AbortSignal) =>
+    apiFetch<AgendaResponse>(`/api/v1/agenda?days=${days}`, { signal }),
+
+  getBillingSummary: (days: 30 | 90, signal?: AbortSignal) =>
+    apiFetch<BillingSummaryResponse>(`/api/v1/billing/summary?days=${days}`, { signal }),
+
+  getItem: (itemId: string) =>
+    apiFetch<{ ok: boolean; item: FolioItem }>(`/api/v1/items/${encodeURIComponent(itemId)}`),
+
+  renewItem: (itemId: string, ifMatchEtag: string, choice: RenewChoice) => {
+    const body = 'followCycle' in choice ? { ifMatchEtag } : { ifMatchEtag, ...choice };
+    return apiFetch<{ ok: boolean; completedItem: FolioItem; nextItem: FolioItem | null }>(
+      `/api/v1/items/${encodeURIComponent(itemId)}/renew`,
+      { method: 'POST', body: JSON.stringify(body) }
+    );
+  },
+
+  search: (q: string, opts: { activeOnly?: boolean; signal?: AbortSignal } = {}) =>
     apiFetch<{ ok: boolean; items: FolioItem[]; captures: RawCapture[]; softTimeHint: string | null }>(
-      `/api/v1/search?q=${encodeURIComponent(q)}`,
-      { signal }
+      `/api/v1/search?q=${encodeURIComponent(q)}${opts.activeOnly ? '&activeOnly=true' : ''}`,
+      { signal: opts.signal }
     ),
 
   appendCapture: (input: {
@@ -221,6 +254,8 @@ export const api = {
       description?: string;
       pinned?: boolean;
       archived?: boolean;
+      groupId?: string | null;
+      ifMatchVersion?: number;
     }
   ) =>
     apiFetch<{ ok: boolean; list: import('./types').ListBucket; runId: string }>(
@@ -233,6 +268,34 @@ export const api = {
       `/api/v1/lists/${encodeURIComponent(sourceSlug)}/merge`,
       { method: 'POST', body: JSON.stringify({ targetSlug, archiveSource }) }
     ),
+
+  createListGroup: (name: string) =>
+    apiFetch<{ ok: boolean; group: ListGroup }>('/api/v1/list-groups', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+
+  updateListGroup: (id: string, name: string, ifMatchVersion: number) =>
+    apiFetch<{ ok: boolean; group: ListGroup }>(`/api/v1/list-groups/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name, ifMatchVersion }),
+    }),
+
+  /** Its lists return to the directory root. No item is touched. */
+  dissolveListGroup: (id: string) =>
+    apiFetch<{ ok: boolean; deleted: boolean }>(`/api/v1/list-groups/${encodeURIComponent(id)}?dissolve=true`, {
+      method: 'DELETE',
+    }),
+
+  reorderLists: (body: {
+    orderedSlugs?: string[];
+    orderedGroupIds?: string[];
+    moves?: Array<{ slug: string; groupId: string | null }>;
+  }) =>
+    apiFetch<{ ok: boolean; lists: ListBucket[]; groups: ListGroup[] }>('/api/v1/lists/reorder', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   approveProposal: (id: string) =>
     apiFetch<{ ok: boolean; proposal: ChangeProposal }>(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {

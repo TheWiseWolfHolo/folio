@@ -1,7 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Archive, Bell, Calendar, Check, ChevronDown, Lock, Plus, Quote, Repeat, RotateCcw, Tag, X } from 'lucide-react';
-import { displayListName, formatLocalDate, formatRecurrenceRule, formatRemindBadge, KIND_LABELS } from '../lib/format';
+import { daysInMonth, deadlineDay, isRenewable, periodDay } from '../lib/dates';
+import {
+  displayListName,
+  formatLocalDate,
+  formatRecurrenceRule,
+  formatRemindBadge,
+  isPastInstant,
+  KIND_LABELS,
+} from '../lib/format';
+import { useWorkspace } from '../lib/workspace';
 import { AttachmentStrip } from './AttachmentStrip';
+import { BillingSection } from './BillingSection';
 import { InkCheck } from './InkCheck';
 import { LiquidSurface } from './LiquidSurface';
 import { ListGlyph } from './ListGlyph';
@@ -33,6 +43,10 @@ interface SideFolioProps {
     itemId: string,
     body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
   ) => Promise<FolioItem | null>;
+  /** Opens the next-date sheet. Unsaved edits are flushed by the parent first. */
+  onRenew: () => void;
+  /** Card names already in use, offered as shortcuts. */
+  paymentAliases: string[];
   onAddStep: (itemId: string, title: string, isStarter?: boolean) => Promise<void>;
   onToggleStep: (
     itemId: string,
@@ -44,6 +58,8 @@ interface SideFolioProps {
   onNotify?: (label: string, sub?: string, tone?: 'sage' | 'signal' | 'danger') => void;
   onError?: (err: unknown) => void;
 }
+
+type RecurrenceKind = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'every_months' | 'yearly' | 'after_done';
 
 const HORIZON_OPTIONS: Array<{ value: Horizon; label: string }> = [
   { value: 'now', label: '现在' },
@@ -66,6 +82,8 @@ export function SideFolio({
   onOutsideClick,
   onUpdate,
   onSnoozeReminder,
+  onRenew,
+  paymentAliases,
   onAddStep,
   onToggleStep,
   onOpenCapture,
@@ -73,6 +91,7 @@ export function SideFolio({
   onNotify,
   onError,
 }: SideFolioProps) {
+  const { today, zone } = useWorkspace();
   const [title, setTitle] = useState(item.title);
   const [bodyMd, setBodyMd] = useState(item.bodyMd);
   const [firstStep, setFirstStep] = useState(item.firstStep ?? '');
@@ -86,10 +105,12 @@ export function SideFolio({
   const [customRemindTime, setCustomRemindTime] = useState('09:00');
   const [remindBusy, setRemindBusy] = useState(false);
   const [recPickerOpen, setRecPickerOpen] = useState(false);
-  const [recKind, setRecKind] = useState<'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'after_done'>('none');
+  const [recKind, setRecKind] = useState<RecurrenceKind>('none');
   const [recWeekdays, setRecWeekdays] = useState<number[]>([1]);
   const [recMonthDay, setRecMonthDay] = useState('1');
   const [recAfterDays, setRecAfterDays] = useState('3');
+  const [recInterval, setRecInterval] = useState(3);
+  const [recYearMonth, setRecYearMonth] = useState('1');
 
   const etagRef = useRef(item.etag);
   const focusedFieldRef = useRef<string | null>(null);
@@ -389,6 +410,10 @@ export function SideFolio({
       return;
     }
     const r = item.recurrenceRule ?? '';
+    // A fresh calendar rule starts from the day this item already points at.
+    const start = periodDay(item, today, zone);
+    setRecMonthDay(String(Number(start.slice(8, 10))));
+    setRecYearMonth(String(Number(start.slice(5, 7))));
     if (!r) {
       setRecKind('none');
     } else if (r === 'daily') {
@@ -406,6 +431,15 @@ export function SideFolio({
     } else if (r.startsWith('monthly:')) {
       setRecKind('monthly');
       setRecMonthDay(String(Math.min(31, Math.max(1, Number(r.slice(8)) || 1))));
+    } else if (r.startsWith('every_months:')) {
+      const [, interval, day] = r.split(':');
+      setRecKind('every_months');
+      setRecInterval(Number(interval));
+      setRecMonthDay(day!);
+    } else if (r.startsWith('yearly:')) {
+      setRecKind('yearly');
+      setRecYearMonth(String(Number(r.slice(7, 9))));
+      setRecMonthDay(String(Number(r.slice(10))));
     } else if (r.startsWith('after_done:')) {
       setRecKind('after_done');
       setRecAfterDays(String(Math.min(365, Math.max(1, Number(r.slice(11)) || 3))));
@@ -420,15 +454,30 @@ export function SideFolio({
     if (ok) setRecPickerOpen(false);
   }
 
-  const remindLabel = formatRemindBadge(item.remindAt);
+  function saveYearly() {
+    const month = Number(recYearMonth);
+    const day = Number(recMonthDay);
+    // February 29 is a valid yearly day. Common years fall back to the 28th.
+    if (month < 1 || month > 12 || day < 1 || day > daysInMonth(2024, month)) {
+      onNotify?.('这个日期不存在', '检查一下月份和日子', 'signal');
+      return;
+    }
+    void saveRecurrence(`yearly:${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`);
+  }
+
+  const renewable = !isClosed && isRenewable(item);
+  const deadline = deadlineDay(item.hardDeadlineAt, zone);
+  const remindPast = !isClosed && isPastInstant(item.remindAt);
+  const remindLabel = formatRemindBadge(item.remindAt, zone, today);
   const remindAssurance = (() => {
     if (!item.remindAt || isClosed) return null;
     if (reminderDelivery?.telegramState === 'failed') {
-      return { text: 'Telegram 发送失败', tone: 'danger' as const };
+      return { text: `${remindPast ? '已到点，' : ''}Telegram 发送失败`, tone: 'danger' as const };
     }
     if (reminderDelivery?.telegramState === 'sent') {
-      return { text: '已通过 Telegram 提醒', tone: 'sage' as const };
+      return { text: `${remindPast ? '已到点，' : ''}已通过 Telegram 提醒`, tone: 'sage' as const };
     }
+    if (remindPast) return { text: '已到点', tone: 'due' as const };
     if (reminderDelivery?.iosScheduled) {
       return { text: '手机已排好', tone: 'sage' as const };
     }
@@ -464,12 +513,18 @@ export function SideFolio({
       >
         <div className="folio-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            {renewable && (
+              <button type="button" className="btn-ink btn-xs" onClick={onRenew}>
+                <Check size={12} strokeWidth={2} />
+                <span>已续费</span>
+              </button>
+            )}
             <button
               type="button"
-              className={isClosed ? 'btn-secondary btn-xs' : 'btn-ink btn-xs'}
+              className={isClosed || renewable ? 'btn-secondary btn-xs' : 'btn-ink btn-xs'}
               onClick={() => void enqueuePatch({ status: isClosed ? 'open' : 'done' })}
             >
-              {isClosed ? <RotateCcw size={12} strokeWidth={1.9} /> : <Check size={12} strokeWidth={2} />}
+              {isClosed ? <RotateCcw size={12} strokeWidth={1.9} /> : !renewable && <Check size={12} strokeWidth={2} />}
               <span>{isClosed ? '重新打开' : '完成'}</span>
             </button>
 
@@ -593,7 +648,7 @@ export function SideFolio({
             </div>
 
             <div className="prop-row">
-              <span className="prop-key">分组</span>
+              <span className="prop-key">清单</span>
               <div className="prop-select-wrap prop-select-with-glyph">
                 <ListGlyph list={lists.find((l) => l.slug === item.listSlug)} size={13} />
                 <select
@@ -685,7 +740,7 @@ export function SideFolio({
                     data-empty={!remindLabel ? 'true' : undefined}
                     onClick={openRemindPicker}
                   >
-                    <Bell size={12.5} strokeWidth={1.75} style={{ color: remindLabel ? 'var(--signal)' : 'var(--muted)', flexShrink: 0 }} />
+                    <Bell size={12.5} strokeWidth={1.75} style={{ color: remindPast ? 'var(--tone-amber)' : remindLabel ? 'var(--ink-2)' : 'var(--muted)', flexShrink: 0 }} />
                     <span className={remindLabel ? 'mono' : undefined}>{remindLabel ?? '未设置'}</span>
                   </button>
                   {item.remindAt && (
@@ -705,6 +760,7 @@ export function SideFolio({
                 {remindAssurance && (
                   <div className="remind-assurance" data-tone={remindAssurance.tone}>
                     {remindAssurance.text}
+                    {item.remindOrigin === 'agent' && ' · Agent 设的'}
                     {item.visibility === 'private' && ' · 私密脱敏'}
                   </div>
                 )}
@@ -798,6 +854,8 @@ export function SideFolio({
                       ['weekdays', '工作日'],
                       ['weekly', '每周'],
                       ['monthly', '每月'],
+                      ['every_months', '每 N 月'],
+                      ['yearly', '每年'],
                       ['after_done', '完成后隔 N 天'],
                     ] as const
                   ).map(([k, lbl]) => (
@@ -888,6 +946,92 @@ export function SideFolio({
                   </div>
                 )}
 
+                {recKind === 'every_months' && (
+                  <div className="rec-detail-row">
+                    <span className="rec-word">每</span>
+                    <span className="folio-select-wrap rec-interval">
+                      <select
+                        className="meta-input mono"
+                        aria-label="间隔月数"
+                        value={recInterval}
+                        onChange={(e) => setRecInterval(Number(e.target.value))}
+                      >
+                        {[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((n) => (
+                          <option key={n} value={n}>
+                            {n}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown size={12} className="folio-select-chevron" aria-hidden="true" />
+                    </span>
+                    <span className="rec-word">个月的</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="几号"
+                      className="meta-input mono rec-num"
+                      value={recMonthDay}
+                      onChange={(e) => setRecMonthDay(e.target.value.replace(/\D/g, '').slice(0, 2))}
+                    />
+                    <span className="rec-word">日</span>
+                    <button
+                      type="button"
+                      className="btn-ink btn-xs"
+                      onClick={() => {
+                        const n = Math.min(31, Math.max(1, Number(recMonthDay) || 1));
+                        void saveRecurrence(`every_months:${recInterval}:${n}`);
+                      }}
+                    >
+                      保存
+                    </button>
+                    <div className="prop-quick-chips">
+                      {(
+                        [
+                          [3, '季付'],
+                          [6, '半年付'],
+                        ] as const
+                      ).map(([n, label]) => (
+                        <button
+                          key={n}
+                          type="button"
+                          className="prop-pill"
+                          aria-pressed={recInterval === n}
+                          onClick={() => setRecInterval(n)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {recKind === 'yearly' && (
+                  <div className="rec-detail-row">
+                    <span className="rec-word">每年</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="月份"
+                      className="meta-input mono rec-num"
+                      value={recYearMonth}
+                      onChange={(e) => setRecYearMonth(e.target.value.replace(/\D/g, '').slice(0, 2))}
+                    />
+                    <span className="rec-word">月</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="几号"
+                      className="meta-input mono rec-num"
+                      value={recMonthDay}
+                      onChange={(e) => setRecMonthDay(e.target.value.replace(/\D/g, '').slice(0, 2))}
+                    />
+                    <span className="rec-word">日</span>
+                    <button type="button" className="btn-ink btn-xs" onClick={saveYearly}>
+                      保存
+                    </button>
+                  </div>
+                )}
+
                 {recKind === 'after_done' && (
                   <div className="rec-detail-row">
                     <span style={{ fontSize: 12, color: 'var(--muted)' }}>完成后隔</span>
@@ -916,16 +1060,16 @@ export function SideFolio({
                   </div>
                 )}
 
-                <div className="rec-hint">同一系列只保留 1 条未完成，漏做不会堆积逾期</div>
+                <div className="rec-hint">同一系列只保留 1 条未完成，漏做不会越堆越多</div>
               </div>
             )}
 
             <div className="prop-row">
               <span className="prop-key">截止日期</span>
               <div className="prop-date-wrap">
-                <div className="prop-date-trigger" data-empty={!item.hardDeadlineAt ? 'true' : undefined}>
-                  <span className={item.hardDeadlineAt ? 'mono' : undefined}>
-                    {item.hardDeadlineAt ? item.hardDeadlineAt.slice(0, 10) : '未设置'}
+                <div className="prop-date-trigger" data-empty={!deadline ? 'true' : undefined}>
+                  <span className={deadline ? 'mono' : undefined}>
+                    {deadline ?? '未设置'}
                   </span>
                   <Calendar size={13} strokeWidth={1.75} style={{ color: 'var(--muted)', flexShrink: 0 }} />
                 </div>
@@ -933,7 +1077,7 @@ export function SideFolio({
                   type="date"
                   aria-label="截止日期"
                   className="prop-date-native"
-                  value={item.hardDeadlineAt ? item.hardDeadlineAt.slice(0, 10) : ''}
+                  value={deadline ?? ''}
                   onChange={(e) => void enqueuePatch({ hardDeadlineAt: e.target.value || null })}
                 />
                 {item.hardDeadlineAt && (
@@ -949,6 +1093,13 @@ export function SideFolio({
               </div>
             </div>
           </div>
+
+          <BillingSection
+            key={`${item.id}:${JSON.stringify(item.billing ?? null)}`}
+            item={item}
+            aliases={paymentAliases}
+            onSave={(billing) => enqueuePatch({ billing })}
+          />
 
           {/* Sub-steps */}
           <div className="folio-section">

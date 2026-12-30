@@ -84,6 +84,8 @@ const ALL_AGENT_SCOPES = [
   'proposals:create',
   'proposals:read',
   'runs:rollback',
+  'billing:read',
+  'billing:write',
 ];
 
 const ALL_DEVICE_SCOPES = [
@@ -97,7 +99,7 @@ const ALL_DEVICE_SCOPES = [
   'realtime:sync',
 ];
 
-const READ_SCOPES = ['capture:read', 'inbox:read', 'tasks:read', 'vault:read', 'proposals:read'];
+const READ_SCOPES = ['capture:read', 'inbox:read', 'tasks:read', 'vault:read', 'proposals:read', 'billing:read'];
 
 const ROLE_PRESETS: Array<{
   id: string;
@@ -136,7 +138,7 @@ const ROLE_PRESETS: Array<{
   {
     id: 'steward',
     title: '全权管家',
-    desc: '可主动建组、改名、归并、分类整理与批注；私密清单仍完全隔离，所有批次可一键撤销',
+    desc: '可主动新建、改名、归并清单，分类整理与批注，也能看和改续费账单；私密清单仍完全隔离，所有批次可一键撤销',
     defaultName: '全权管家',
     kind: 'agt',
     writeMode: 'direct_safe',
@@ -188,12 +190,18 @@ const ROLE_PRESETS: Array<{
 ];
 
 const EXTRA_CAPABILITIES: Array<{ scope: string; label: string }> = [
-  { scope: 'lists:manage', label: '管理分组（新建/改名/归并）' },
-  { scope: 'tasks:organize', label: '调整分组与时间' },
+  { scope: 'lists:manage', label: '管理清单与分组' },
+  { scope: 'tasks:organize', label: '调整清单与时间' },
   { scope: 'tasks:complete', label: '标记完成' },
   { scope: 'tasks:archive', label: '归档条目' },
   { scope: 'runs:rollback', label: '允许自我撤销' },
+  { scope: 'billing:read', label: '查看续费账单' },
+  { scope: 'billing:write', label: '编辑续费账单' },
 ];
+
+/** Plain-language switches a token kind can carry. A read-only client can only ever look at bills. */
+const extraCapabilitiesFor = (kind: string) =>
+  kind === 'agt' ? EXTRA_CAPABILITIES : kind === 'ro' ? EXTRA_CAPABILITIES.filter((c) => c.scope === 'billing:read') : [];
 
 const DEFAULT_AGENT_PRESET = ROLE_PRESETS.find((p) => p.id === 'assistant') ?? ROLE_PRESETS[0]!;
 
@@ -596,9 +604,9 @@ export function SecurityView({
               </label>
             </div>
 
-            {kind === 'agt' && (
+            {extraCapabilitiesFor(kind).length > 0 && (
               <div className="extra-cap-row">
-                {EXTRA_CAPABILITIES.map((cap) => (
+                {extraCapabilitiesFor(kind).map((cap) => (
                   <label key={cap.scope} className="extra-cap-check">
                     <input
                       type="checkbox"
@@ -839,21 +847,23 @@ export function SecurityView({
                               ))}
                             </div>
                           </div>
-
-                          <div className="extra-cap-row">
-                            {EXTRA_CAPABILITIES.map((cap) => (
-                              <label key={cap.scope} className="extra-cap-check">
-                                <input
-                                  type="checkbox"
-                                  className="custom-check"
-                                  checked={editScopes.includes(cap.scope)}
-                                  onChange={() => toggleEditScope(cap.scope)}
-                                />
-                                <span>{cap.label}</span>
-                              </label>
-                            ))}
-                          </div>
                         </>
+                      )}
+
+                      {extraCapabilitiesFor(t.kind).length > 0 && (
+                        <div className="extra-cap-row">
+                          {extraCapabilitiesFor(t.kind).map((cap) => (
+                            <label key={cap.scope} className="extra-cap-check">
+                              <input
+                                type="checkbox"
+                                className="custom-check"
+                                checked={editScopes.includes(cap.scope)}
+                                onChange={() => toggleEditScope(cap.scope)}
+                              />
+                              <span>{cap.label}</span>
+                            </label>
+                          ))}
+                        </div>
                       )}
 
                       {(t.kind === 'agt' || t.kind === 'ro') && (

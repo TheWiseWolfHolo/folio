@@ -1,4 +1,6 @@
 export type ViewTab = 'focus' | 'inbox' | 'vault' | 'agent' | 'security';
+/** Which body the library shows beside its directory. */
+export type LibraryView = 'items' | 'agenda' | 'billing';
 export type FocusMode = 'standard' | 'floor' | 'rescue';
 export type Horizon = 'now' | 'today' | 'evening' | 'soon' | 'someday' | 'vault';
 export type ItemKind = 'task' | 'idea' | 'reference' | 'waiting_for' | 'project';
@@ -41,7 +43,19 @@ export type ListIcon =
   | 'calendar'
   | 'cpu';
 
+export interface ListGroup {
+  id: string;
+  name: string;
+  sortRank: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ListBucket {
+  /** Null keeps the list at the directory root. Groups never nest. */
+  groupId: string | null;
+  version: number;
   id: string;
   slug: string;
   name: string;
@@ -54,6 +68,7 @@ export interface ListBucket {
   aiHidden: boolean;
   archivedAt: string | null;
   authoredBy: 'system' | 'human' | 'agent';
+  sortRank: string;
   itemCount?: number;
 }
 
@@ -95,6 +110,32 @@ export interface RawCapture {
   createdAt: string;
 }
 
+export type SurfaceMode = 'normal' | 'forecast_only';
+
+/** The series definition. `anchorDate` keeps the intended day after a short month has clamped it. */
+export interface ItemSchedule {
+  basis: 'reminder' | 'deadline';
+  anchorDate: string;
+  timeZone: string;
+  leadDays: number | null;
+  reminderLocalTime: string | null;
+  surfaceMode?: SurfaceMode;
+}
+
+export interface ItemBilling {
+  /** Exact decimal string, up to four fraction digits. Never parse it into a float to add. */
+  amount: string;
+  /** Three uppercase letters. */
+  currency: string;
+  /** A nickname or card tail, never a full card number. */
+  paymentAlias: string;
+  settle: 'auto' | 'manual';
+  /** `forecast_only` keeps the item out of Today and reminders. It only shows in the billing ledger. */
+  mode: 'notify' | 'forecast_only';
+}
+
+export type TodayReason = 'planned' | 'reminder_today' | 'due_today' | 'due_past';
+
 export interface FolioItem {
   id: string;
   kind: ItemKind;
@@ -105,12 +146,16 @@ export interface FolioItem {
   status: ItemStatus;
   horizon: Horizon;
   listSlug: string;
+  /** Date-only `YYYY-MM-DD`, or an ISO instant with an offset. */
   hardDeadlineAt: string | null;
+  schedule: ItemSchedule | null;
+  billing?: ItemBilling;
   remindAt: string | null;
   remindOrigin?: 'human' | 'agent';
   recurrenceRule?: string | null;
   recurrenceSeriesId?: string | null;
   recurrenceSeq?: number | null;
+  snoozedUntil?: string | null;
   waitingOn: string | null;
   energyLevel: EnergyLevel | null;
   effortMin: number | null;
@@ -277,7 +322,86 @@ export interface PushStatusResponse {
   recentDeliveries: PushDeliveryRow[];
 }
 
+export interface AgendaEntry {
+  itemId: string;
+  title: string;
+  listSlug: string;
+  recurrenceSeriesId: string | null;
+  hardDeadlineAt: string | null;
+  remindAt: string | null;
+  date: string;
+  /** A later occurrence that does not exist as an item yet. It cannot be completed. */
+  projected: boolean;
+}
+
+export interface AgendaResponse {
+  ok: boolean;
+  workspaceDate: string;
+  nextDayAt: string;
+  windowDays: number;
+  /** Exclusive. */
+  windowEndDate: string;
+  todayItems: FolioItem[];
+  dueTodayItems: FolioItem[];
+  todayReasonsById: Record<string, TodayReason[]>;
+  overdueItems: FolioItem[];
+  upcoming: AgendaEntry[];
+}
+
+/** Currency code to exact decimal string, already added up by the server. */
+export type CurrencyTotals = Record<string, string>;
+
+export interface BillingForecastEntry extends AgendaEntry, ItemBilling {
+  chargeDate: string;
+}
+
+export interface BillingCard {
+  paymentAlias: string;
+  autoTotals: CurrencyTotals;
+  manualTotals: CurrencyTotals;
+  totals: CurrencyTotals;
+  items: BillingForecastEntry[];
+}
+
+export interface SilentBillingReference extends ItemBilling {
+  itemId: string;
+  title: string;
+  recurrenceRule: string | null;
+  hardDeadlineAt: string | null;
+  monthlyCost: string | null;
+}
+
+export interface BillingSummaryResponse {
+  ok: boolean;
+  workspaceDate: string;
+  windowDays: number;
+  /** Exclusive. */
+  windowEndDate: string;
+  byCard: BillingCard[];
+  overallTotals: CurrencyTotals;
+  silentReferences: SilentBillingReference[];
+  todayAutoCount: number;
+  unscheduledCount: number;
+}
+
+export type RenewPreset = '1m' | '3m' | '1y';
+
+/** Send exactly one of these three choices. */
+export type RenewChoice =
+  | { followCycle: true }
+  | { preset: RenewPreset }
+  | { nextDeadline: string }
+  | { stopRenewing: true };
+
 export interface WorkspaceSnapshot {
+  /** Calendar day in the workspace timezone. */
+  workspaceDate: string;
+  /** The instant that day ends. */
+  nextDayAt: string;
+  /** Items that surfaced through a date or reminder without being planned for today. */
+  dueTodayItems: FolioItem[];
+  todayReasonsById: Record<string, TodayReason[]>;
+  listGroups: ListGroup[];
   serverTime: string;
   rev: number;
   settings: WorkspaceSettings;
