@@ -1,0 +1,443 @@
+import SwiftUI
+
+struct ItemInspector: View {
+    let itemId: String
+    @Environment(AppModel.self) private var model
+    @Environment(BiometricGate.self) private var gate
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: ItemDraft?
+    @State private var conflicts: [ItemDraft.Field] = []
+    @State private var problem: String?
+    @State private var isSaving = false
+    @State private var isLeaving = false
+    @State private var newStep = ""
+    @State private var newTag = ""
+
+    /// 打开之后别处把它改成私密，也要锁上。
+    private var isLocked: Bool {
+        !gate.isOpen && (draft?.base.isPrivate == true || model.item(itemId)?.isPrivate == true)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                // 锁上时把表单整个撤下，旁白和外接键盘也碰不到。没存的编辑在 draft 里，验证后还在。
+                if isLocked {
+                    lockCover
+                } else if let current = draft {
+                    form(Binding(get: { draft ?? current }, set: { draft = $0 }))
+                } else if let problem {
+                    QuietNote(title: problem, actionLabel: "再试一次") { Task { await load() } }.padding(20)
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { PaperBackground() }
+            .toolbarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭", systemImage: "xmark") { if draft?.isDirty == true { isLeaving = true } else { dismiss() } }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("存") { Task { await save() } }
+                        .disabled(isSaving || isLocked || !conflicts.isEmpty || draft?.isDirty != true || draft?.isValid != true)
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .interactiveDismissDisabled(draft?.isDirty == true)
+        .task { await load() }
+        .confirmationDialog("改动还没存", isPresented: $isLeaving, titleVisibility: .visible) {
+            if conflicts.isEmpty, !isLocked { Button("存下再关") { Task { if await save() { dismiss() } } } }
+            Button("放弃改动", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) {}
+        }
+    }
+
+    private var lockCover: some View {
+        QuietNote(title: "这一条是私密的", detail: gate.problem, actionLabel: "验证后查看") { Task { await gate.unlock() } }
+            .padding(20)
+    }
+
+    // MARK: 表单
+
+    private func form(_ draft: Binding<ItemDraft>) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 26) {
+                if !conflicts.isEmpty { conflictBanner }
+                if let problem { Text(problem).font(.footnote).foregroundStyle(Palette.signalText) }
+                VStack(alignment: .leading, spacing: 14) {
+                    TextField("标题", text: draft.title, axis: .vertical)
+                        .font(.system(.title2, design: .serif))
+                        .foregroundStyle(Palette.ink)
+                    labeled("第一步") {
+                        TextField("两分钟内能动手的那一下", text: draft.firstStep, axis: .vertical).font(.body)
+                    }
+                }
+                statusActions(draft.wrappedValue)
+                schedule(draft)
+                steps(draft.wrappedValue.base)
+                labeled("备注") {
+                    TextField("补充说明，支持 Markdown", text: draft.bodyMd, axis: .vertical).lineLimit(3...)
+                }
+                agentNotes(draft.wrappedValue.base)
+                tags(draft)
+                provenance(draft.wrappedValue.base)
+            }
+            .padding(20)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .scrollEdgeEffectStyle(.soft, for: .all)
+    }
+
+    private func labeled<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.caption).foregroundStyle(Palette.muted)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var conflictBanner: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("这一条刚在别处改过").font(.subheadline.weight(.semibold)).foregroundStyle(Palette.ink)
+            Text("和你改的有冲突：" + conflicts.map { Labels.field($0.rawValue) }.joined(separator: "、") + "。你写的还在下面。")
+                .font(.footnote).foregroundStyle(Palette.ink2)
+            HStack(spacing: 10) {
+                Button("用我的") {
+                    conflicts = []
+                    Task { await save() }
+                }
+                Button("用最新版本") {
+                    draft?.acceptTheirs(conflicts)
+                    conflicts = []
+                }
+            }
+            .buttonStyle(.glass)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassEffect(.regular.tint(Palette.signal.opacity(0.14)), in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private func statusActions(_ draft: ItemDraft) -> some View {
+        let status = draft.base.status
+        return GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if status.isClosed {
+                    action("重新打开", "arrow.uturn.backward") { await apply(.open) }
+                } else {
+                    Button { Task { await apply(.done) } } label: { Label("完成", systemImage: "checkmark").frame(minHeight: 28) }
+                        .buttonStyle(.glassProminent)
+                    action(status == .active ? "暂停" : "进行中", status == .active ? "pause" : "play") {
+                        await apply(status == .active ? .open : .active)
+                    }
+                    action("专注", "timer") {
+                        if self.draft?.isDirty == true { guard await save() else { return } }
+                        model.startFocus(self.draft?.base ?? draft.base)
+                    }
+                    Menu {
+                        Button { Task { await apply(.wontDo) } } label: { Label("这件不做了", systemImage: "nosign") }
+                        Button { Task { await apply(.archived) } } label: { Label("归档", systemImage: "archivebox") }
+                    } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
+                        .buttonStyle(.glass)
+                        .accessibilityLabel("不做或归档")
+                }
+            }
+        }
+        .disabled(isSaving || !conflicts.isEmpty || !draft.isValid)
+    }
+
+    private func action(_ label: String, _ symbol: String, _ work: @escaping () async -> Void) -> some View {
+        Button { Task { await work() } } label: { Label(label, systemImage: symbol).frame(minHeight: 28) }
+            .buttonStyle(.glass)
+    }
+
+    private func schedule(_ draft: Binding<ItemDraft>) -> some View {
+        VStack(spacing: 0) {
+            row("时段") {
+                Picker("时段", selection: draft.horizon) {
+                    ForEach(Horizon.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+            }
+            row("清单") {
+                Picker("清单", selection: Binding(get: { draft.wrappedValue.listSlug }, set: { slug in
+                    // 私密清单强制加密，选进去或移出来时可见性一起改。
+                    if (slug == "private") != (draft.wrappedValue.listSlug == "private") {
+                        draft.wrappedValue.setPrivate(slug == "private")
+                    }
+                    draft.wrappedValue.listSlug = slug
+                })) {
+                    ForEach(listSlugs(draft.wrappedValue.listSlug), id: \.self) { Text(Labels.list($0, in: model.lists)).tag($0) }
+                }
+            }
+            row("精力") {
+                Picker("精力", selection: draft.energyLevel) {
+                    Text("不限").tag(EnergyLevel?.none)
+                    ForEach(EnergyLevel.allCases, id: \.self) { Text($0.label).tag(EnergyLevel?.some($0)) }
+                }
+            }
+            row("用时") {
+                Picker("用时", selection: draft.effortMin) {
+                    Text("未估").tag(Int?.none)
+                    ForEach(effortOptions(draft.wrappedValue.effortMin), id: \.self) { Text("\($0) 分钟").tag(Int?.some($0)) }
+                }
+            }
+            row("截止日期") { DeadlineControl(value: draft.hardDeadlineAt) }
+            row("私密") {
+                Toggle("私密", isOn: Binding(get: { draft.wrappedValue.visibility == .restricted },
+                                            set: { draft.wrappedValue.setPrivate($0) }))
+                    .labelsHidden()
+                    .tint(Palette.sage)
+            }
+        }
+        .pickerStyle(.menu)
+        .tint(Palette.ink)
+    }
+
+    private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack {
+            Text(label).font(.subheadline).foregroundStyle(Palette.muted)
+            Spacer(minLength: 12)
+            content()
+        }
+        .frame(minHeight: 48)
+        .overlay(alignment: .bottom) { Palette.line.frame(height: 1) }
+    }
+
+    private func listSlugs(_ current: String) -> [String] {
+        let slugs = model.lists.map(\.slug)
+        return slugs.contains(current) ? slugs : slugs + [current]
+    }
+
+    private func effortOptions(_ current: Int?) -> [Int] {
+        let common = [5, 10, 15, 25, 45, 60, 90, 120]
+        guard let current, !common.contains(current) else { return common }
+        return (common + [current]).sorted()
+    }
+
+    // MARK: 步骤
+
+    private func steps(_ item: FolioItem) -> some View {
+        labeled("步骤") {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(item.visibleSteps) { step in
+                    if step.acceptanceState == .proposed { proposedStep(step) } else { acceptedStep(step) }
+                }
+                HStack {
+                    TextField("加一步", text: $newStep).submitLabel(.done).onSubmit { addStep(item) }
+                    if !newStep.isEmpty { Button("添加") { addStep(item) }.buttonStyle(.glass) }
+                }
+                .frame(minHeight: 48)
+            }
+        }
+    }
+
+    private func acceptedStep(_ step: MicroStep) -> some View {
+        Button { Task { rebase(await model.setStep(step, isDone: !step.isDone)) } } label: {
+            HStack(spacing: 10) {
+                Image(systemName: step.isDone ? "checkmark.circle.fill" : "circle").foregroundStyle(step.isDone ? Palette.sage : Palette.muted)
+                Text(step.title).strikethrough(step.isDone).foregroundStyle(step.isDone ? Palette.muted : Palette.ink)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.busy.contains(step.id))
+        .accessibilityValue(step.isDone ? "已完成" : "未完成")
+    }
+
+    private func proposedStep(_ step: MicroStep) -> some View {
+        HStack(spacing: 8) {
+            Text(step.title).foregroundStyle(Palette.ink2)
+            Spacer(minLength: 0)
+            Button("采纳") { Task { rebase(await model.setStep(step, acceptance: .accepted)) } }
+            Button { Task { rebase(await model.setStep(step, acceptance: .dismissed)) } } label: { Image(systemName: "xmark") }
+                .accessibilityLabel("不要这一步")
+        }
+        .buttonStyle(.glass)
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) { Palette.signal.opacity(0.6).frame(width: 2) }
+        .frame(minHeight: 48)
+        .disabled(model.busy.contains(step.id))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Agent 建议的步骤")
+    }
+
+    private func addStep(_ item: FolioItem) {
+        let title = newStep.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        newStep = ""
+        Task {
+            if let saved = await model.addStep(title, to: item.id, isStarter: false) {
+                rebase(saved)
+            } else if newStep.isEmpty {
+                newStep = title
+            }
+        }
+    }
+
+    // MARK: 标签与来源
+
+    private func tags(_ draft: Binding<ItemDraft>) -> some View {
+        labeled("标签") {
+            VStack(alignment: .leading, spacing: 8) {
+                FlowLayout(spacing: 8) {
+                    ForEach(draft.wrappedValue.tags, id: \.self) { tag in
+                        Button { draft.wrappedValue.tags.removeAll { $0 == tag } } label: {
+                            Label("#" + tag, systemImage: "xmark").labelStyle(TagLabel())
+                        }
+                        .buttonStyle(.glass)
+                        .accessibilityLabel("移除标签 \(tag)")
+                    }
+                    // Agent 打的标签只读，点一下收为自己的。
+                    ForEach(draft.wrappedValue.base.aiTags.filter { !draft.wrappedValue.tags.contains($0) }, id: \.self) { tag in
+                        Button { draft.wrappedValue.addTag(tag) } label: { Label("#" + tag, systemImage: "plus").labelStyle(TagLabel()) }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Palette.muted)
+                            .frame(minHeight: 36)
+                            .accessibilityLabel("采纳 Agent 标签 \(tag)")
+                    }
+                }
+                TextField("加标签", text: $newTag)
+                    .submitLabel(.done)
+                    .onSubmit {
+                        draft.wrappedValue.addTag(newTag)
+                        newTag = ""
+                    }
+                    .frame(minHeight: 44)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func agentNotes(_ item: FolioItem) -> some View {
+        let notes = [item.aiSummary].compactMap { $0 }.filter { !$0.isEmpty }
+            + (item.annotations ?? []).filter { $0.status != "dismissed" }.map(\.content)
+        if !notes.isEmpty {
+            labeled("Agent 补充") {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(notes.enumerated()), id: \.offset) { Text($1).font(.subheadline).foregroundStyle(Palette.ink2) }
+                }
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) { Palette.signal.opacity(0.6).frame(width: 2) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func provenance(_ item: FolioItem) -> some View {
+        let source = item.sourceCaptureId.flatMap { id in model.captures.first { $0.id == id } }
+        VStack(alignment: .leading, spacing: 4) {
+            // 条目公开不代表它的原文也公开，原文自己的可见性单独看。
+            if let source, !model.isMasked(source) {
+                Text("来自 \(source.receiptLabel)，\(Labels.channel(source.sourceChannel))")
+                if source.rawText != item.title { Text(source.rawText).lineLimit(6).textSelection(.enabled) }
+            }
+            Text("创建于 \(Labels.relative(item.createdAt))，更新于 \(Labels.relative(item.updatedAt))")
+        }
+        .font(.caption)
+        .foregroundStyle(Palette.muted)
+    }
+
+    // MARK: 读写
+
+    private func load() async {
+        problem = nil
+        if draft == nil, let known = model.item(itemId) { draft = ItemDraft(known) }
+        do {
+            rebase(try await model.fetch(itemId))
+        } catch is CancellationError {
+        } catch {
+            problem = draft == nil ? FolioAPIError.message(for: error) : "没取到最新版本，显示的是上次同步的内容"
+        }
+    }
+
+    /// 换到新版本上，正在写的内容不动。
+    private func rebase(_ latest: FolioItem?) {
+        guard let latest else { return }
+        guard draft != nil else { return draft = ItemDraft(latest) }
+        let clashes = draft?.rebase(onto: latest) ?? []
+        conflicts += clashes.filter { !conflicts.contains($0) }
+    }
+
+    private func apply(_ status: ItemStatus) async {
+        if await save(status: status), status != .active, status != .open { dismiss() }
+    }
+
+    /// 存下改过的字段。遇到 412 先把输入合到最新版本上，没有重叠就自动再存一次，有重叠就停下来问。
+    @discardableResult
+    private func save(status: ItemStatus? = nil) async -> Bool {
+        guard !isSaving, conflicts.isEmpty, var current = draft, current.isValid else { return false }
+        isSaving = true
+        problem = nil
+        defer { isSaving = false }
+        for attempt in 0..<2 {
+            var patch = current.patch
+            if let status { patch[.status] = .string(status.rawValue) }
+            guard !patch.isEmpty else { return true }
+            do {
+                let saved = try await model.save(itemId, patch: patch, etag: current.base.etag)
+                draft?.settle(sent: current, saved: saved)
+                conflicts = []
+                Haptics.success()
+                if let status { model.say(status == .done ? "已完成" : "已标为\(status.label)", .done) }
+                return true
+            } catch let error as FolioAPIError where error.isConflict && attempt == 0 {
+                guard let latest = try? await model.fetch(itemId) else {
+                    problem = "这一条在别处改过，暂时取不到最新版本。你写的还在"
+                    return false
+                }
+                let clashes = draft?.rebase(onto: latest) ?? []
+                guard clashes.isEmpty, let rebased = draft else {
+                    conflicts = clashes
+                    Haptics.warning()
+                    return false
+                }
+                current = rebased
+            } catch {
+                problem = FolioAPIError.message(for: error) + "。你写的还在"
+                Haptics.warning()
+                return false
+            }
+        }
+        return false
+    }
+}
+
+private struct TagLabel: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.title
+            configuration.icon.imageScale(.small).opacity(0.6)
+        }
+        .font(.subheadline)
+    }
+}
+
+private struct DeadlineControl: View {
+    @Binding var value: String?
+
+    var body: some View {
+        if let raw = value {
+            HStack(spacing: 4) {
+                DatePicker("截止日期", selection: Binding(get: { WireDate.parse(raw) ?? Date() }, set: { value = WireDate.dayString(from: $0) }),
+                           displayedComponents: .date)
+                    .labelsHidden()
+                Button { value = nil } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.muted).frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("去掉截止日期")
+            }
+        } else {
+            Button("没有") { value = WireDate.dayString(from: Date()) }
+                .foregroundStyle(Palette.ink)
+                .frame(minHeight: 44)
+                .accessibilityLabel("设置截止日期")
+        }
+    }
+}

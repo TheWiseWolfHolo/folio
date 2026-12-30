@@ -1,0 +1,368 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  ALL_SCOPES,
+  createCapabilityToken,
+  FolioEngine,
+  hashOwnerPassphrase,
+  OWNER_PRINCIPAL,
+  randomHex,
+  runMigrations,
+} from '@folio/core';
+import { NodeSqliteAdapter } from '@folio/core/node-sqlite';
+import { LocalFsArchiveAdapter } from '@folio/core/local-fs';
+import { createFolioApp } from '../dist/app.js';
+import { InMemoryRealtimeHub } from '../dist/realtime.js';
+
+test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent MCP over Streamable HTTP & sync delta', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'folio-api-test-'));
+  const db = new NodeSqliteAdapter(join(dir, 'folio.db'));
+  await runMigrations(db);
+  const archive = new LocalFsArchiveAdapter(join(dir, 'archive'));
+  const pepper = randomHex(32);
+  const sessionSecret = randomHex(32);
+  const encryptionKey = randomHex(32);
+  const ownerHash = await hashOwnerPassphrase('super-strong-passphrase', 20000);
+  const realtime = new InMemoryRealtimeHub();
+  const seenEvents = [];
+  realtime.subscribe((ev) => seenEvents.push(ev));
+
+  const engine = new FolioEngine({
+    db,
+    archive,
+    encryptionKey,
+    onSyncEvent: (ev) => realtime.publish({ type: 'sync', ...ev, ts: new Date().toISOString() }),
+  });
+
+  const app = createFolioApp({
+    engine,
+    tokenPepper: pepper,
+    sessionSecret,
+    ownerPassphrase: ownerHash,
+    allowLocalOwnerBypass: false,
+    realtime,
+  });
+
+  try {
+    // 1. Fail-closed: unauthenticated snapshot must return 401
+    const unauth = await app.request('http://127.0.0.1:8787/api/v1/snapshot');
+    assert.equal(unauth.status, 401);
+
+    // 2. Owner signs in -> receives HttpOnly SameSite=Strict cookie
+    const badLogin = await app.request('http://127.0.0.1:8787/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: 'wrong' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const loginRes = await app.request('http://127.0.0.1:8787/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: 'super-strong-passphrase' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') || '';
+    assert.ok(setCookie.includes('folio_session='));
+    assert.ok(setCookie.includes('HttpOnly'));
+    assert.ok(setCookie.includes('SameSite=Strict'));
+    const cookieHeader = setCookie.split(';')[0];
+
+    // Owner creates a private encrypted item via REST API
+    const privRes = await app.request('http://127.0.0.1:8787/api/v1/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({
+        title: '私密医疗档案编号 314159',
+        listSlug: 'private',
+        horizon: 'vault',
+      }),
+    });
+    assert.equal(privRes.status, 201);
+
+    // 3. Issue a scoped Cloud Agent token via REST API
+    const tokRes = await app.request('http://127.0.0.1:8787/api/v1/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({
+        name: 'Cloud Agent HTTP',
+        kind: 'agt',
+        scopes: ['capture:append', 'capture:read', 'tasks:read', 'tasks:create', 'tasks:annotate'],
+      }),
+    });
+    assert.equal(tokRes.status, 201);
+    const tokBody = await tokRes.json();
+    const agentBearer = tokBody.plaintextToken;
+    assert.ok(agentBearer.startsWith('td_agt_live_'));
+
+    // 4. DNS-rebinding / Origin guard: /mcp MUST reject browser Origin headers (including null)
+    const originBlocked = await app.request('http://127.0.0.1:8787/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Origin: 'https://evil.example',
+        Authorization: `Bearer ${agentBearer}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    assert.equal(originBlocked.status, 403);
+
+    // 5. Legitimate Cloud Agent connects over Streamable HTTP /mcp
+    const listToolsRes = await app.request('http://127.0.0.1:8787/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${agentBearer}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    assert.equal(listToolsRes.status, 200);
+    const toolsJson = await listToolsRes.json();
+    const names = toolsJson.result.tools.map((t) => t.name);
+    assert.ok(names.includes('capture_append'));
+    assert.ok(names.includes('triage_capture'));
+    assert.ok(!names.includes('rollback_run')); // Not granted!
+
+    // Cloud Agent captures a thought via REST /api/v1/captures -> Realtime wakeup fires immediately!
+    const capRes = await app.request('http://127.0.0.1:8787/api/v1/captures', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${agentBearer}`,
+        'Idempotency-Key': 'cloud-agent-cap-1',
+      },
+      body: JSON.stringify({
+        rawText: '云端 Agent 帮我记一下：明早测试手机 PWA 离线捕获和 R2 加密备份',
+        kind: 'voice',
+        sourceChannel: 'cloud_agent',
+      }),
+    });
+    assert.equal(capRes.status, 201);
+    assert.ok(seenEvents.length >= 1);
+
+    // Phone catches up via GET /api/v1/sync?since=0
+    const syncRes = await app.request('http://127.0.0.1:8787/api/v1/sync?since=0', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(syncRes.status, 200);
+    const syncData = await syncRes.json();
+    assert.ok(syncData.rev >= 2);
+    assert.ok(syncData.events.length >= 2);
+
+    // Agent cannot list tokens or export backups (human-only)
+    const forbidTok = await app.request('http://127.0.0.1:8787/api/v1/tokens', {
+      headers: { Authorization: `Bearer ${agentBearer}` },
+    });
+    assert.equal(forbidTok.status, 403);
+
+    // Owner triggers AES-256-GCM encrypted backup
+    const bakRes = await app.request('http://127.0.0.1:8787/api/v1/backups/export', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(bakRes.status, 200);
+    const bakJson = await bakRes.json();
+    assert.ok(bakJson.archiveKey.startsWith('backups/'));
+    assert.equal(bakJson.counts.captures, 1);
+
+    // Security header check
+    assert.equal(bakRes.headers.get('x-frame-options'), 'DENY');
+    assert.ok((bakRes.headers.get('content-security-policy') || '').includes("default-src 'self'"));
+
+    // 6. Auth status reports realtimeMode
+    const statusRes = await app.request('http://127.0.0.1:8787/api/v1/auth/status', {
+      headers: { Cookie: cookieHeader },
+    });
+    const statusData = await statusRes.json();
+    assert.equal(statusData.realtimeMode, 'sse');
+
+    // 7. Malformed percent-encoded cookie must NOT 500 (B15)
+    const badCookieRes = await app.request('http://127.0.0.1:8787/api/v1/auth/status', {
+      headers: { Cookie: 'bad=%E0%A4%A; folio_session=invalid' },
+    });
+    assert.equal(badCookieRes.status, 200);
+
+    // 8. Non-Bearer Authorization header must fail closed 401 even with valid cookie (W3)
+    const badScheme = await app.request('http://127.0.0.1:8787/api/v1/snapshot', {
+      headers: { Authorization: 'Basic dGVzdDp0ZXN0', Cookie: cookieHeader },
+    });
+    assert.equal(badScheme.status, 401);
+
+    // 9. Cross-origin logout blocked by CSRF middleware (W3)
+    const crossLogout = await app.request('http://127.0.0.1:8787/api/v1/auth/logout', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example', Cookie: cookieHeader },
+    });
+    assert.equal(crossLogout.status, 403);
+
+    // 10. Agent token AND restricted PAT cannot read /api/v1/sync, /api/v1/events, or /api/v1/ws (B4/B5 + Final Block #1)
+    const restrictedPat = await createCapabilityToken(db, pepper, {
+      name: 'Scoped AI PAT',
+      kind: 'pat',
+      scopes: ['tasks:read'],
+      allowedLists: ['ai'],
+    });
+    const agentSync = await app.request('http://127.0.0.1:8787/api/v1/sync?since=0', {
+      headers: { Authorization: `Bearer ${agentBearer}` },
+    });
+    assert.equal(agentSync.status, 403);
+    const patSync = await app.request('http://127.0.0.1:8787/api/v1/sync?since=0', {
+      headers: { Authorization: `Bearer ${restrictedPat.plaintextToken}` },
+    });
+    assert.equal(patSync.status, 403);
+    const agentEvents = await app.request('http://127.0.0.1:8787/api/v1/events', {
+      headers: { Authorization: `Bearer ${agentBearer}` },
+    });
+    assert.equal(agentEvents.status, 403);
+    const patEvents = await app.request('http://127.0.0.1:8787/api/v1/events', {
+      headers: { Authorization: `Bearer ${restrictedPat.plaintextToken}` },
+    });
+    assert.equal(patEvents.status, 403);
+
+    // 11. Blind cap token POST /api/v1/captures returns receipt metadata ONLY (no rawText) (B6)
+    const capTokRes = await createCapabilityToken(db, pepper, {
+      name: 'Blind Shortcut API',
+      kind: 'cap',
+      scopes: ['capture:append'],
+    });
+    const blindCap = await app.request('http://127.0.0.1:8787/api/v1/captures', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${capTokRes.plaintextToken}` },
+      body: JSON.stringify({ rawText: 'Secret voice note blind drop' }),
+    });
+    assert.equal(blindCap.status, 201);
+    const blindJson = await blindCap.json();
+    assert.equal('rawText' in blindJson.capture, false);
+    assert.ok(blindJson.capture.receiptNo >= 1);
+
+    // 12. DNS-rebinding Host spoofing (`localhost.evil.com`) blocked even with allowLocalOwnerBypass (B2)
+    const devApp = createFolioApp({
+      engine,
+      tokenPepper: pepper,
+      sessionSecret,
+      allowLocalOwnerBypass: true,
+      realtimeMode: 'ws',
+      onWebSocketUpgrade: async () => new Response('ws-upgraded-ok', { status: 200 }),
+    });
+    const rebind = await devApp.request('http://localhost.evil.com:8787/api/v1/snapshot', {
+      headers: { Host: 'localhost.evil.com:8787' },
+    });
+    assert.equal(rebind.status, 401);
+
+    // 13. WebSocket /api/v1/ws rejects unauthenticated, missing-Origin, cross-Origin, and Agent tokens; allows Owner same-origin (B1)
+    const wsApp = createFolioApp({
+      engine,
+      tokenPepper: pepper,
+      sessionSecret,
+      ownerPassphrase: ownerHash,
+      allowLocalOwnerBypass: false,
+      realtimeMode: 'ws',
+      onWebSocketUpgrade: async () => new Response('ws-ok', { status: 200 }),
+    });
+    const wsUnauth = await wsApp.request('https://folio.example.com/api/v1/ws', {
+      headers: { Upgrade: 'websocket', Origin: 'https://folio.example.com' },
+    });
+    assert.equal(wsUnauth.status, 401);
+
+    const wsCrossOrigin = await wsApp.request('https://folio.example.com/api/v1/ws', {
+      headers: { Upgrade: 'websocket', Origin: 'https://evil.example', Cookie: cookieHeader },
+    });
+    assert.equal(wsCrossOrigin.status, 403);
+
+    const wsNoOrigin = await wsApp.request('https://folio.example.com/api/v1/ws', {
+      headers: { Upgrade: 'websocket', Cookie: cookieHeader },
+    });
+    assert.equal(wsNoOrigin.status, 403);
+
+    const wsAgent = await wsApp.request('https://folio.example.com/api/v1/ws', {
+      headers: { Upgrade: 'websocket', Authorization: `Bearer ${agentBearer}` },
+    });
+    assert.equal(wsAgent.status, 403);
+
+    const wsRestrictedPat = await wsApp.request('https://folio.example.com/api/v1/ws', {
+      headers: { Upgrade: 'websocket', Authorization: `Bearer ${restrictedPat.plaintextToken}` },
+    });
+    assert.equal(wsRestrictedPat.status, 403);
+
+    const wsOwner = await wsApp.request('https://folio.example.com/api/v1/ws', {
+      headers: { Upgrade: 'websocket', Origin: 'https://folio.example.com', Cookie: cookieHeader },
+    });
+    assert.equal(wsOwner.status, 200);
+
+    // 14. Full Owner Device PAT succeeds on /api/v1/auth/status, /api/v1/snapshot (private included), /api/v1/sync, /api/v1/ws, and stays 403 on /mcp
+    const devicePat = await createCapabilityToken(db, pepper, {
+      name: 'Personal iPhone',
+      kind: 'pat',
+      scopes: [...ALL_SCOPES],
+      writeMode: 'direct_safe',
+      allowedLists: [],
+      dailyWriteLimit: 10000,
+      minuteWriteLimit: 120,
+    });
+    const deviceStatus = await app.request('http://127.0.0.1:8787/api/v1/auth/status', {
+      headers: { Authorization: `Bearer ${devicePat.plaintextToken}` },
+    });
+    assert.equal(deviceStatus.status, 200);
+    const deviceStatusJson = await deviceStatus.json();
+    assert.equal(deviceStatusJson.authenticated, true);
+    assert.equal(deviceStatusJson.ownerAccess, true);
+    assert.equal(deviceStatusJson.tokenKind, 'pat');
+
+    const deviceSnap = await app.request('http://127.0.0.1:8787/api/v1/snapshot', {
+      headers: { Authorization: `Bearer ${devicePat.plaintextToken}` },
+    });
+    assert.equal(deviceSnap.status, 200);
+    const deviceSnapJson = await deviceSnap.json();
+    assert.ok(deviceSnapJson.allItems.some((it) => it.title.includes('314159')));
+
+    const deviceSync = await app.request('http://127.0.0.1:8787/api/v1/sync?since=0', {
+      headers: { Authorization: `Bearer ${devicePat.plaintextToken}` },
+    });
+    assert.equal(deviceSync.status, 200);
+
+    const wsDevicePat = await wsApp.request('https://folio.example.com/api/v1/ws', {
+      headers: { Upgrade: 'websocket', Authorization: `Bearer ${devicePat.plaintextToken}` },
+    });
+    assert.equal(wsDevicePat.status, 200);
+
+    const mcpDevicePat = await app.request('http://127.0.0.1:8787/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${devicePat.plaintextToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    assert.equal(mcpDevicePat.status, 403);
+
+    // 15. Narrow tokens:admin PAT cannot escalate privileges by minting a full PAT or broader scopes
+    const narrowAdminPat = await createCapabilityToken(db, pepper, {
+      name: 'Narrow Token Admin PAT',
+      kind: 'pat',
+      scopes: ['tokens:admin'],
+      writeMode: 'direct_safe',
+    });
+    const escalateRes = await app.request('http://127.0.0.1:8787/api/v1/tokens', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${narrowAdminPat.plaintextToken}`,
+      },
+      body: JSON.stringify({
+        name: 'Escalated Full PAT',
+        kind: 'pat',
+        scopes: [...ALL_SCOPES],
+      }),
+    });
+    assert.equal(escalateRes.status, 403);
+  } finally {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,471 @@
+import type { SqlAdapter } from './db/adapter.js';
+import {
+  generateOpaqueToken,
+  hashCapabilityToken,
+  parseAndVerifyTokenSyntax,
+  timingSafeEqualStr,
+} from './crypto.js';
+import { prefixedId } from './ids.js';
+import {
+  ALL_SCOPES,
+  CreateTokenInputSchema,
+  FolioError,
+  HUMAN_ONLY_SCOPES,
+  type AuthPrincipal,
+  type CapabilityTokenRecord,
+  type Scope,
+  type TokenKind,
+  type WriteMode,
+} from './types.js';
+
+const HUMAN_ONLY_SET = new Set<string>(HUMAN_ONLY_SCOPES);
+
+export const OWNER_PRINCIPAL: AuthPrincipal = {
+  kind: 'human',
+  actorId: 'act_owner',
+  displayName: 'Owner',
+  tokenId: null,
+  tokenKind: null,
+  tokenPrefix: null,
+  scopes: new Set<Scope>(ALL_SCOPES),
+  writeMode: 'direct_safe',
+  allowedLists: new Set<string>(),
+  dailyWriteLimit: Number.MAX_SAFE_INTEGER,
+  minuteWriteLimit: Number.MAX_SAFE_INTEGER,
+};
+
+interface TokenRow {
+  id: string;
+  actor_id: string;
+  name: string;
+  kind: TokenKind;
+  key_id: string;
+  prefix: string;
+  token_hash: string;
+  scopes_json: string;
+  write_mode: WriteMode;
+  allowed_lists_json: string;
+  daily_write_limit: number;
+  minute_write_limit: number;
+  writes_today: number;
+  writes_today_date: string;
+  writes_minute: number;
+  writes_minute_bucket: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+function rowToTokenRecord(r: TokenRow): CapabilityTokenRecord {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  return {
+    id: r.id,
+    actorId: r.actor_id,
+    name: r.name,
+    kind: r.kind,
+    keyId: r.key_id,
+    prefix: r.prefix,
+    scopes: JSON.parse(r.scopes_json) as Scope[],
+    writeMode: r.write_mode,
+    allowedLists: JSON.parse(r.allowed_lists_json) as string[],
+    dailyWriteLimit: r.daily_write_limit,
+    minuteWriteLimit: r.minute_write_limit,
+    writesToday: r.writes_today_date === todayStr ? r.writes_today : 0,
+    expiresAt: r.expires_at,
+    revokedAt: r.revoked_at,
+    lastUsedAt: r.last_used_at,
+    createdAt: r.created_at,
+  };
+}
+
+export async function createCapabilityToken(
+  db: SqlAdapter,
+  pepper: string,
+  rawInput: unknown
+): Promise<{ record: CapabilityTokenRecord; plaintextToken: string }> {
+  const input = CreateTokenInputSchema.parse(rawInput);
+
+  // Enforce strict privilege separation: non-PAT tokens can NEVER hold human-only scopes
+  if (input.kind !== 'pat') {
+    const forbidden = input.scopes.filter((s) => HUMAN_ONLY_SET.has(s));
+    if (forbidden.length > 0) {
+      throw new FolioError({
+        message: `Scopes [${forbidden.join(', ')}] are human-only and cannot be granted to ${input.kind} tokens.`,
+        type: 'forbidden_scope',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+  }
+
+  // Enforce kind invariants
+  let effectiveWriteMode: WriteMode = input.writeMode;
+  let effectiveScopes = [...input.scopes];
+  if (input.kind === 'ro') {
+    effectiveWriteMode = 'read_only';
+    effectiveScopes = effectiveScopes.filter((s) => s.endsWith(':read'));
+    if (effectiveScopes.length === 0) {
+      throw new FolioError({
+        message: 'Read-only (ro) tokens must have at least one :read scope.',
+        type: 'invalid_scope',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+  } else if (input.kind === 'cap') {
+    // Blind capture-only token: strictly capture:append, zero read access
+    effectiveScopes = ['capture:append'];
+    effectiveWriteMode = 'direct_safe';
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt =
+    typeof input.ttlDays === 'number'
+      ? new Date(now.getTime() + input.ttlDays * 86_400_000).toISOString()
+      : null;
+
+  const generated = generateOpaqueToken(input.kind, 'live');
+  const tokenHash = await hashCapabilityToken(pepper, generated.plaintext);
+  const actorId = prefixedId('act');
+  const tokenId = prefixedId('tok');
+  const actorKind = input.kind === 'cap' ? 'shortcut' : input.kind === 'pat' ? 'human' : 'agent';
+
+  await db.batch([
+    {
+      sql: `INSERT INTO actors (id, kind, display_name, meta_json, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)`,
+      params: [
+        actorId,
+        actorKind,
+        input.name,
+        JSON.stringify({ tokenPrefix: generated.prefix, tokenKind: input.kind }),
+        nowIso,
+      ],
+    },
+    {
+      sql: `INSERT INTO tokens (
+              id, actor_id, name, kind, key_id, prefix, token_hash, scopes_json,
+              write_mode, allowed_lists_json, daily_write_limit, minute_write_limit,
+              expires_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
+      params: [
+        tokenId,
+        actorId,
+        input.name,
+        input.kind,
+        generated.keyId,
+        generated.prefix,
+        tokenHash,
+        JSON.stringify(effectiveScopes),
+        effectiveWriteMode,
+        JSON.stringify(input.allowedLists),
+        input.dailyWriteLimit,
+        input.minuteWriteLimit,
+        expiresAt,
+        nowIso,
+      ],
+    },
+  ]);
+
+  const row = await db.get<TokenRow>(`SELECT * FROM tokens WHERE id = ?1`, [tokenId]);
+  if (!row) throw new Error('Token creation failed');
+  return {
+    record: rowToTokenRecord(row),
+    plaintextToken: generated.plaintext,
+  };
+}
+
+export async function listCapabilityTokens(db: SqlAdapter): Promise<CapabilityTokenRecord[]> {
+  const rows = await db.all<TokenRow>(`SELECT * FROM tokens ORDER BY created_at DESC`);
+  return rows.map(rowToTokenRecord);
+}
+
+export async function revokeCapabilityToken(db: SqlAdapter, tokenId: string): Promise<boolean> {
+  const now = new Date().toISOString();
+  const res = await db.run(
+    `UPDATE tokens SET revoked_at = ?1 WHERE (id = ?2 OR key_id = ?2) AND revoked_at IS NULL`,
+    [now, tokenId]
+  );
+  return res.changes > 0;
+}
+
+export async function authenticateBearerToken(
+  db: SqlAdapter,
+  pepper: string,
+  rawToken: string,
+  opts: { surface?: 'http' | 'mcp' | 'cli' } = {}
+): Promise<AuthPrincipal> {
+  const parsed = parseAndVerifyTokenSyntax(rawToken);
+  if (!parsed) {
+    throw new FolioError({
+      message: 'Invalid token format or failed offline CRC32 checksum.',
+      type: 'invalid_token',
+      httpStatus: 401,
+      exitCode: 4,
+      suggestions: ['Verify the token prefix (td_cap_live_ / td_agt_live_ / td_ro_live_) and copy without truncation.'],
+    });
+  }
+
+  const row = await db.get<TokenRow>(`SELECT * FROM tokens WHERE key_id = ?1`, [parsed.keyId]);
+  if (!row) {
+    throw new FolioError({
+      message: 'Capability token authentication failed.',
+      type: 'invalid_token',
+      httpStatus: 401,
+      exitCode: 4,
+    });
+  }
+
+  const computedHash = await hashCapabilityToken(pepper, rawToken);
+  if (!timingSafeEqualStr(computedHash, row.token_hash)) {
+    throw new FolioError({
+      message: 'Capability token authentication failed.',
+      type: 'invalid_token',
+      httpStatus: 401,
+      exitCode: 4,
+    });
+  }
+
+  if (row.revoked_at) {
+    throw new FolioError({
+      message: `Capability token ${row.prefix} has been revoked.`,
+      type: 'token_revoked',
+      httpStatus: 401,
+      exitCode: 4,
+    });
+  }
+
+  if (row.expires_at && Date.parse(row.expires_at) < Date.now()) {
+    throw new FolioError({
+      message: `Capability token ${row.prefix} has expired.`,
+      type: 'token_expired',
+      httpStatus: 401,
+      exitCode: 4,
+    });
+  }
+
+  // OpenTodo-grade safety rail: human PATs are blocked from MCP surfaces to prevent accidental admin paste
+  if (opts.surface === 'mcp' && row.kind === 'pat') {
+    throw new FolioError({
+      message: 'Human PAT tokens are blocked on MCP surfaces. Issue a dedicated scoped `agt` or `ro` token instead.',
+      type: 'pat_blocked_on_mcp',
+      httpStatus: 403,
+      exitCode: 4,
+      suggestions: ['Create a scoped Agent token (`td_agt_live_...`) from the Security & Tokens panel or via `td tokens create`.'],
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  await db.run(`UPDATE tokens SET last_used_at = ?1 WHERE id = ?2`, [nowIso, row.id]);
+
+  const scopes = new Set<Scope>(JSON.parse(row.scopes_json) as Scope[]);
+  const allowedLists = new Set<string>(JSON.parse(row.allowed_lists_json) as string[]);
+
+  // Keep `kind: 'token'` for ALL tokens (including PATs) so scoped PATs cannot bypass
+  // scopes, allowedLists, writeMode, or private-vault checks! Only interactive sessions have `kind: 'human'`.
+  return {
+    kind: 'token',
+    actorId: row.actor_id,
+    displayName: row.name,
+    tokenId: row.id,
+    tokenKind: row.kind,
+    tokenPrefix: row.prefix,
+    scopes,
+    writeMode: row.write_mode,
+    allowedLists,
+    dailyWriteLimit: row.daily_write_limit,
+    minuteWriteLimit: row.minute_write_limit,
+  };
+}
+
+const OWNER_DEVICE_REQUIRED_SCOPES: readonly Scope[] = [
+  'capture:append',
+  'capture:read',
+  'inbox:read',
+  'tasks:read',
+  'vault:read',
+  'tasks:create',
+  'tasks:annotate',
+  'tasks:organize',
+  'tasks:complete',
+  'tasks:archive',
+  'proposals:create',
+  'proposals:read',
+  'proposals:approve',
+  'runs:rollback',
+  'tokens:admin',
+  'settings:admin',
+  'export:all',
+  'private:access',
+  'realtime:sync',
+];
+
+export function isInteractiveOwner(principal: AuthPrincipal): boolean {
+  return principal.kind === 'human' && !principal.tokenId;
+}
+
+/**
+ * Full unrestricted Owner Device PAT (used by native iOS / Windows companions).
+ * Requires kind === 'pat', unrestricted lists, direct_safe mode, and the pinned
+ * OWNER_DEVICE_REQUIRED_SCOPES set so adding optional future scopes never breaks paired devices.
+ * Always remains hard-blocked on /mcp surfaces.
+ */
+export function isFullOwnerDevicePat(principal: AuthPrincipal): boolean {
+  return (
+    principal.tokenKind === 'pat' &&
+    principal.allowedLists.size === 0 &&
+    principal.writeMode === 'direct_safe' &&
+    OWNER_DEVICE_REQUIRED_SCOPES.every((s) => principal.scopes.has(s))
+  );
+}
+
+export function isOwnerPrincipal(principal: AuthPrincipal): boolean {
+  return isInteractiveOwner(principal) || isFullOwnerDevicePat(principal);
+}
+
+export function assertScope(principal: AuthPrincipal, scope: Scope): void {
+  if (isInteractiveOwner(principal)) return;
+  if (!principal.scopes.has(scope)) {
+    throw new FolioError({
+      message: `Missing required scope: ${scope}`,
+      type: 'insufficient_scope',
+      httpStatus: 403,
+      exitCode: 4,
+      suggestions: [`Inspect your active grants via whoami_and_limits or request a token with '${scope}'.`],
+    });
+  }
+}
+
+export function assertAnyReadScope(principal: AuthPrincipal, scopes: Scope[]): void {
+  if (isInteractiveOwner(principal)) return;
+  if (!scopes.some((s) => principal.scopes.has(s))) {
+    throw new FolioError({
+      message: `Missing required read scope (one of: ${scopes.join(', ')})`,
+      type: 'insufficient_scope',
+      httpStatus: 403,
+      exitCode: 4,
+    });
+  }
+}
+
+export function assertInteractiveOwner(principal: AuthPrincipal, action: string): void {
+  if (isInteractiveOwner(principal)) return;
+  throw new FolioError({
+    message: `Action '${action}' requires an interactive owner session.`,
+    type: 'human_only_action',
+    httpStatus: 403,
+    exitCode: 4,
+  });
+}
+
+export function assertRealtimeOwner(principal: AuthPrincipal, action: string): void {
+  if (
+    isInteractiveOwner(principal) ||
+    (principal.tokenKind === 'pat' &&
+      principal.allowedLists.size === 0 &&
+      principal.scopes.has('realtime:sync'))
+  ) {
+    return;
+  }
+  throw new FolioError({
+    message: `Action '${action}' requires an interactive owner session or an unrestricted PAT granted 'realtime:sync'.`,
+    type: 'human_only_action',
+    httpStatus: 403,
+    exitCode: 4,
+  });
+}
+
+export function assertHumanOnly(principal: AuthPrincipal, requiredScope: Scope | string): void {
+  if (isInteractiveOwner(principal)) return;
+  const isMutatingHumanAdmin = requiredScope !== 'export:all';
+  if (
+    principal.tokenKind === 'pat' &&
+    HUMAN_ONLY_SET.has(requiredScope) &&
+    principal.allowedLists.size === 0 &&
+    principal.scopes.has(requiredScope as Scope) &&
+    (!isMutatingHumanAdmin || principal.writeMode !== 'read_only')
+  ) {
+    return;
+  }
+  throw new FolioError({
+    message: `Action '${requiredScope}' is human-only and requires an interactive owner session or an unrestricted PAT granted '${requiredScope}'.`,
+    type: 'human_only_action',
+    httpStatus: 403,
+    exitCode: 4,
+  });
+}
+
+/**
+ * Enforces the global Agent Write Kill Switch + atomic SQL per-minute & daily blast-radius budgets
+ * (eliminating read-then-write TOCTOU races under concurrent requests).
+ */
+export async function enforceAgentWriteGuard(
+  db: SqlAdapter,
+  principal: AuthPrincipal,
+  units = 1,
+  opts: { allowCaptureDuringKillSwitch?: boolean } = {}
+): Promise<void> {
+  if (isInteractiveOwner(principal)) return;
+
+  if (principal.writeMode === 'read_only') {
+    throw new FolioError({
+      message: 'This capability token is strictly read-only.',
+      type: 'read_only_token',
+      httpStatus: 403,
+      exitCode: 4,
+    });
+  }
+
+  // Check global kill switch (does not block owner PATs)
+  if (principal.tokenKind !== 'pat') {
+    const settingRow = await db.get<{ value_json: string }>(
+      `SELECT value_json FROM settings WHERE key = 'agent_writes_enabled'`
+    );
+    const agentWritesEnabled = settingRow ? Boolean(JSON.parse(settingRow.value_json)) : true;
+    if (!agentWritesEnabled && !(opts.allowCaptureDuringKillSwitch && principal.tokenKind === 'cap')) {
+      throw new FolioError({
+        message: 'Global Agent Write Kill Switch is engaged. All Agent mutations are paused by the owner.',
+        type: 'agent_writes_paused',
+        httpStatus: 423,
+        exitCode: 6,
+        recoverable: true,
+        suggestions: ['Re-enable Agent writes in Folio Security settings when ready.'],
+      });
+    }
+  }
+
+  if (!principal.tokenId) return;
+
+  const nowIso = new Date().toISOString();
+  const today = nowIso.slice(0, 10);
+  const minuteBucket = nowIso.slice(0, 16);
+  const safeUnits = Math.max(1, Math.floor(units));
+
+  // Single atomic conditional UPDATE prevents concurrent TOCTOU quota bypasses
+  const res = await db.run(
+    `UPDATE tokens
+     SET writes_today = (CASE WHEN writes_today_date = ?1 THEN writes_today ELSE 0 END) + ?2,
+         writes_today_date = ?1,
+         writes_minute = (CASE WHEN writes_minute_bucket = ?3 THEN writes_minute ELSE 0 END) + ?2,
+         writes_minute_bucket = ?3
+     WHERE id = ?4
+       AND revoked_at IS NULL
+       AND (expires_at IS NULL OR expires_at > ?5)
+       AND (CASE WHEN writes_today_date = ?1 THEN writes_today ELSE 0 END) + ?2 <= daily_write_limit
+       AND (CASE WHEN writes_minute_bucket = ?3 THEN writes_minute ELSE 0 END) + ?2 <= minute_write_limit`,
+    [today, safeUnits, minuteBucket, principal.tokenId, nowIso]
+  );
+
+  if (res.changes !== 1) {
+    throw new FolioError({
+      message: 'Blast-radius write quota exceeded (or token revoked/expired).',
+      type: 'rate_limit_exceeded',
+      httpStatus: 429,
+      exitCode: 6,
+      recoverable: true,
+      suggestions: ['Wait until the next minute/day window or check token status in Security.'],
+    });
+  }
+}

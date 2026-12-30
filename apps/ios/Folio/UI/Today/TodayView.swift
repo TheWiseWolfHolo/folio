@@ -1,0 +1,259 @@
+import SwiftUI
+
+struct TodayView: View {
+    @Environment(AppModel.self) private var model
+    @State private var showsDone = false
+
+    private var open: [FolioItem] { TodayPlan.open(model.items) }
+    private var evening: [FolioItem] { TodayPlan.evening(model.items) }
+
+    var body: some View {
+        List {
+            DayHeader(open: open, done: TodayPlan.done(model.items).count, capacity: model.settings?.todayCapacityLimit ?? 5)
+                .paperRow(top: 4, bottom: 18)
+                .listRowSeparator(.hidden)
+            GlassPills(options: FocusMode.allCases, selection: model.mode, label: \.label) { mode in
+                Task { await model.setMode(mode) }
+            }
+            .paperRow(bottom: 12)
+            .listRowSeparator(.hidden)
+            SyncNotice().paperRow().listRowSeparator(.hidden)
+            NudgeStrip(openCount: open.count).paperRow().listRowSeparator(.hidden)
+            content
+        }
+        .paperList()
+        .refreshable { await model.refresh() }
+        .navigationTitle("今日")
+        .toolbarTitleDisplayMode(.inline)
+        .toolbar(removing: .title)
+        .folioToolbar()
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if model.snapshot == nil {
+            if model.problem == nil {
+                ProgressView().frame(maxWidth: .infinity).padding(.vertical, 40).paperRow().listRowSeparator(.hidden)
+            }
+        } else {
+            switch model.mode {
+            case .standard:
+                rows(open)
+                if open.isEmpty { empty }
+                if !evening.isEmpty {
+                    Section { rows(evening) } header: { SectionTitle(text: "今晚", count: evening.count) }
+                }
+                done
+            case .floor:
+                rows(TodayPlan.essentials(open))
+                if open.isEmpty {
+                    empty
+                } else if open.count > 3 {
+                    Text("另外 \(open.count - 3) 件先收着，回到标准模式就能看到")
+                        .font(.footnote).foregroundStyle(Palette.muted)
+                        .paperRow(top: 10, bottom: 10).listRowSeparator(.hidden)
+                }
+            case .rescue:
+                if let item = TodayPlan.essentials(open).first {
+                    OneThing(item: item).paperRow(top: 12, bottom: 24).listRowSeparator(.hidden)
+                } else {
+                    empty
+                }
+            }
+        }
+    }
+
+    private func rows(_ items: [FolioItem]) -> some View {
+        ForEach(items) { item in
+            ItemRow(item: item).paperRow().listRowSeparatorTint(Palette.line)
+        }
+    }
+
+    private var empty: some View {
+        QuietNote(title: "今天还没有安排", detail: "从收件箱挑一件，或者直接记一条到今日。",
+                  actionLabel: "记到今日") { model.present(.capture(CaptureSeed(target: .today))) }
+            .paperRow().listRowSeparator(.hidden)
+    }
+
+    @ViewBuilder
+    private var done: some View {
+        let items = TodayPlan.done(model.items)
+        if !items.isEmpty {
+            Section {
+                if showsDone { rows(items) }
+            } header: {
+                Button { withAnimation(.snappy) { showsDone.toggle() } } label: {
+                    HStack {
+                        SectionTitle(text: "今天做完的", count: items.count)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Palette.muted)
+                            .rotationEffect(.degrees(showsDone ? 90 : 0))
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(showsDone ? "已展开" : "已收起")
+            }
+        }
+    }
+}
+
+private struct DayHeader: View {
+    let open: [FolioItem]
+    let done: Int
+    let capacity: Int
+    @ScaledMetric(relativeTo: .largeTitle) private var numeral: CGFloat = 92
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            let now = context.date
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .lastTextBaseline, spacing: 14) {
+                    Text("\(Calendar.current.component(.day, from: now))")
+                        .font(.system(size: min(numeral, 132), weight: .regular, design: .serif))
+                        .monospacedDigit()
+                        .kerning(-3)
+                        .foregroundStyle(Palette.ink)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(monthAndWeekday(now)).font(.system(.title3, design: .serif)).foregroundStyle(Palette.ink)
+                        Text(DayCapacity.summary(open: open.count, done: done,
+                                                 effortMin: open.compactMap(\.effortMin).reduce(0, +), now: now))
+                            .font(.footnote).foregroundStyle(Palette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                DayRuler(progress: DayCapacity.dayProgress(at: now))
+                CapacityLine(planned: open.count, limit: capacity)
+            }
+        }
+    }
+
+    private func monthAndWeekday(_ date: Date) -> String {
+        let locale = Locale(identifier: "zh_CN")
+        return "\(Calendar.current.component(.month, from: date))月 "
+            + date.formatted(.dateTime.weekday(.abbreviated).locale(locale))
+    }
+}
+
+/// 一天 24 小时的刻度，已经过去的部分涂深。
+private struct DayRuler: View {
+    let progress: Double
+
+    var body: some View {
+        Canvas { context, size in
+            for hour in 0...24 {
+                let x = min(size.width - 0.5, max(0.5, size.width * CGFloat(hour) / 24))
+                let height: CGFloat = hour % 6 == 0 ? size.height : size.height * 0.5
+                var tick = Path()
+                tick.move(to: CGPoint(x: x, y: size.height))
+                tick.addLine(to: CGPoint(x: x, y: size.height - height))
+                let isPast = Double(hour) / 24 <= progress
+                context.stroke(tick, with: .color(isPast ? Palette.ink2 : Palette.ink.opacity(0.2)), lineWidth: 1)
+            }
+            let x = size.width * CGFloat(progress)
+            context.fill(Path(CGRect(x: 0, y: size.height - 1.5, width: x, height: 1.5)), with: .color(Palette.ink2))
+            context.fill(Path(CGRect(x: max(0, x - 1), y: 0, width: 2, height: size.height)), with: .color(Palette.signal))
+        }
+        .frame(height: 12)
+        .accessibilityElement()
+        .accessibilityLabel("今天已过去百分之 \(Int(progress * 100))")
+    }
+}
+
+private struct CapacityLine: View {
+    let planned: Int
+    let limit: Int
+
+    var body: some View {
+        let isOver = DayCapacity.isOver(planned: planned, limit: limit)
+        HStack(spacing: 8) {
+            GeometryReader { box in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Palette.well)
+                    Capsule().fill(isOver ? Palette.signal : Palette.sage)
+                        .frame(width: box.size.width * DayCapacity.fraction(planned: planned, limit: limit))
+                }
+            }
+            .frame(width: 72, height: 4)
+            Text(isOver ? "比上限多 \(planned - limit) 件" : "今日 \(planned)/\(limit)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(isOver ? Palette.signalText : Palette.muted)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("今日安排了 \(planned) 件，上限 \(limit) 件")
+    }
+}
+
+/// 有待处理的事时才出现，最多一条，按重要程度挑。
+private struct NudgeStrip: View {
+    @Environment(AppModel.self) private var model
+    let openCount: Int
+
+    var body: some View {
+        let limit = model.settings?.todayCapacityLimit ?? 5
+        if !model.rejectedCaptures.isEmpty {
+            strip("有 \(model.rejectedCaptures.count) 条记录没送达", "exclamationmark.bubble") { model.tab = .inbox }
+        } else if !model.proposals.isEmpty {
+            strip("Agent 提交了 \(model.proposals.count) 项修改，等你确认", "text.badge.checkmark") { model.tab = .agent }
+        } else if model.mode == .standard, DayCapacity.isOver(planned: openCount, limit: limit) {
+            strip("今天排了 \(openCount) 件，先只看最要紧的三件", "scissors") { Task { await model.setMode(.floor) } }
+        } else if !model.rawCaptures.isEmpty {
+            strip("收件箱有 \(model.rawCaptures.count) 条等着整理", "tray") { model.tab = .inbox }
+        }
+    }
+
+    private func strip(_ text: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).foregroundStyle(Palette.signalText)
+                Text(text).foregroundStyle(Palette.ink)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Palette.muted)
+            }
+            .font(.subheadline)
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottom) { Palette.line.frame(height: 1) }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 专注模式只留一件事。
+private struct OneThing: View {
+    @Environment(AppModel.self) private var model
+    let item: FolioItem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(model.title(of: item)).font(.system(.largeTitle, design: .serif)).foregroundStyle(Palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            if !model.isMasked(item), let step = item.firstStep, !step.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("第一步").font(.caption).foregroundStyle(Palette.muted)
+                    Text(step).font(.title3).foregroundStyle(Palette.ink2)
+                }
+            }
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button { model.startFocus(item) } label: {
+                        Label("专注 \(FocusClock.clamp(item.effortMin ?? 25)) 分", systemImage: "timer").frame(minHeight: 32)
+                    }
+                    .buttonStyle(.glassProminent)
+                    Button { Task { await model.setStatus(item, .done) } } label: {
+                        Label("完成", systemImage: "checkmark").frame(minHeight: 32)
+                    }
+                    .buttonStyle(.glass)
+                    Button { model.present(.item(item.id)) } label: {
+                        Image(systemName: "ellipsis").frame(minWidth: 24, minHeight: 32)
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(model.isMasked(item))
+                    .accessibilityLabel("查看详情")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

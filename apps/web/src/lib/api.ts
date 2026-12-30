@@ -1,0 +1,237 @@
+import type {
+  CapabilityTokenRecord,
+  ChangeProposal,
+  FolioItem,
+  RawCapture,
+  WorkspaceSettings,
+  WorkspaceSnapshot,
+} from './types';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly type: string;
+  constructor(status: number, type: string, message: string) {
+    super(message);
+    this.status = status;
+    this.type = type;
+  }
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(path, {
+    ...init,
+    headers,
+    credentials: 'same-origin',
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: { type?: string; message?: string };
+  } & T;
+  if (!res.ok) {
+    throw new ApiError(res.status, data.error?.type || 'http_error', data.error?.message || `请求失败（${res.status}）`);
+  }
+  return data;
+}
+
+// ==================== OFFLINE CAPTURE OUTBOX ====================
+
+export interface QueuedCapture {
+  idempotencyKey: string;
+  rawText: string;
+  kind: 'text' | 'voice' | 'link';
+  sourceChannel: string;
+  visibility: 'standard' | 'private';
+  capturedAt: string;
+}
+
+const OUTBOX_KEY = 'folio-offline-outbox-v1';
+
+export function readOfflineOutbox(): QueuedCapture[] {
+  try {
+    const raw = localStorage.getItem(OUTBOX_KEY);
+    return raw ? (JSON.parse(raw) as QueuedCapture[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function enqueueOfflineCapture(entry: QueuedCapture): boolean {
+  try {
+    const list = readOfflineOutbox();
+    if (!list.some((x) => x.idempotencyKey === entry.idempotencyKey)) {
+      list.push(entry);
+      localStorage.setItem(OUTBOX_KEY, JSON.stringify(list));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function removeOfflineCapture(idempotencyKey: string): void {
+  try {
+    const next = readOfflineOutbox().filter((x) => x.idempotencyKey !== idempotencyKey);
+    localStorage.setItem(OUTBOX_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota / private mode
+  }
+}
+
+export async function flushOfflineOutbox(): Promise<{ flushed: number; dropped: number }> {
+  const pending = readOfflineOutbox();
+  if (pending.length === 0) return { flushed: 0, dropped: 0 };
+  let flushed = 0;
+  let dropped = 0;
+  for (const item of pending) {
+    try {
+      await api.appendCapture(item);
+      removeOfflineCapture(item.idempotencyKey);
+      flushed += 1;
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 400 || err.status === 422)) {
+        // Only drop permanently malformed payloads; keep captures safe across 401/403/408/423/429/5xx!
+        removeOfflineCapture(item.idempotencyKey);
+        dropped += 1;
+        continue;
+      }
+      break;
+    }
+  }
+  return { flushed, dropped };
+}
+
+// ==================== API METHODS ====================
+
+export const api = {
+  getAuthStatus: () =>
+    apiFetch<{
+      ok: boolean;
+      authenticated: boolean;
+      passphraseRequired: boolean;
+      cfAccessConfigured: boolean;
+      localBypassActive: boolean;
+      realtimeMode?: 'sse' | 'ws' | 'poll';
+      displayName: string | null;
+    }>('/api/v1/auth/status'),
+
+  login: (passphrase: string) =>
+    apiFetch<{ ok: boolean; authenticated: boolean }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase }),
+    }),
+
+  logout: () => apiFetch<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
+
+  getSnapshot: () => apiFetch<{ ok: boolean } & WorkspaceSnapshot>('/api/v1/snapshot'),
+
+  search: (q: string, signal?: AbortSignal) =>
+    apiFetch<{ ok: boolean; items: FolioItem[]; captures: RawCapture[]; softTimeHint: string | null }>(
+      `/api/v1/search?q=${encodeURIComponent(q)}`,
+      { signal }
+    ),
+
+  appendCapture: (input: {
+    rawText: string;
+    polishedText?: string;
+    kind?: 'text' | 'voice' | 'link';
+    sourceChannel?: string;
+    visibility?: 'standard' | 'private';
+    capturedAt?: string;
+    idempotencyKey?: string;
+  }) =>
+    apiFetch<{ ok: boolean; deduplicated: boolean; receiptLabel: string; capture: RawCapture }>('/api/v1/captures', {
+      method: 'POST',
+      headers: input.idempotencyKey ? { 'Idempotency-Key': input.idempotencyKey } : undefined,
+      body: JSON.stringify(input),
+    }),
+
+  triageCapture: (captureId: string, body: { markState?: 'triaged' | 'parked'; items: Array<Record<string, unknown>>; reason?: string }) =>
+    apiFetch<{ ok: boolean; runId: string; capture: RawCapture; createdItems: FolioItem[] }>(
+      `/api/v1/captures/${encodeURIComponent(captureId)}/triage`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  createItem: (body: Record<string, unknown>) =>
+    apiFetch<{ ok: boolean; item: FolioItem }>('/api/v1/items', { method: 'POST', body: JSON.stringify(body) }),
+
+  updateItem: (itemId: string, patch: Record<string, unknown>, ifMatchEtag?: string) =>
+    apiFetch<{ ok: boolean; mode: 'applied' | 'proposed'; item?: FolioItem; proposal?: ChangeProposal; runId?: string }>(
+      `/api/v1/items/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PATCH',
+        headers: ifMatchEtag ? { 'If-Match': ifMatchEtag } : undefined,
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  addStep: (itemId: string, title: string, isStarter = false) =>
+    apiFetch<{ ok: boolean; item: FolioItem }>(`/api/v1/items/${encodeURIComponent(itemId)}/steps`, {
+      method: 'POST',
+      body: JSON.stringify({ title, isStarter }),
+    }),
+
+  toggleStep: (
+    itemId: string,
+    stepId: string,
+    patch: { isDone?: boolean; acceptanceState?: 'accepted' | 'dismissed'; title?: string }
+  ) =>
+    apiFetch<{ ok: boolean; item: FolioItem }>(
+      `/api/v1/items/${encodeURIComponent(itemId)}/steps/${encodeURIComponent(stepId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) }
+    ),
+
+  approveProposal: (id: string) =>
+    apiFetch<{ ok: boolean; proposal: ChangeProposal }>(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+    }),
+
+  rejectProposal: (id: string) =>
+    apiFetch<{ ok: boolean; proposal: ChangeProposal }>(`/api/v1/proposals/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+    }),
+
+  rollbackRun: (runId: string) =>
+    apiFetch<{ ok: boolean; runId: string; revertedCount: number; skippedConflicts: Array<{ entityId: string; reason: string }> }>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/rollback`,
+      { method: 'POST' }
+    ),
+
+  listTokens: () => apiFetch<{ ok: boolean; tokens: CapabilityTokenRecord[] }>('/api/v1/tokens'),
+
+  createToken: (body: {
+    name: string;
+    kind: 'cap' | 'ro' | 'agt' | 'pat';
+    scopes: string[];
+    writeMode: 'direct_safe' | 'propose_only' | 'read_only';
+    allowedLists: string[];
+    dailyWriteLimit: number;
+    minuteWriteLimit: number;
+    ttlDays: number | null;
+  }) =>
+    apiFetch<{ ok: boolean; record: CapabilityTokenRecord; plaintextToken: string }>('/api/v1/tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  revokeToken: (id: string) =>
+    apiFetch<{ ok: boolean; revoked: boolean }>(`/api/v1/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  updateSettings: (patch: Partial<Pick<WorkspaceSettings, 'agentWritesEnabled' | 'todayCapacityLimit' | 'focusMode' | 'staleDaysThreshold'>>) =>
+    apiFetch<{ ok: boolean; settings: WorkspaceSettings }>('/api/v1/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  exportBackup: () =>
+    apiFetch<{ ok: boolean; archiveKey: string | null; sha256: string; counts: Record<string, number>; createdAt: string; archiveBackend: string }>(
+      '/api/v1/backups/export',
+      { method: 'POST' }
+    ),
+
+  listBackups: () =>
+    apiFetch<{ ok: boolean; backend: string; objects: Array<{ key: string; size: number; uploadedAt?: string }> }>('/api/v1/backups'),
+};

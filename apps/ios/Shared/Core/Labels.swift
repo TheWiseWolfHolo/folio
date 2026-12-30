@@ -1,0 +1,225 @@
+import Foundation
+
+extension Horizon {
+    var label: String {
+        switch self {
+        case .now: "现在"
+        case .today: "今日"
+        case .evening: "今晚"
+        case .soon: "近期"
+        case .someday: "以后"
+        case .vault: "资料库"
+        }
+    }
+}
+
+extension ItemKind {
+    var label: String {
+        switch self {
+        case .task: "任务"
+        case .idea: "灵感"
+        case .reference: "资料"
+        case .waitingFor: "跟进"
+        case .project: "项目"
+        }
+    }
+}
+
+extension CaptureKind {
+    var label: String {
+        switch self {
+        case .text: "文本"
+        case .voice: "语音"
+        case .link: "链接"
+        case .image: "图片"
+        case .file: "文件"
+        case .clip: "剪藏"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .text: "text.alignleft"
+        case .voice: "waveform"
+        case .link: "link"
+        case .image: "photo"
+        case .file: "doc"
+        case .clip: "paperclip"
+        }
+    }
+}
+
+extension TriageState {
+    var label: String {
+        switch self {
+        case .raw: "待整理"
+        case .proposed: "待确认"
+        case .triaged: "已整理"
+        case .parked: "已归档"
+        }
+    }
+}
+
+extension ItemStatus {
+    var label: String {
+        switch self {
+        case .inbox: "收件箱"
+        case .open: "待处理"
+        case .active: "进行中"
+        case .blocked: "受阻"
+        case .done: "已完成"
+        case .wontDo: "不做"
+        case .archived: "已归档"
+        }
+    }
+}
+
+extension EnergyLevel {
+    var label: String {
+        switch self {
+        case .low: "低"
+        case .medium: "中"
+        case .high: "高"
+        }
+    }
+}
+
+extension FocusMode {
+    var label: String {
+        switch self {
+        case .standard: "标准"
+        case .floor: "精简"
+        case .rescue: "专注"
+        }
+    }
+}
+
+extension WriteMode {
+    var label: String {
+        switch self {
+        case .directSafe: "直接整理"
+        case .proposeOnly: "需确认"
+        case .readOnly: "只读"
+        }
+    }
+}
+
+extension TokenKind {
+    var label: String {
+        switch self {
+        case .cap: "快捷指令"
+        case .ro: "只读"
+        case .agt: "Agent"
+        case .pat: "个人设备"
+        }
+    }
+}
+
+enum Labels {
+    private static let defaultLists: [String: String] = [
+        "inbox": "收件箱", "focus": "主线", "deploy": "发布与运维", "ai": "AI 与工具", "fixes": "修补与琐事",
+        "reading": "阅读与资料", "concepts": "灵感与构想", "people": "人际与跟进", "health": "健康与作息", "private": "私密"
+    ]
+
+    static func list(_ slug: String, in lists: [ListBucket] = []) -> String {
+        defaultLists[slug] ?? lists.first { $0.slug == slug }?.name ?? slug
+    }
+
+    static func channel(_ raw: String) -> String {
+        switch raw {
+        case "ios": "iPhone"
+        case "ios_voice": "iPhone 语音"
+        case "ios_share": "分享"
+        case "ios_shortcut": "快捷指令"
+        case "web", "web_drop": "网页"
+        case "web_voice": "网页语音"
+        case "pwa_offline": "网页离线"
+        case "mcp": "MCP"
+        case "cli": "命令行"
+        default: raw
+        }
+    }
+
+    private static let fields: [String: String] = [
+        "title": "标题", "bodyMd": "备注", "aiSummary": "Agent 摘要", "firstStep": "第一步", "status": "状态",
+        "horizon": "时段", "listSlug": "清单", "hardDeadlineAt": "截止日期", "remindAt": "提醒", "snoozedUntil": "推迟到",
+        "waitingOn": "等待", "energyLevel": "精力", "effortMin": "用时", "visibility": "可见性", "tags": "标签",
+        "aiTags": "Agent 标签", "kind": "类型", "wontDoReason": "不做的原因", "triageState": "整理状态",
+        "rolloverCount": "顺延次数", "isDone": "完成", "acceptanceState": "采纳"
+    ]
+
+    static func field(_ key: String) -> String { fields[key] ?? key }
+
+    static func value(_ value: JSONValue?, for field: String) -> String {
+        guard let value else { return "空" }
+        switch value {
+        case .null: return "空"
+        case .bool(let flag): return flag ? "是" : "否"
+        case .number(let number):
+            let text = number.rounded() == number ? String(Int(number)) : String(number)
+            return field == "effortMin" ? text + " 分钟" : text
+        case .array(let values):
+            return values.isEmpty ? "空" : values.map { Labels.value($0, for: "") }.joined(separator: "、")
+        case .object: return "一组数据"
+        case .string(let raw):
+            if raw.isEmpty { return "空" }
+            if raw == "[private]" { return "私密内容" }
+            switch field {
+            case "horizon": return Horizon(rawValue: raw)?.label ?? raw
+            case "status": return ItemStatus(rawValue: raw)?.label ?? raw
+            case "kind": return ItemKind(rawValue: raw)?.label ?? raw
+            case "energyLevel": return EnergyLevel(rawValue: raw)?.label ?? raw
+            case "triageState": return TriageState(rawValue: raw)?.label ?? raw
+            case "visibility": return raw == "private" ? "私密" : "常规"
+            case "listSlug": return list(raw)
+            case "hardDeadlineAt": return String(raw.prefix(10))
+            default: return raw
+            }
+        }
+    }
+
+    static func operation(_ op: String) -> String {
+        switch op {
+        case "item.create": "新增"
+        case "item.update": "更新"
+        case "item.annotate": "补充备注"
+        case "item.complete": "完成"
+        case "capture.append": "记录"
+        case "capture.triage_state": "整理记录"
+        case "step.create": "新增步骤"
+        case "step.update": "更新步骤"
+        case "proposal.create": "提交修改建议"
+        case "proposal.approve": "确认修改"
+        case "proposal.reject": "拒绝修改"
+        case "run.revert": "撤销批次"
+        case "settings.update": "更新设置"
+        default: op
+        }
+    }
+
+    static func relative(_ raw: String, now: Date = Date()) -> String {
+        guard let date = WireDate.parse(raw) else { return String(raw.prefix(16)) }
+        let minutes = Int(now.timeIntervalSince(date) / 60)
+        if minutes < 1 { return "刚刚" }
+        if minutes < 60 { return "\(minutes) 分钟前" }
+        if minutes < 24 * 60 { return "\(minutes / 60) 小时前" }
+        return moment(date)
+    }
+
+    static func moment(_ date: Date) -> String {
+        date.formatted(.dateTime.month(.abbreviated).day().hour().minute().locale(Locale(identifier: "zh_CN")))
+    }
+
+    static func deadline(_ raw: String, now: Date = Date()) -> String {
+        guard let date = WireDate.parse(raw) else { return "截止 " + String(raw.prefix(10)) }
+        let calendar = Calendar.current
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day ?? 0
+        switch days {
+        case 0: return "今天截止"
+        case 1: return "明天截止"
+        case 2...6: return "\(days) 天后截止"
+        default:
+            return date.formatted(.dateTime.month(.abbreviated).day().locale(Locale(identifier: "zh_CN"))) + " 截止"
+        }
+    }
+}

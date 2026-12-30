@@ -1,0 +1,171 @@
+name: Folio
+options:
+  deploymentTarget:
+    iOS: "26.0"
+  developmentLanguage: zh-Hans
+  bundleIdPrefix: dev.holo.folio
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  Folio:
+    type: application
+    platform: iOS
+    sources:
+      - path: Folio
+        excludes:
+          - Info.plist
+          - Folio.entitlements
+          - Resources/PrivacyInfo.xcprivacy
+      - path: Folio/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Shared
+    dependencies:
+      - target: FolioWidget
+        embed: true
+      - target: FolioShare
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.holo.folio
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    info:
+      path: Folio/Info.plist
+      properties:
+        CFBundleDisplayName: Folio
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        NSSupportsLiveActivities: true
+        NSCameraUsageDescription: 扫描 Folio 网页「安全」页里的二维码，与你的工作区配对。
+        NSMicrophoneUsageDescription: 听写时用话筒把你说的话转成文字，记进 Folio。
+        NSSpeechRecognitionUsageDescription: 把你说的话转成文字，存进收件箱。
+        NSFaceIDUsageDescription: 验证是你本人后，才显示私密条目。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: dev.holo.folio.capture
+            UIApplicationShortcutItemTitle: 记一条
+            UIApplicationShortcutItemIconSymbolName: square.and.pencil
+          - UIApplicationShortcutItemType: dev.holo.folio.dictate
+            UIApplicationShortcutItemTitle: 说一条
+            UIApplicationShortcutItemIconSymbolName: mic
+          - UIApplicationShortcutItemType: dev.holo.folio.focus
+            UIApplicationShortcutItemTitle: 开始专注
+            UIApplicationShortcutItemIconSymbolName: timer
+          - UIApplicationShortcutItemType: dev.holo.folio.inbox
+            UIApplicationShortcutItemTitle: 收件箱
+            UIApplicationShortcutItemIconSymbolName: tray
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.holo.folio.deeplink
+            CFBundleURLSchemes:
+              - folio
+    entitlements:
+      path: Folio/Folio.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.dev.holo.folio
+  FolioWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: FolioWidget
+        excludes:
+          - Info.plist
+          - FolioWidget.entitlements
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.holo.folio.widget
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) FOLIO_WIDGET_EXTENSION"
+        SKIP_INSTALL: YES
+    info:
+      path: FolioWidget/Info.plist
+      properties:
+        CFBundleDisplayName: Folio
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: FolioWidget/FolioWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.dev.holo.folio
+  FolioShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: FolioShare
+        excludes:
+          - Info.plist
+          - FolioShare.entitlements
+      - path: Shared/Core
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.holo.folio.share
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    info:
+      path: FolioShare/Info.plist
+      properties:
+        CFBundleDisplayName: 存进 Folio
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
+    entitlements:
+      path: FolioShare/FolioShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.dev.holo.folio
+  FolioTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+        excludes: [Fixtures]
+      - path: Tests/Fixtures
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - target: Folio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.holo.folio.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Folio:
+    build:
+      targets:
+        Folio: all
+    test:
+      targets:
+        - FolioTests

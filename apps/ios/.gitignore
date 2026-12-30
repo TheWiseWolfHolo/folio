@@ -1,0 +1,10 @@
+Folio.xcodeproj/
+Folio/Info.plist
+Folio/Folio.entitlements
+FolioWidget/Info.plist
+FolioWidget/FolioWidget.entitlements
+FolioShare/Info.plist
+FolioShare/FolioShare.entitlements
+.folio-ipa.*/
+*.ipa
+build/

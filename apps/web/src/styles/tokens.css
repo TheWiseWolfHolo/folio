@@ -1,0 +1,250 @@
+/* ==========================================================================
+   FOLIO v4 DESIGN TOKENS
+   Light: sunlit limestone. Dark: warm obsidian. One vermilion accent.
+   ========================================================================== */
+
+:root {
+  /* Sunlit Mineral Limestone Paper */
+  --canvas: #EFEBE3;
+  --canvas-2: #E5E0D5;
+  --surface: #FBF9F5;
+
+  /* Ink Hierarchy (WCAG AA/AAA verified on --canvas #EFEBE3) */
+  --ink: #1A1815;
+  --ink-2: #4B4740;
+  --ink-agent: rgba(22, 22, 21, 0.62);
+  --muted: #635E55;
+  --faint: #676158;
+  /* Primary ink of the chrome while focus mode quiets it, and the small print on the glass dial. */
+  --ink-rest: #4B4740;
+
+  /* Architectural Hairlines & Dot Leaders */
+  --line: rgba(22, 22, 21, 0.095);
+  --line-strong: rgba(22, 22, 21, 0.19);
+  --line-dotted: rgba(22, 22, 21, 0.22);
+  --tick: rgba(22, 22, 21, 0.26);
+  --tick-soft: rgba(22, 22, 21, 0.11);
+
+  /* Achromatic Primary CTA (Carbon Ink) */
+  --cta-bg: #161615;
+  --cta-ink: #F7F5F0;
+  --cta-hover: #2C2B28;
+
+  /* ONE Surgical Hardware Accent (<2% viewport) — Industrial Vermilion-Amber */
+  --signal: #DE4B24;
+  --signal-text: #B83A18;
+  --signal-soft: rgba(222, 75, 36, 0.09);
+  --signal-line: rgba(222, 75, 36, 0.30);
+
+  /* Calm Semantic Secondary (quiet private / complete / destructive ONLY) */
+  --sage: #1F6B50;
+  --sage-soft: rgba(31, 107, 80, 0.09);
+  --sage-line: rgba(31, 107, 80, 0.28);
+
+  --danger: #B83227;
+  --danger-soft: rgba(184, 50, 39, 0.09);
+  --danger-line: rgba(184, 50, 39, 0.32);
+
+  /* Glass. Clear in the middle, bright at the bevel, weight carried by the cast shadow. */
+  --glass-core-filter: blur(9px) saturate(1.7) brightness(1.03);
+  --glass-bevel-filter: blur(1px) saturate(2) brightness(1.08);
+  --glass-tint: linear-gradient(180deg, rgba(255, 255, 255, 0.66) 0%, rgba(255, 255, 255, 0.34) 46%, rgba(255, 255, 255, 0.54) 100%);
+  --glass-tint-strong: linear-gradient(180deg, rgba(255, 254, 251, 0.80) 0%, rgba(255, 253, 249, 0.62) 40%, rgba(255, 253, 249, 0.72) 100%);
+  --glass-rim: 255, 255, 255;
+  --glass-rim-base: 0.55;
+  --glass-hairline: rgba(74, 58, 34, 0.13);
+  --glass-inner:
+    inset 0 1px 1px rgba(255, 255, 255, 0.95),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.80),
+    inset 0 9px 14px -10px rgba(255, 255, 255, 0.95),
+    inset 0 -10px 14px -11px rgba(96, 72, 38, 0.20);
+  --glass-cast:
+    0 0 0 0.5px var(--glass-hairline),
+    0 1px 2px rgba(74, 58, 34, 0.09),
+    0 6px 14px -5px rgba(74, 58, 34, 0.13),
+    0 18px 36px -14px rgba(74, 58, 34, 0.22);
+  --glass-cast-deep:
+    0 0 0 0.5px var(--glass-hairline),
+    0 2px 4px rgba(74, 58, 34, 0.07),
+    0 14px 32px -10px rgba(74, 58, 34, 0.18),
+    0 44px 80px -28px rgba(74, 58, 34, 0.34);
+  --droplet-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(255, 255, 255, 0.72) 100%);
+  --droplet-shadow:
+    0 0 0 0.5px rgba(74, 58, 34, 0.10),
+    0 1px 2px rgba(74, 58, 34, 0.16),
+    0 5px 12px -4px rgba(74, 58, 34, 0.24),
+    inset 0 1px 0 #fff,
+    inset 0 -5px 7px -6px rgba(96, 72, 38, 0.22);
+
+  --lift-bg: rgba(255, 255, 255, 0.62);
+  --lift-shadow:
+    0 0 0 0.5px rgba(74, 58, 34, 0.14),
+    0 1px 2px rgba(74, 58, 34, 0.06),
+    0 10px 24px -14px rgba(74, 58, 34, 0.26);
+  --row-hover: rgba(255, 255, 255, 0.36);
+  --well-bg: rgba(74, 58, 34, 0.052);
+  --well-shadow: inset 0 1px 2px rgba(74, 58, 34, 0.10), inset 0 0 0 0.5px rgba(74, 58, 34, 0.08), 0 1px 0 rgba(255, 255, 255, 0.7);
+  --glyph-leaf: #8E877B;
+
+  /* Atmospheric Depth & Diff Semantics */
+  --focus-ring: rgba(22, 22, 21, 0.38);
+  --scrim: rgba(239, 235, 227, 0.68);
+  --diff-add-bg: rgba(31, 107, 80, 0.085);
+  --diff-mod-bg: rgba(222, 75, 36, 0.085);
+  --diff-del-bg: rgba(184, 50, 39, 0.085);
+
+  /* Window light */
+  --light-shaft: 255, 253, 246;
+  --light-shaft-a: 0.92;
+  --light-bounce: rgba(240, 206, 164, 0.34);
+  --light-sky: rgba(196, 208, 214, 0.42);
+  --light-floor: rgba(214, 201, 178, 0.55);
+  --sheen-color: rgba(255, 255, 255, 0.5);
+
+  /* Achromatic semantic aliases for safe interoperability */
+  --well: var(--canvas-2);
+  --sheet: var(--canvas);
+  --surface-raised: var(--surface);
+  --accent: var(--ink);
+  --accent-ink: var(--cta-ink);
+  --accent-soft: rgba(22, 22, 21, 0.065);
+  --accent-line: var(--line-strong);
+
+  /* 3-Voice Typography */
+  --font-serif: 'Instrument Serif', 'Songti SC', 'Noto Serif SC', 'STSong', Georgia, serif;
+  --font-sans: 'Inter Tight', 'PingFang SC', 'Noto Sans SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Inter Tight', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei UI', ui-monospace, monospace;
+
+  /* Physical Motion Curves */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.22, 1.06, 0.36, 1);
+  --ease-ink: cubic-bezier(0.32, 0, 0.15, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-press: 100ms;
+  --dur-micro: 160ms;
+  --dur-ui: 220ms;
+  --dur-slide: 300ms;
+  --dur-panel: 260ms;
+
+  /* Concentric Radii & Reading Measures */
+  --r-xs: 5px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-sheet: 20px;
+  --r-pill: 9999px;
+
+  --measure: 740px;
+  --measure-wide: 880px;
+  --inspector-w: clamp(360px, 31vw, 420px);
+  --chrome-h: 64px;
+
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  /* Matte Rag-Cotton Charcoal & Warm Obsidian */
+  --canvas: #12110F;
+  --canvas-2: #211F1B;
+  --surface: #1E1C19;
+
+  --ink: #F2EFE9;
+  --ink-2: #B6B1A7;
+  --ink-agent: rgba(242, 239, 233, 0.58);
+  --muted: #ACA69B;
+  --faint: #9B958A;
+  --ink-rest: #CBC6BC;
+
+  --line: rgba(242, 239, 233, 0.085);
+  --line-strong: rgba(242, 239, 233, 0.17);
+  --line-dotted: rgba(242, 239, 233, 0.22);
+  --tick: rgba(242, 239, 233, 0.25);
+  --tick-soft: rgba(242, 239, 233, 0.095);
+
+  --cta-bg: #F2EFE9;
+  --cta-ink: #12110F;
+  --cta-hover: #FFFFFF;
+
+  --signal: #F06A42;
+  --signal-text: #F58460;
+  --signal-soft: rgba(240, 106, 66, 0.13);
+  --signal-line: rgba(240, 106, 66, 0.36);
+
+  --sage: #58C49A;
+  --sage-soft: rgba(88, 196, 154, 0.13);
+  --sage-line: rgba(88, 196, 154, 0.34);
+
+  --danger: #F07264;
+  --danger-soft: rgba(240, 114, 100, 0.13);
+  --danger-line: rgba(240, 114, 100, 0.38);
+
+  /* Glass. On obsidian it reads as light being gathered, so the core brightens its backdrop. */
+  --glass-core-filter: blur(9px) saturate(1.6) brightness(1.35);
+  --glass-bevel-filter: blur(1px) saturate(1.9) brightness(1.9);
+  --glass-tint: linear-gradient(180deg, rgba(255, 244, 226, 0.120) 0%, rgba(255, 244, 226, 0.045) 48%, rgba(255, 244, 226, 0.075) 100%);
+  --glass-tint-strong: linear-gradient(180deg, rgba(44, 40, 35, 0.84) 0%, rgba(30, 27, 24, 0.78) 45%, rgba(33, 30, 26, 0.84) 100%);
+  --glass-rim: 255, 243, 224;
+  --glass-rim-base: 0.09;
+  --glass-hairline: rgba(0, 0, 0, 0.55);
+  --glass-inner:
+    inset 0 1px 1px rgba(255, 246, 232, 0.20),
+    inset 0 10px 14px -12px rgba(255, 246, 232, 0.34),
+    inset 0 -10px 14px -12px rgba(255, 226, 190, 0.20);
+  --glass-cast:
+    0 0 0 0.5px var(--glass-hairline),
+    0 2px 4px rgba(0, 0, 0, 0.34),
+    0 16px 34px -12px rgba(0, 0, 0, 0.62);
+  --glass-cast-deep:
+    0 0 0 0.5px var(--glass-hairline),
+    0 4px 10px rgba(0, 0, 0, 0.32),
+    0 40px 80px -24px rgba(0, 0, 0, 0.78);
+  --droplet-fill: linear-gradient(180deg, rgba(255, 246, 232, 0.22) 0%, rgba(255, 246, 232, 0.10) 100%);
+  --droplet-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.40),
+    0 4px 12px -3px rgba(0, 0, 0, 0.50),
+    inset 0 1px 0.5px rgba(255, 246, 232, 0.42),
+    inset 0 -6px 8px -7px rgba(255, 226, 190, 0.45);
+
+  --lift-bg: rgba(255, 244, 226, 0.060);
+  --lift-shadow:
+    0 0 0 0.5px rgba(255, 244, 226, 0.14),
+    inset 0 1px 0 rgba(255, 244, 226, 0.07),
+    0 14px 28px -16px rgba(0, 0, 0, 0.70);
+  --row-hover: rgba(255, 244, 226, 0.028);
+  --well-bg: rgba(0, 0, 0, 0.24);
+  --well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.42), inset 0 0 0 0.5px rgba(0, 0, 0, 0.3), 0 1px 0 rgba(255, 244, 226, 0.055);
+  --glyph-leaf: #8F887B;
+
+  --focus-ring: rgba(242, 239, 233, 0.44);
+  --scrim: rgba(12, 11, 9, 0.62);
+  --diff-add-bg: rgba(88, 196, 154, 0.12);
+  --diff-mod-bg: rgba(240, 106, 66, 0.12);
+  --diff-del-bg: rgba(240, 114, 100, 0.12);
+
+  --light-shaft: 255, 226, 184;
+  --light-shaft-a: 0.115;
+  --light-bounce: rgba(214, 120, 70, 0.115);
+  --light-sky: rgba(150, 172, 190, 0.070);
+  --light-floor: rgba(0, 0, 0, 0.42);
+  --sheen-color: rgba(255, 244, 226, 0.07);
+
+  --well: var(--canvas-2);
+  --sheet: var(--canvas);
+  --surface-raised: var(--surface);
+  --accent: var(--ink);
+  --accent-ink: var(--cta-ink);
+  --accent-soft: rgba(242, 239, 233, 0.08);
+  --accent-line: var(--line-strong);
+
+  color-scheme: dark;
+}
+
+@supports (animation-timing-function: linear(0, 1)) {
+  :root {
+    --ease-spring: linear(
+      0, 0.012 1.5%, 0.048 3.2%, 0.175 6.8%, 0.432 13%, 0.684 20%,
+      0.862 27.5%, 0.968 35.5%, 1.018 44%, 1.026 52%, 1.016 62%,
+      1.005 74%, 0.999 87%, 1
+    );
+  }
+}

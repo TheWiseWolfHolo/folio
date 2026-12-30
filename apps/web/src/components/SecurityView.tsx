@@ -1,0 +1,668 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronUp,
+  Copy,
+  Database,
+  KeyRound,
+  Lock,
+  Plus,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Smartphone,
+  Trash2,
+} from 'lucide-react';
+import { encode as encodeQr } from 'uqr';
+import { api } from '../lib/api';
+import { displayListName, formatLocalDateTime, WRITE_MODE_LABELS } from '../lib/format';
+import type { CapabilityTokenRecord, ListBucket, WorkspaceSettings } from '../lib/types';
+
+function PairingQrSvg({ value }: { value: string }) {
+  const { size, path } = useMemo(() => {
+    const qr = encodeQr(value, { ecc: 'M', border: 2 });
+    const parts: string[] = [];
+    for (let y = 0; y < qr.size; y++) {
+      const row = qr.data[y];
+      if (!row) continue;
+      for (let x = 0; x < qr.size; x++) {
+        if (row[x]) parts.push(`M${x},${y}h1v1h-1z`);
+      }
+    }
+    return { size: qr.size, path: parts.join('') };
+  }, [value]);
+
+  return (
+    <svg
+      className="token-pair-qr"
+      viewBox={`0 0 ${size} ${size}`}
+      width={132}
+      height={132}
+      role="img"
+      aria-label="设备配对二维码"
+      shapeRendering="crispEdges"
+    >
+      <rect width={size} height={size} fill="#FFFFFF" />
+      <path d={path} fill="#141311" />
+    </svg>
+  );
+}
+
+interface SecurityViewProps {
+  settings: WorkspaceSettings;
+  lists: ListBucket[];
+  onToggleKillSwitch: (enabled: boolean) => Promise<void>;
+  onUpdateCapacity: (limit: number) => Promise<void>;
+  onNotify: (label: string, sub?: string, tone?: 'sage' | 'signal' | 'danger') => void;
+  onError: (err: unknown) => void;
+}
+
+const ALL_AGENT_SCOPES = [
+  'capture:append',
+  'capture:read',
+  'inbox:read',
+  'tasks:read',
+  'vault:read',
+  'tasks:create',
+  'tasks:annotate',
+  'tasks:organize',
+  'tasks:complete',
+  'tasks:archive',
+  'proposals:create',
+  'proposals:read',
+  'runs:rollback',
+];
+
+const ALL_DEVICE_SCOPES = [
+  ...ALL_AGENT_SCOPES,
+  'proposals:approve',
+  'vault:delete',
+  'tokens:admin',
+  'settings:admin',
+  'export:all',
+  'private:access',
+  'realtime:sync',
+];
+
+const READ_SCOPES = ['capture:read', 'inbox:read', 'tasks:read', 'vault:read', 'proposals:read'];
+
+const ROLE_PRESETS: Array<{
+  id: string;
+  title: string;
+  desc: string;
+  defaultName: string;
+  kind: 'cap' | 'ro' | 'agt' | 'pat';
+  writeMode: 'direct_safe' | 'propose_only' | 'read_only';
+  scopes: string[];
+  daily: number;
+  minute?: number;
+  ttlDays?: string;
+}> = [
+  {
+    id: 'device',
+    title: '个人设备',
+    desc: '供本人 iPhone 或桌面客户端直连，含私密清单与实时推送，在 MCP 上自动禁用',
+    defaultName: '我的 iPhone',
+    kind: 'pat',
+    writeMode: 'direct_safe',
+    scopes: ALL_DEVICE_SCOPES,
+    daily: 10000,
+    minute: 120,
+    ttlDays: '365',
+  },
+  {
+    id: 'shortcut',
+    title: '快捷指令',
+    desc: '仅写收件箱，不可读取数据',
+    defaultName: 'iPhone 快捷指令',
+    kind: 'cap',
+    writeMode: 'direct_safe',
+    scopes: ['capture:append'],
+    daily: 200,
+  },
+  {
+    id: 'assistant',
+    title: '云端助手',
+    desc: '整理待办备注，改原文需确认',
+    defaultName: '云端助手',
+    kind: 'agt',
+    writeMode: 'direct_safe',
+    scopes: [
+      'capture:append',
+      'capture:read',
+      'inbox:read',
+      'tasks:read',
+      'tasks:create',
+      'tasks:annotate',
+      'proposals:create',
+      'proposals:read',
+      'runs:rollback',
+    ],
+    daily: 300,
+  },
+  {
+    id: 'propose',
+    title: '仅提建议',
+    desc: '所有修改均先交给你确认',
+    defaultName: '审阅助手',
+    kind: 'agt',
+    writeMode: 'propose_only',
+    scopes: ['capture:read', 'tasks:read', 'tasks:organize', 'proposals:create', 'proposals:read'],
+    daily: 150,
+  },
+  {
+    id: 'readonly',
+    title: '只读访问',
+    desc: '仅查询与检索，无写入权限',
+    defaultName: '只读客户端',
+    kind: 'ro',
+    writeMode: 'read_only',
+    scopes: ['capture:read', 'tasks:read', 'vault:read', 'proposals:read'],
+    daily: 1,
+  },
+];
+
+const EXTRA_CAPABILITIES: Array<{ scope: string; label: string }> = [
+  { scope: 'tasks:organize', label: '调整清单与时间' },
+  { scope: 'tasks:complete', label: '标记完成' },
+  { scope: 'tasks:archive', label: '归档条目' },
+  { scope: 'runs:rollback', label: '允许自我撤销' },
+];
+
+export function SecurityView({
+  settings,
+  lists,
+  onToggleKillSwitch,
+  onUpdateCapacity,
+  onNotify,
+  onError,
+}: SecurityViewProps) {
+  const [tokens, setTokens] = useState<CapabilityTokenRecord[]>([]);
+  const [loadedTokens, setLoadedTokens] = useState(false);
+  const [backups, setBackups] = useState<{
+    backend: string;
+    objects: Array<{ key: string; size: number; uploadedAt?: string }>;
+  }>({
+    backend: 'cloudflare-r2',
+    objects: [],
+  });
+  const [forgeOpen, setForgeOpen] = useState(false);
+  const [activePreset, setActivePreset] = useState('assistant');
+  const [name, setName] = useState('');
+  const [kind, setKind] = useState<'cap' | 'ro' | 'agt' | 'pat'>('agt');
+  const [writeMode, setWriteMode] = useState<'direct_safe' | 'propose_only' | 'read_only'>('direct_safe');
+  const [scopes, setScopes] = useState<string[]>(ROLE_PRESETS[2]!.scopes);
+  const [dailyLimit, setDailyLimit] = useState(300);
+  const [minuteLimit, setMinuteLimit] = useState(30);
+  const [ttlDays, setTtlDays] = useState('90');
+  const [revealedToken, setRevealedToken] = useState<{ token: string; name: string; kind: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function refresh() {
+    try {
+      const [tRes, bRes] = await Promise.all([api.listTokens(), api.listBackups()]);
+      setTokens(tRes.tokens);
+      setBackups({ backend: bRes.backend, objects: bRes.objects });
+      if (!loadedTokens) {
+        setLoadedTokens(true);
+        if (tRes.tokens.length === 0) setForgeOpen(true);
+      }
+    } catch (err) {
+      onError(err);
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+  }, []);
+
+  function applyPreset(p: (typeof ROLE_PRESETS)[number]) {
+    setActivePreset(p.id);
+    if (!name.trim() || ROLE_PRESETS.some((x) => x.defaultName === name.trim())) {
+      setName(p.defaultName);
+    }
+    setKind(p.kind);
+    setWriteMode(p.writeMode);
+    setScopes(p.scopes);
+    setDailyLimit(p.daily);
+    setMinuteLimit(p.minute ?? 30);
+    if (p.ttlDays !== undefined) setTtlDays(p.ttlDays);
+    else if (ttlDays === '365') setTtlDays('90');
+  }
+
+  function toggleScope(s: string) {
+    setScopes((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
+  }
+
+  async function handleCreateToken(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanName = name.trim() || ROLE_PRESETS.find((p) => p.id === activePreset)?.defaultName || '新令牌';
+    const effectiveScopes = kind === 'cap' ? ['capture:append'] : scopes;
+    if (effectiveScopes.length === 0) {
+      onNotify('请至少选择一项权限', undefined, 'signal');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.createToken({
+        name: cleanName,
+        kind,
+        scopes: kind === 'pat' ? ALL_DEVICE_SCOPES : effectiveScopes,
+        writeMode: kind === 'ro' ? 'read_only' : writeMode,
+        allowedLists: [],
+        dailyWriteLimit: dailyLimit,
+        minuteWriteLimit: minuteLimit,
+        ttlDays: ttlDays ? Number(ttlDays) : null,
+      });
+      setRevealedToken({ token: res.plaintextToken, name: res.record.name, kind: res.record.kind });
+      setName('');
+      onNotify(`已创建 ${res.record.prefix}`, '令牌仅显示一次，请妥善保存');
+      await refresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRevoke(id: string) {
+    try {
+      await api.revokeToken(id);
+      onNotify('令牌已停用');
+      await refresh();
+    } catch (err) {
+      onError(err);
+    }
+  }
+
+  async function handleExportBackup() {
+    setBusy(true);
+    try {
+      const res = await api.exportBackup();
+      onNotify('加密备份已完成', `${res.counts.items ?? 0} 项任务 · ${res.counts.captures ?? 0} 条记录`);
+      await refresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyText(text: string, label = '已复制') {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify(label);
+    } catch {
+      onNotify('无法自动复制，请手动选择复制', undefined, 'signal');
+    }
+  }
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://folio.example.com';
+  const visibleScopes = kind === 'ro' ? READ_SCOPES : kind === 'pat' ? ALL_DEVICE_SCOPES : ALL_AGENT_SCOPES;
+  const backendLabel =
+    backups.backend === 'cloudflare-r2'
+      ? 'Cloudflare R2'
+      : backups.backend === 'local-fs'
+        ? '本地归档'
+        : backups.backend === 'none'
+          ? '未配置'
+          : backups.backend;
+  const hiddenLists = lists.filter((l) => l.aiHidden).map((l) => displayListName(l));
+  const extraHidden = hiddenLists.filter((n) => n !== '私密');
+  const currentPreset = ROLE_PRESETS.find((p) => p.id === activePreset) ?? ROLE_PRESETS[2]!;
+  const pairingUri =
+    revealedToken?.kind === 'pat'
+      ? `folio://pair?server=${encodeURIComponent(origin)}&token=${encodeURIComponent(revealedToken.token)}`
+      : null;
+
+  return (
+    <div>
+      {/* 1. Three-Column Hairline Specification Strip (ZERO Card Walls) */}
+      <div className="spec-strip">
+        <div className="spec-cell">
+          <div className="spec-cell-head">
+            <span className="spec-cell-label">
+              {settings.agentWritesEnabled ? (
+                <ShieldCheck size={14} strokeWidth={1.8} style={{ color: 'var(--sage)' }} />
+              ) : (
+                <ShieldAlert size={14} strokeWidth={1.8} style={{ color: 'var(--danger)' }} />
+              )}
+              <span>Agent 写入开关</span>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.agentWritesEnabled}
+              className="mech-switch"
+              onClick={() => void onToggleKillSwitch(!settings.agentWritesEnabled)}
+              aria-label="切换 Agent 写入权限"
+            >
+              <span className="mech-switch-thumb" />
+            </button>
+          </div>
+          <div className="spec-cell-sub">
+            {settings.agentWritesEnabled ? '允许已授权 Agent 整理记录' : '已暂停所有 Agent 写入，快捷指令不受影响'}
+          </div>
+        </div>
+
+        <div className="spec-cell">
+          <div className="spec-cell-head">
+            <span className="spec-cell-label">
+              <Lock size={13.5} strokeWidth={1.8} style={{ color: 'var(--sage)' }} />
+              <span>私密加密</span>
+            </span>
+            <span className="spec-badge" data-ok={settings.encryptionEnabled ? 'true' : undefined}>
+              {settings.encryptionEnabled ? '已启用' : '未启用'}
+            </span>
+          </div>
+          <div className="spec-cell-sub">
+            {settings.encryptionEnabled
+              ? extraHidden.length > 0
+                ? `私密清单（${hiddenLists.join('、')}）已加密存储，对所有 Agent 不可见`
+                : '私密清单已加密存储，对所有 Agent 不可见'
+              : '尚未配置加密密钥，私密清单暂不可用'}
+          </div>
+        </div>
+
+        <div className="spec-cell">
+          <div className="spec-cell-head">
+            <span className="spec-cell-label">
+              <SlidersHorizontal size={13.5} strokeWidth={1.8} style={{ color: 'var(--ink-2)' }} />
+              <span>今日任务上限</span>
+            </span>
+            <div className="prop-pills" style={{ paddingLeft: 0 }}>
+              {[3, 5, 7].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  className="prop-pill mono"
+                  aria-pressed={settings.todayCapacityLimit === n}
+                  onClick={() => void onUpdateCapacity(n)}
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="spec-cell-sub">超出时在今日页提醒，方便切到精简视图</div>
+        </div>
+      </div>
+
+      {/* 2. Access Tokens */}
+      <section className="spec-section">
+        <div className="spec-section-head">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <KeyRound size={14.5} strokeWidth={1.8} style={{ color: 'var(--ink-2)' }} />
+            <h2 className="spec-section-title">访问令牌</h2>
+            <span className="mono" style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+              {tokens.filter((t) => !t.revokedAt).length} 个生效
+            </span>
+          </div>
+          <button
+            type="button"
+            className={forgeOpen ? 'btn-secondary btn-xs' : 'btn-ink btn-xs'}
+            onClick={() => setForgeOpen((v) => !v)}
+          >
+            {forgeOpen ? <ChevronUp size={13} strokeWidth={2} /> : <Plus size={12} strokeWidth={2} />}
+            <span>{forgeOpen ? '收起' : '新建令牌'}</span>
+          </button>
+        </div>
+
+        {forgeOpen && (
+          <form className="token-forge" onSubmit={(e) => void handleCreateToken(e)}>
+            {/* PDA Bare-Text Role Preset Bar + 1-Line Subtitle (ZERO 4-Card Grid) */}
+            <div className="bare-role-bar" role="radiogroup" aria-label="令牌角色预设">
+              {ROLE_PRESETS.map((p) => {
+                const active = activePreset === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className="bare-mode-btn bare-role-btn"
+                    onClick={() => applyPreset(p)}
+                  >
+                    <span className="bare-mode-dot" aria-hidden="true" />
+                    <span>{p.title}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="bare-role-desc">{currentPreset.desc}</div>
+
+            <div className="forge-fields">
+              <label className="meta-field">
+                <span className="meta-label">名称</span>
+                <input
+                  type="text"
+                  className="meta-input"
+                  value={name}
+                  placeholder={currentPreset.defaultName}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </label>
+
+              <label className="meta-field">
+                <span className="meta-label">每日上限</span>
+                <input
+                  type="number"
+                  className="meta-input mono"
+                  value={dailyLimit}
+                  min={1}
+                  max={20000}
+                  onChange={(e) => setDailyLimit(Number(e.target.value))}
+                />
+              </label>
+
+              <label className="meta-field">
+                <span className="meta-label">有效期（天）</span>
+                <input
+                  type="number"
+                  className="meta-input mono"
+                  value={ttlDays}
+                  placeholder="长期"
+                  onChange={(e) => setTtlDays(e.target.value)}
+                />
+              </label>
+            </div>
+
+            {kind === 'agt' && (
+              <div className="extra-cap-row">
+                {EXTRA_CAPABILITIES.map((cap) => (
+                  <label key={cap.scope} className="extra-cap-check">
+                    <input
+                      type="checkbox"
+                      className="custom-check"
+                      checked={scopes.includes(cap.scope)}
+                      onChange={() => toggleScope(cap.scope)}
+                    />
+                    <span>{cap.label}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+
+            {kind !== 'cap' && kind !== 'pat' && (
+              <details className="tech-details" style={{ marginTop: 14 }}>
+                <summary>高级权限（已选 {scopes.length}/{visibleScopes.length}）</summary>
+                <div className="scope-grid">
+                  {visibleScopes.map((s) => (
+                    <label key={s} className="scope-check">
+                      <input
+                        type="checkbox"
+                        className="custom-check"
+                        checked={scopes.includes(s)}
+                        onChange={() => toggleScope(s)}
+                      />
+                      <span>{s}</span>
+                    </label>
+                  ))}
+                </div>
+              </details>
+            )}
+
+            <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="submit" className="btn-ink btn-sm" disabled={busy}>
+                创建令牌
+              </button>
+            </div>
+          </form>
+        )}
+
+        {revealedToken && (
+          <div className="token-reveal-box">
+            <div className="token-reveal-head">
+              <strong>令牌已生成（{revealedToken.name}），刷新后不再显示</strong>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-ink btn-xs"
+                  onClick={() => void copyText(revealedToken.token, '已复制令牌')}
+                >
+                  <Copy size={12} strokeWidth={1.8} />
+                  <span>复制令牌</span>
+                </button>
+                {pairingUri ? (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    onClick={() => void copyText(pairingUri, '已复制设备配对链接')}
+                  >
+                    <Smartphone size={12} strokeWidth={1.8} />
+                    <span>复制配对链接</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    onClick={() =>
+                      void copyText(
+                        revealedToken.kind === 'cap' ? `${origin}/api/v1/captures` : `${origin}/mcp`,
+                        '已复制端点地址'
+                      )
+                    }
+                  >
+                    <span>复制端点</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {pairingUri ? (
+              <div className="token-pair-qr-row">
+                <div className="token-pair-qr-frame">
+                  <PairingQrSvg value={pairingUri} />
+                </div>
+                <div className="token-pair-qr-meta">
+                  <div className="mono token-secret-line" style={{ marginTop: 0 }}>
+                    {revealedToken.token}
+                  </div>
+                  <div className="token-endpoint-line">
+                    用 Folio iOS 扫此码或复制令牌即可配对，随时可在本页一键停用。此令牌自动拒绝 MCP 访问。
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="mono token-secret-line">{revealedToken.token}</div>
+                <div className="mono token-endpoint-line">
+                  {revealedToken.kind === 'cap'
+                    ? `写入接口：POST ${origin}/api/v1/captures`
+                    : `MCP 端点：${origin}/mcp`}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        <div style={{ marginTop: 14 }}>
+          {tokens.length === 0 ? (
+            <div className="quiet-inline-empty">还没有创建令牌</div>
+          ) : (
+            tokens.map((t) => {
+              const pct = Math.min(100, Math.round((t.writesToday / Math.max(1, t.dailyWriteLimit)) * 100));
+              return (
+                <div key={t.id} className="token-list-row" data-revoked={t.revokedAt ? 'true' : undefined}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontWeight: 510, color: t.revokedAt ? 'var(--muted)' : 'var(--ink)' }}>
+                        {t.name}
+                      </span>
+                      <span className="state-chip">{WRITE_MODE_LABELS[t.writeMode]}</span>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--faint)' }}>
+                        {t.prefix}
+                      </span>
+                      {t.revokedAt && (
+                        <span className="state-chip" data-tone="danger">
+                          已停用
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 }}>
+                      <div className="usage-bar" aria-hidden="true">
+                        <div className="usage-bar-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                        今日 {t.writesToday}/{t.dailyWriteLimit}
+                      </span>
+                    </div>
+                  </div>
+                  {!t.revokedAt && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => void handleRevoke(t.id)}
+                      aria-label={`停用令牌 ${t.name}`}
+                    >
+                      <Trash2 size={13} strokeWidth={1.75} />
+                      <span>停用</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* 3. Encrypted Backups */}
+      <section className="spec-section">
+        <div className="spec-section-head">
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+              <Database size={14.5} strokeWidth={1.8} style={{ color: 'var(--ink-2)' }} />
+              <h2 className="spec-section-title">加密备份</h2>
+              <span className="state-chip">{backendLabel}</span>
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 4 }}>
+              将全部数据加密备份至私有存储
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void handleExportBackup()}
+          >
+            立即备份
+          </button>
+        </div>
+
+        {backups.objects.length > 0 && (
+          <div style={{ marginTop: 14 }}>
+            {backups.objects
+              .filter((o) => o.key.endsWith('.enc.json'))
+              .slice(-4)
+              .reverse()
+              .map((obj) => (
+                <div key={obj.key} className="backup-row">
+                  <span>{obj.uploadedAt ? formatLocalDateTime(obj.uploadedAt) : obj.key.replace('backups/', '')}</span>
+                  <span>{(obj.size / 1024).toFixed(1)} KB</span>
+                </div>
+              ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

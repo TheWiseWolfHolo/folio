@@ -1,0 +1,106 @@
+{
+  "ok": true,
+  "item": {
+    "id": "itm_01MB2T1ZAC1THX375N4YKKHV46",
+    "kind": "task",
+    "title": "跑一遍加密备份",
+    "bodyMd": "",
+    "aiSummary": "先看权限再跑",
+    "firstStep": "打开终端",
+    "status": "open",
+    "horizon": "now",
+    "listSlug": "deploy",
+    "hardDeadlineAt": "2026-12-31",
+    "remindAt": null,
+    "snoozedUntil": null,
+    "waitingOn": null,
+    "energyLevel": "medium",
+    "effortMin": 25,
+    "stance": "asserted",
+    "confidence": 0.7,
+    "visibility": "standard",
+    "encrypted": false,
+    "tags": [
+      "运维"
+    ],
+    "aiTags": [
+      "备份"
+    ],
+    "contexts": [],
+    "sourceCaptureId": "cap_01MB2T1Z9X8X8K32QH2R67ZXKV",
+    "sourceQuote": "把备份脚本跑一遍",
+    "sourceSpanStart": null,
+    "sourceSpanEnd": null,
+    "authoredBy": "human",
+    "sortRank": "0000255s",
+    "version": 3,
+    "etag": "\"itm_01MB2T1ZAC1THX375N4YKKHV46:v3\"",
+    "rolloverCount": 0,
+    "dwellDays": 0,
+    "wontDoReason": null,
+    "createdByActorId": "act_01MB2T1Z9W8SS1Q7FNDCP2S1RH",
+    "createdAt": "2026-12-30T06:26:31.884Z",
+    "movedAt": "2026-12-30T06:26:31.884Z",
+    "updatedAt": "2026-12-30T06:26:31.895Z",
+    "completedAt": null,
+    "steps": [
+      {
+        "id": "stp_01MB2T1ZAC1THX375N4YKKHV47",
+        "itemId": "itm_01MB2T1ZAC1THX375N4YKKHV46",
+        "title": "检查权限",
+        "isDone": false,
+        "isStarter": true,
+        "effortMin": 2,
+        "sortRank": "0000255s",
+        "acceptanceState": "proposed",
+        "authoredBy": "agent",
+        "createdByActorId": "act_01MB2T1Z9W8SS1Q7FNDCP2S1RH",
+        "createdAt": "2026-12-30T06:26:31.884Z",
+        "updatedAt": "2026-12-30T06:26:31.884Z"
+      },
+      {
+        "id": "stp_01MB2T1ZAC1THX375N4YKKHV48",
+        "itemId": "itm_01MB2T1ZAC1THX375N4YKKHV46",
+        "title": "验证恢复",
+        "isDone": false,
+        "isStarter": false,
+        "effortMin": null,
+        "sortRank": "000025y8",
+        "acceptanceState": "proposed",
+        "authoredBy": "agent",
+        "createdByActorId": "act_01MB2T1Z9W8SS1Q7FNDCP2S1RH",
+        "createdAt": "2026-12-30T06:26:31.884Z",
+        "updatedAt": "2026-12-30T06:26:31.884Z"
+      },
+      {
+        "id": "stp_01MB2T1ZAMA5MWBB3V0V7QSQZZ",
+        "itemId": "itm_01MB2T1ZAC1THX375N4YKKHV46",
+        "title": "记录耗时",
+        "isDone": false,
+        "isStarter": false,
+        "effortMin": null,
+        "sortRank": "000026qo",
+        "acceptanceState": "proposed",
+        "authoredBy": "agent",
+        "createdByActorId": "act_01MB2T1Z9W8SS1Q7FNDCP2S1RH",
+        "createdAt": "2026-12-30T06:26:31.892Z",
+        "updatedAt": "2026-12-30T06:26:31.892Z"
+      }
+    ],
+    "annotations": [
+      {
+        "id": "ann_01MB2T1ZAMA5MWBB3V0V7QSQZY",
+        "targetType": "item",
+        "targetId": "itm_01MB2T1ZAC1THX375N4YKKHV46",
+        "kind": "agent_note",
+        "content": "上次失败在权限",
+        "meta": {},
+        "confidence": 0.7,
+        "authorActorId": "act_01MB2T1Z9W8SS1Q7FNDCP2S1RH",
+        "runId": "run_01MB2T1ZAMA5MWBB3V0V7QSQZX",
+        "status": "active",
+        "createdAt": "2026-12-30T06:26:31.892Z"
+      }
+    ]
+  }
+}

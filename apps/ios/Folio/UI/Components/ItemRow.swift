@@ -1,0 +1,101 @@
+import SwiftUI
+
+struct ItemRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(BiometricGate.self) private var gate
+    let item: FolioItem
+    var showsHorizon = false
+
+    private var isDone: Bool { item.status.isClosed }
+    private var isMasked: Bool { model.isMasked(item) }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 4) {
+            Button { Task { await model.setStatus(item, isDone ? .open : .done) } } label: {
+                Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
+                    .font(.title3.weight(.light))
+                    .foregroundStyle(isDone ? Palette.sage : item.horizon == .now ? Palette.signal : Palette.muted)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 44, height: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .disabled(model.busy.contains(item.id))
+            .accessibilityLabel(isDone ? "重新打开 \(model.title(of: item))" : "完成 \(model.title(of: item))")
+            Button(action: open) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.title(of: item))
+                        .font(.body.weight(item.horizon == .now && !isDone ? .semibold : .regular))
+                        .foregroundStyle(isDone ? Palette.muted : Palette.ink)
+                        .strikethrough(isDone, color: Palette.muted)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(3)
+                    if !isMasked, !isDone, let step = item.firstStep, !step.isEmpty {
+                        Text("先 " + step).font(.subheadline).foregroundStyle(Palette.ink2).lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    meta
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .accessibilityHint(isMasked ? "验证后查看" : "查看详情")
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 6)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            if !isDone {
+                Button { Task { await model.setStatus(item, .done) } } label: { Label("完成", systemImage: "checkmark") }
+                    .tint(Palette.sage)
+                Button { Task { await model.move(item, to: item.horizon == .now ? .today : .now) } } label: {
+                    Label(item.horizon == .now ? "今日" : "现在", systemImage: item.horizon == .now ? Horizon.today.symbol : Horizon.now.symbol)
+                }
+                .tint(Palette.signal)
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button { Task { await model.setStatus(item, isDone ? .open : .archived) } } label: {
+                Label(isDone ? "重开" : "归档", systemImage: isDone ? "arrow.uturn.backward" : "archivebox")
+            }
+            .tint(Palette.muted)
+            if !isDone {
+                let next: Horizon = item.horizon == .evening ? .soon : .evening
+                Button { Task { await model.move(item, to: next) } } label: { Label(next.label, systemImage: next.symbol) }
+                    .tint(Palette.ink2)
+            }
+        }
+        .contextMenu {
+            if !isDone {
+                Button { model.startFocus(item) } label: { Label("开始专注", systemImage: "timer") }
+                Menu {
+                    ForEach(Horizon.allCases.filter { $0 != item.horizon }, id: \.self) { horizon in
+                        Button { Task { await model.move(item, to: horizon) } } label: { Label(horizon.label, systemImage: horizon.symbol) }
+                    }
+                } label: { Label("移到", systemImage: "arrow.right") }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var meta: some View {
+        let steps = item.visibleSteps
+        let list = item.listSlug == "inbox" || item.isPrivate ? nil : Labels.list(item.listSlug, in: model.lists)
+        HStack(spacing: 10) {
+            if item.isPrivate { Chip(text: "私密", symbol: "lock", color: Palette.sage) }
+            if showsHorizon, !isDone { Chip(text: item.horizon.label, symbol: item.horizon.symbol) }
+            if !isMasked {
+                if item.status == .active { Chip(text: "进行中", color: Palette.signalText) }
+                if let deadline = item.hardDeadlineAt { Chip(text: Labels.deadline(deadline), color: Palette.ink2) }
+                if let minutes = item.effortMin { Chip(text: "\(minutes) 分") }
+                if !steps.isEmpty { Chip(text: "\(steps.filter(\.isDone).count)/\(steps.count)", symbol: "checklist") }
+                if let list { Chip(text: list) }
+            }
+        }
+    }
+
+    private func open() {
+        Task {
+            if isMasked { guard await gate.unlock() else { return } }
+            model.present(.item(item.id))
+        }
+    }
+}

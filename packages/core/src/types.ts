@@ -1,0 +1,487 @@
+import { z } from 'zod';
+
+export const ACTOR_KINDS = ['human', 'device', 'agent', 'shortcut', 'system'] as const;
+export type ActorKind = (typeof ACTOR_KINDS)[number];
+
+export const TOKEN_KINDS = ['cap', 'ro', 'agt', 'pat'] as const;
+export type TokenKind = (typeof TOKEN_KINDS)[number];
+
+export const AGENT_SCOPES = [
+  'capture:append',
+  'capture:read',
+  'inbox:read',
+  'tasks:read',
+  'vault:read',
+  'tasks:create',
+  'tasks:annotate',
+  'tasks:organize',
+  'tasks:complete',
+  'tasks:archive',
+  'proposals:create',
+  'proposals:read',
+  'runs:rollback',
+] as const;
+
+export const HUMAN_ONLY_SCOPES = [
+  'proposals:approve',
+  'vault:delete',
+  'tokens:admin',
+  'settings:admin',
+  'export:all',
+  'private:access',
+  'realtime:sync',
+] as const;
+
+export const ALL_SCOPES = [...AGENT_SCOPES, ...HUMAN_ONLY_SCOPES] as const;
+export type Scope = (typeof ALL_SCOPES)[number];
+export type AgentScope = (typeof AGENT_SCOPES)[number];
+
+export const WRITE_MODES = ['direct_safe', 'propose_only', 'read_only'] as const;
+export type WriteMode = (typeof WRITE_MODES)[number];
+
+export const CAPTURE_KINDS = ['text', 'voice', 'link', 'image', 'file', 'clip'] as const;
+export type CaptureKind = (typeof CAPTURE_KINDS)[number];
+
+export const TRIAGE_STATES = ['raw', 'proposed', 'triaged', 'parked'] as const;
+export type TriageState = (typeof TRIAGE_STATES)[number];
+
+export const ITEM_KINDS = ['task', 'idea', 'reference', 'waiting_for', 'project'] as const;
+export type ItemKind = (typeof ITEM_KINDS)[number];
+
+export const ITEM_STATUSES = ['inbox', 'open', 'active', 'blocked', 'done', 'wont_do', 'archived'] as const;
+export type ItemStatus = (typeof ITEM_STATUSES)[number];
+
+export const HORIZONS = ['now', 'today', 'evening', 'soon', 'someday', 'vault'] as const;
+export type Horizon = (typeof HORIZONS)[number];
+
+export const ENERGY_LEVELS = ['low', 'medium', 'high'] as const;
+export type EnergyLevel = (typeof ENERGY_LEVELS)[number];
+
+export const FOCUS_MODES = ['standard', 'floor', 'rescue'] as const;
+export type FocusMode = (typeof FOCUS_MODES)[number];
+
+export const VISIBILITIES = ['standard', 'private'] as const;
+export type Visibility = (typeof VISIBILITIES)[number];
+
+export const STANCES = ['asserted', 'tentative', 'negated'] as const;
+export type EpistemicStance = (typeof STANCES)[number];
+
+export const LIST_DEFAULT_SLUGS = [
+  { slug: 'inbox', name: 'Inbox', zhName: '收件箱', aiHidden: false },
+  { slug: 'focus', name: 'Focus', zhName: '主线', aiHidden: false },
+  { slug: 'deploy', name: 'Deploy', zhName: '发布与运维', aiHidden: false },
+  { slug: 'ai', name: 'AI', zhName: 'AI 与工具', aiHidden: false },
+  { slug: 'fixes', name: 'Fixes', zhName: '修补与琐事', aiHidden: false },
+  { slug: 'reading', name: 'Reading', zhName: '阅读与资料', aiHidden: false },
+  { slug: 'concepts', name: 'Concepts', zhName: '灵感与构想', aiHidden: false },
+  { slug: 'people', name: 'People', zhName: '人际与跟进', aiHidden: false },
+  { slug: 'health', name: 'Health', zhName: '健康与作息', aiHidden: false },
+  { slug: 'private', name: 'Private Vault', zhName: '私密保险柜', aiHidden: true },
+] as const;
+
+export interface ListBucket {
+  id: string;
+  slug: string;
+  name: string;
+  aiHidden: boolean;
+  sortRank: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RawCapture {
+  id: string;
+  receiptNo: number;
+  kind: CaptureKind;
+  rawText: string;
+  polishedText: string | null;
+  sourceChannel: string;
+  sourceContext: string | null;
+  sourceUri: string | null;
+  visibility: Visibility;
+  encrypted: boolean;
+  contentHash: string;
+  archiveKey: string | null;
+  triageState: TriageState;
+  actorId: string;
+  idempotencyKey: string;
+  capturedAt: string;
+  createdAt: string;
+}
+
+export interface MicroStep {
+  id: string;
+  itemId: string;
+  title: string;
+  isDone: boolean;
+  isStarter: boolean;
+  effortMin: number | null;
+  sortRank: string;
+  acceptanceState: 'accepted' | 'proposed' | 'dismissed';
+  authoredBy: 'human' | 'agent';
+  createdByActorId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentAnnotation {
+  id: string;
+  targetType: 'capture' | 'item';
+  targetId: string;
+  kind: 'summary' | 'triage_note' | 'first_step_suggestion' | 'conflict_copy' | 'uncertainty_flag' | 'agent_note';
+  content: string;
+  meta: Record<string, unknown>;
+  confidence: number | null;
+  authorActorId: string;
+  runId: string | null;
+  status: 'active' | 'accepted' | 'dismissed';
+  createdAt: string;
+}
+
+export interface FolioItem {
+  id: string;
+  kind: ItemKind;
+  title: string;
+  bodyMd: string;
+  aiSummary: string | null;
+  firstStep: string | null;
+  status: ItemStatus;
+  horizon: Horizon;
+  listSlug: string;
+  hardDeadlineAt: string | null;
+  remindAt: string | null;
+  snoozedUntil: string | null;
+  waitingOn: string | null;
+  energyLevel: EnergyLevel | null;
+  effortMin: number | null;
+  stance: EpistemicStance;
+  confidence: number | null;
+  visibility: Visibility;
+  encrypted: boolean;
+  tags: string[];
+  aiTags: string[];
+  contexts: string[];
+  sourceCaptureId: string | null;
+  sourceQuote: string | null;
+  sourceSpanStart: number | null;
+  sourceSpanEnd: number | null;
+  authoredBy: 'human' | 'agent';
+  sortRank: string;
+  version: number;
+  etag: string;
+  rolloverCount: number;
+  dwellDays: number;
+  wontDoReason: string | null;
+  createdByActorId: string;
+  createdAt: string;
+  movedAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  steps?: MicroStep[];
+  annotations?: AgentAnnotation[];
+}
+
+export interface ProposalOperation {
+  op: 'update_item' | 'merge_items' | 'set_hard_deadline' | 'archive_item' | 'complete_item';
+  itemId: string;
+  ifMatchEtag: string;
+  patch: Record<string, unknown>;
+  beforeSnapshot?: Record<string, unknown>;
+}
+
+export interface ChangeProposal {
+  id: string;
+  runId: string;
+  actorId: string;
+  tokenId: string | null;
+  status: 'pending' | 'approved' | 'rejected' | 'conflicted';
+  /** Deterministically generated by server — never blindly trusting Agent claims. */
+  serverDiffSummary: string;
+  agentReason: string | null;
+  operations: ProposalOperation[];
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface AuditEvent {
+  seq: number;
+  eventId: string;
+  runId: string | null;
+  hlc: string;
+  actorId: string;
+  actorName: string;
+  actorKind: ActorKind;
+  tokenId: string | null;
+  entityType: 'capture' | 'item' | 'step' | 'annotation' | 'proposal' | 'token' | 'setting' | 'list';
+  entityId: string;
+  op: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown>;
+  reason: string | null;
+  revertsRunId: string | null;
+  createdAt: string;
+}
+
+export interface AgentRunSummary {
+  runId: string;
+  actorId: string;
+  actorName: string;
+  tokenPrefix: string | null;
+  createdAt: string;
+  eventCount: number;
+  addedCount: number;
+  modifiedCount: number;
+  archivedCount: number;
+  sourceCaptureIds: string[];
+  reverted: boolean;
+  revertedAt: string | null;
+  events: AuditEvent[];
+}
+
+export interface CapabilityTokenRecord {
+  id: string;
+  actorId: string;
+  name: string;
+  kind: TokenKind;
+  keyId: string;
+  prefix: string;
+  scopes: Scope[];
+  writeMode: WriteMode;
+  allowedLists: string[];
+  dailyWriteLimit: number;
+  minuteWriteLimit: number;
+  writesToday: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface AuthPrincipal {
+  kind: 'human' | 'token';
+  actorId: string;
+  displayName: string;
+  tokenId: string | null;
+  tokenKind: TokenKind | null;
+  tokenPrefix: string | null;
+  scopes: Set<Scope>;
+  writeMode: WriteMode;
+  allowedLists: Set<string>; // empty = all non-ai_hidden lists
+  dailyWriteLimit: number;
+  minuteWriteLimit: number;
+}
+
+export interface WorkspaceSettings {
+  agentWritesEnabled: boolean;
+  todayCapacityLimit: number;
+  focusMode: FocusMode;
+  staleDaysThreshold: number;
+  encryptionEnabled: boolean;
+  r2ArchiveConfigured: boolean;
+}
+
+export interface ResurfaceBrief {
+  morningCarryover: FolioItem[];
+  staleNudges: FolioItem[];
+  forgottenGems: FolioItem[];
+  unprocessedCapturesCount: number;
+  pendingProposalsCount: number;
+  todayCount: number;
+  todayCapacityLimit: number;
+}
+
+export class FolioError extends Error {
+  readonly code: number; // Maps directly to CLI semantic exit codes 1..6 & HTTP status
+  readonly httpStatus: number;
+  readonly type: string;
+  readonly recoverable: boolean;
+  readonly suggestions: string[];
+
+  constructor(opts: {
+    message: string;
+    type: string;
+    httpStatus: number;
+    exitCode: number;
+    recoverable?: boolean;
+    suggestions?: string[];
+  }) {
+    super(opts.message);
+    this.name = 'FolioError';
+    this.type = opts.type;
+    this.httpStatus = opts.httpStatus;
+    this.code = opts.exitCode;
+    this.recoverable = opts.recoverable ?? false;
+    this.suggestions = opts.suggestions ?? [];
+  }
+}
+
+// Zod Input Schemas (shared across REST API, MCP Tools, and CLI)
+export const CaptureAppendInputSchema = z.object({
+  rawText: z.string().min(1).max(100_000),
+  polishedText: z.string().max(100_000).optional(),
+  kind: z.enum(CAPTURE_KINDS).default('text'),
+  sourceChannel: z.string().min(1).max(64).default('web'),
+  sourceContext: z.string().max(500).optional(),
+  sourceUri: z.string().max(2048).optional(),
+  visibility: z.enum(VISIBILITIES).default('standard'),
+  capturedAt: z.string().optional(),
+  idempotencyKey: z.string().min(1).max(128).optional(),
+});
+
+export const CreateItemInputSchema = z.object({
+  kind: z.enum(ITEM_KINDS).default('task'),
+  title: z.string().min(1).max(500),
+  bodyMd: z.string().max(100_000).default(''),
+  aiSummary: z.string().max(4000).optional(),
+  firstStep: z.string().max(500).optional(),
+  status: z.enum(ITEM_STATUSES).default('open'),
+  horizon: z.enum(HORIZONS).default('today'),
+  listSlug: z.string().min(1).max(64).default('inbox'),
+  hardDeadlineAt: z.string().nullable().optional(),
+  remindAt: z.string().nullable().optional(),
+  waitingOn: z.string().max(200).nullable().optional(),
+  energyLevel: z.enum(ENERGY_LEVELS).nullable().optional(),
+  effortMin: z.number().int().min(1).max(600).nullable().optional(),
+  stance: z.enum(STANCES).default('asserted'),
+  confidence: z.number().min(0).max(1).nullable().optional(),
+  visibility: z.enum(VISIBILITIES).default('standard'),
+  tags: z.array(z.string().min(1).max(48)).max(20).default([]),
+  aiTags: z.array(z.string().min(1).max(48)).max(20).default([]),
+  contexts: z.array(z.string().min(1).max(48)).max(10).default([]),
+  sourceCaptureId: z.string().nullable().optional(),
+  sourceQuote: z.string().max(2000).nullable().optional(),
+  sourceSpanStart: z.number().int().min(0).nullable().optional(),
+  sourceSpanEnd: z.number().int().min(0).nullable().optional(),
+  steps: z
+    .array(
+      z.object({
+        title: z.string().min(1).max(300),
+        isDone: z.boolean().optional(),
+        isStarter: z.boolean().optional(),
+        effortMin: z.number().int().min(1).max(240).optional(),
+      })
+    )
+    .max(30)
+    .optional(),
+  createdAt: z.string().max(64).optional(),
+  completedAt: z.string().max(64).nullable().optional(),
+  reason: z.string().max(500).optional(),
+  runId: z.string().max(64).optional(),
+  idempotencyKey: z.string().max(128).optional(),
+});
+
+export const TriageCaptureInputSchema = z.object({
+  captureId: z.string().min(1),
+  markState: z.enum(['triaged', 'parked']).default('triaged'),
+  items: z.array(CreateItemInputSchema.omit({ sourceCaptureId: true })).max(25),
+  dryRun: z.boolean().default(false),
+  runId: z.string().max(64).optional(),
+  reason: z.string().max(500).optional(),
+});
+
+export const AnnotateItemInputSchema = z.object({
+  itemId: z.string().min(1),
+  appendNote: z.string().max(20_000).optional(),
+  aiSummary: z.string().max(4000).optional(),
+  firstStep: z.string().max(500).optional(),
+  addAiTags: z.array(z.string().min(1).max(48)).max(20).optional(),
+  removeAiTags: z.array(z.string().min(1).max(48)).max(20).optional(),
+  horizon: z.enum(HORIZONS).optional(),
+  energyLevel: z.enum(ENERGY_LEVELS).nullable().optional(),
+  effortMin: z.number().int().min(1).max(600).nullable().optional(),
+  confidence: z.number().min(0).max(1).nullable().optional(),
+  proposeSteps: z
+    .array(
+      z.object({
+        title: z.string().min(1).max(300),
+        isStarter: z.boolean().optional(),
+        effortMin: z.number().int().min(1).max(240).optional(),
+      })
+    )
+    .max(20)
+    .optional(),
+  annotationKind: z
+    .enum(['summary', 'triage_note', 'first_step_suggestion', 'uncertainty_flag', 'agent_note'])
+    .optional(),
+  annotationContent: z.string().max(8000).optional(),
+  reason: z.string().max(500).optional(),
+  runId: z.string().max(64).optional(),
+});
+
+export const CreateTokenInputSchema = z.object({
+  name: z.string().min(1).max(80),
+  kind: z.enum(TOKEN_KINDS).default('agt'),
+  scopes: z.array(z.enum(ALL_SCOPES)).min(1),
+  writeMode: z.enum(WRITE_MODES).default('direct_safe'),
+  allowedLists: z.array(z.string().min(1).max(64)).default([]),
+  dailyWriteLimit: z.number().int().min(1).max(20000).default(300),
+  minuteWriteLimit: z.number().int().min(1).max(600).default(30),
+  ttlDays: z.number().int().min(1).max(730).nullable().optional(),
+});
+
+export const UpdateItemInputSchema = z.object({
+  title: z.string().min(1).max(500).optional(),
+  bodyMd: z.string().max(100_000).optional(),
+  aiSummary: z.string().max(4000).nullable().optional(),
+  firstStep: z.string().max(500).nullable().optional(),
+  kind: z.enum(ITEM_KINDS).optional(),
+  status: z.enum(ITEM_STATUSES).optional(),
+  horizon: z.enum(HORIZONS).optional(),
+  listSlug: z.string().min(1).max(64).optional(),
+  hardDeadlineAt: z.string().max(64).nullable().optional(),
+  remindAt: z.string().max(64).nullable().optional(),
+  snoozedUntil: z.string().max(64).nullable().optional(),
+  waitingOn: z.string().max(200).nullable().optional(),
+  energyLevel: z.enum(ENERGY_LEVELS).nullable().optional(),
+  effortMin: z.number().int().min(1).max(600).nullable().optional(),
+  visibility: z.enum(VISIBILITIES).optional(),
+  tags: z.array(z.string().min(1).max(48)).max(20).optional(),
+  aiTags: z.array(z.string().min(1).max(48)).max(20).optional(),
+  wontDoReason: z.string().max(500).nullable().optional(),
+  rolloverCount: z.number().int().min(0).max(1000).optional(),
+  ifMatchEtag: z.string().min(1).max(128).optional(),
+  runId: z.string().max(64).optional(),
+  reason: z.string().max(500).optional(),
+});
+
+export const AddStepInputSchema = z.object({
+  title: z.string().trim().min(1).max(300),
+  isStarter: z.boolean().optional(),
+  effortMin: z.number().int().min(1).max(240).nullable().optional(),
+});
+
+export const ToggleStepInputSchema = z.object({
+  isDone: z.boolean().optional(),
+  acceptanceState: z.enum(['accepted', 'dismissed']).optional(),
+  title: z.string().trim().min(1).max(300).optional(),
+  ifMatchEtag: z.string().min(1).max(128).optional(),
+});
+
+export const CreateProposalInputSchema = z.object({
+  runId: z.string().max(64).optional(),
+  agentReason: z.string().max(500).optional(),
+  operations: z
+    .array(
+      z.object({
+        op: z.enum(['update_item', 'merge_items', 'set_hard_deadline', 'archive_item', 'complete_item']),
+        itemId: z.string().min(1).max(64),
+        ifMatchEtag: z.string().min(1).max(128),
+        patch: UpdateItemInputSchema.omit({ ifMatchEtag: true, runId: true, reason: true }),
+      })
+    )
+    .min(1)
+    .max(50),
+});
+
+export const UpdateSettingsInputSchema = z.object({
+  agentWritesEnabled: z.boolean().optional(),
+  todayCapacityLimit: z.number().int().min(1).max(20).optional(),
+  focusMode: z.enum(FOCUS_MODES).optional(),
+  staleDaysThreshold: z.number().int().min(1).max(60).optional(),
+});
+
+export const CreateListInputSchema = z.object({
+  slug: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(80),
+  aiHidden: z.boolean().optional(),
+});

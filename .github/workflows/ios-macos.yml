@@ -1,0 +1,106 @@
+name: Folio iOS Unsigned IPA and Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: Run FolioTests on iOS Simulator
+        type: boolean
+        default: true
+      build_number:
+        description: Optional CURRENT_PROJECT_VERSION override (must be >= project.yml)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: folio-ios-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ios-unsigned:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcodegen --version
+
+      - name: Build and verify unsigned device Release IPA
+        env:
+          IPA_SOURCE_COMMIT: ${{ github.sha }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          log_file="$RUNNER_TEMP/build-ipa.log"
+          if [[ -n "$INPUT_BUILD_NUMBER" ]]; then
+            bash apps/ios/scripts/build-ipa.sh "$INPUT_BUILD_NUMBER" | tee "$log_file"
+          else
+            bash apps/ios/scripts/build-ipa.sh | tee "$log_file"
+          fi
+          {
+            echo "### Folio iOS Unsigned IPA"
+            echo '```'
+            tail -n 5 "$log_file"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Folio-iOS-unsigned
+          path: |
+            apps/ios/Folio-unsigned-build*.ipa
+            ${{ runner.temp }}/build-ipa.log
+          if-no-files-found: error
+
+      - name: Run iOS Simulator unit tests
+        if: inputs.tests
+        run: |
+          set -euo pipefail
+          cd apps/ios
+          xcodegen generate
+          sim_id="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((runtime, d["name"], d["udid"]))
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          candidates.sort(reverse=True)
+          print(candidates[0][2])
+          PY
+          )"
+          echo "Using iPhone Simulator UDID: $sim_id"
+          xcodebuild test \
+            -project Folio.xcodeproj \
+            -scheme Folio \
+            -destination "platform=iOS Simulator,id=$sim_id" \
+            -resultBundlePath build/Folio-tests.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+
+      - name: Upload simulator test results
+        if: always() && inputs.tests
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Folio-iOS-test-results
+          path: apps/ios/build/Folio-tests.xcresult
+          if-no-files-found: ignore

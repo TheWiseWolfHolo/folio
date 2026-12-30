@@ -1,0 +1,3012 @@
+import type { SqlAdapter, SqlParam, SqlStatement } from './db/adapter.js';
+import type { BlobArchiveAdapter } from './archive/adapter.js';
+import { NoopArchiveAdapter } from './archive/adapter.js';
+import {
+  assertAnyReadScope,
+  assertHumanOnly,
+  assertRealtimeOwner,
+  assertScope,
+  enforceAgentWriteGuard,
+  isOwnerPrincipal,
+  OWNER_PRINCIPAL,
+} from './auth.js';
+import {
+  buildSafeFtsQuery,
+  computeRecallScore,
+  extractSoftTimeWindow,
+  tokenizeForFts,
+} from './cjk-search.js';
+import {
+  decryptBackupEnvelope,
+  decryptField,
+  encryptBackupEnvelope,
+  encryptField,
+  isEncryptedValue,
+  sha256Hex,
+  type EncryptedBackupEnvelope,
+} from './crypto.js';
+import { HlcClock, initialRank, prefixedId, rankAfter } from './ids.js';
+import {
+  AddStepInputSchema,
+  AnnotateItemInputSchema,
+  CaptureAppendInputSchema,
+  CreateItemInputSchema,
+  CreateListInputSchema,
+  CreateProposalInputSchema,
+  FolioError,
+  ToggleStepInputSchema,
+  TriageCaptureInputSchema,
+  UpdateItemInputSchema,
+  UpdateSettingsInputSchema,
+  type AgentAnnotation,
+  type AgentRunSummary,
+  type AuditEvent,
+  type AuthPrincipal,
+  type ChangeProposal,
+  type EnergyLevel,
+  type FocusMode,
+  type FolioItem,
+  type Horizon,
+  type ItemKind,
+  type ItemStatus,
+  type ListBucket,
+  type MicroStep,
+  type ProposalOperation,
+  type RawCapture,
+  type ResurfaceBrief,
+  type TriageState,
+  type Visibility,
+  type WorkspaceSettings,
+} from './types.js';
+
+export interface FolioEngineOptions {
+  db: SqlAdapter;
+  archive?: BlobArchiveAdapter;
+  encryptionKey?: string | null;
+  nodeId?: string;
+  onSyncEvent?: (payload: { rev: number; actor: string; summary: string; entityType: string; entityId: string }) => void;
+}
+
+interface RawCaptureRow {
+  id: string;
+  receipt_no: number;
+  kind: RawCapture['kind'];
+  raw_text: string;
+  polished_text: string | null;
+  source_channel: string;
+  source_context: string | null;
+  source_uri: string | null;
+  visibility: Visibility;
+  encrypted: number;
+  content_hash: string;
+  archive_key: string | null;
+  triage_state: TriageState;
+  actor_id: string;
+  idempotency_key: string;
+  captured_at: string;
+  created_at: string;
+}
+
+interface ItemRow {
+  id: string;
+  kind: ItemKind;
+  title: string;
+  body_md: string;
+  ai_summary: string | null;
+  first_step: string | null;
+  status: ItemStatus;
+  horizon: Horizon;
+  list_slug: string;
+  hard_deadline_at: string | null;
+  remind_at: string | null;
+  snoozed_until: string | null;
+  waiting_on: string | null;
+  energy_level: EnergyLevel | null;
+  effort_min: number | null;
+  stance: FolioItem['stance'];
+  confidence: number | null;
+  visibility: Visibility;
+  encrypted: number;
+  tags_json: string;
+  ai_tags_json: string;
+  contexts_json: string;
+  source_capture_id: string | null;
+  source_quote: string | null;
+  source_span_start: number | null;
+  source_span_end: number | null;
+  authored_by: 'human' | 'agent';
+  sort_rank: string;
+  version: number;
+  etag: string;
+  rollover_count: number;
+  wont_do_reason: string | null;
+  created_by_actor_id: string;
+  created_at: string;
+  moved_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+interface StepRow {
+  id: string;
+  item_id: string;
+  title: string;
+  is_done: number;
+  is_starter: number;
+  effort_min: number | null;
+  sort_rank: string;
+  acceptance_state: MicroStep['acceptanceState'];
+  authored_by: 'human' | 'agent';
+  created_by_actor_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface AnnotationRow {
+  id: string;
+  target_type: 'capture' | 'item';
+  target_id: string;
+  kind: AgentAnnotation['kind'];
+  content: string;
+  meta_json: string;
+  confidence: number | null;
+  author_actor_id: string;
+  run_id: string | null;
+  status: AgentAnnotation['status'];
+  created_at: string;
+}
+
+interface ProposalRow {
+  id: string;
+  run_id: string;
+  actor_id: string;
+  token_id: string | null;
+  status: ChangeProposal['status'];
+  server_diff_summary: string;
+  agent_reason: string | null;
+  operations_json: string;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+interface AuditRow {
+  seq: number;
+  event_id: string;
+  run_id: string | null;
+  hlc: string;
+  actor_id: string;
+  actor_name?: string;
+  actor_kind?: AuditEvent['actorKind'];
+  token_id: string | null;
+  entity_type: AuditEvent['entityType'];
+  entity_id: string;
+  op: string;
+  before_json: string | null;
+  after_json: string;
+  reason: string | null;
+  reverts_run_id: string | null;
+  created_at: string;
+}
+
+interface ListRow {
+  id: string;
+  slug: string;
+  name: string;
+  ai_hidden: number;
+  sort_rank: string;
+  created_at: string;
+  updated_at: string;
+}
+
+const DAY_MS = 86_400_000;
+
+function computeDwellDays(createdAtIso: string, nowMs = Date.now()): number {
+  const ts = Date.parse(createdAtIso);
+  if (!Number.isFinite(ts)) return 0;
+  return Math.max(0, Math.floor((nowMs - ts) / DAY_MS));
+}
+
+function makeEtag(id: string, version: number): string {
+  return `"${id}:v${version}"`;
+}
+
+function normalizeEtag(etag: string): string {
+  return etag.trim().replace(/^W\//i, '');
+}
+
+function sanitizeLimit(raw: number | undefined, defaultVal: number, maxVal: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return defaultVal;
+  return Math.max(1, Math.min(maxVal, Math.floor(raw)));
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed/i.test(msg);
+}
+
+export class FolioEngine {
+  readonly db: SqlAdapter;
+  readonly archive: BlobArchiveAdapter;
+  private readonly encryptionKey: string | null;
+  private readonly clock: HlcClock;
+  private readonly onSyncEvent?: FolioEngineOptions['onSyncEvent'];
+
+  constructor(opts: FolioEngineOptions) {
+    this.db = opts.db;
+    this.archive = opts.archive ?? new NoopArchiveAdapter();
+    this.encryptionKey = opts.encryptionKey?.trim() || null;
+    this.clock = new HlcClock(opts.nodeId ?? 'hub0');
+    this.onSyncEvent = opts.onSyncEvent;
+  }
+
+  private async getHiddenListSlugs(): Promise<Set<string>> {
+    const rows = await this.db.all<{ slug: string }>(`SELECT slug FROM lists WHERE ai_hidden = 1`);
+    return new Set(rows.map((r) => r.slug));
+  }
+
+  private assertNotProposeOnly(principal: AuthPrincipal, action: string): void {
+    if (!isOwnerPrincipal(principal) && principal.writeMode === 'propose_only') {
+      throw new FolioError({
+        message: `Token writeMode is 'propose_only'; direct '${action}' is blocked. Submit a ChangeProposal instead.`,
+        type: 'propose_only_token',
+        httpStatus: 403,
+        exitCode: 4,
+        suggestions: ['Use propose_changes (POST /api/v1/proposals) so the owner can review and approve.'],
+      });
+    }
+  }
+
+  private async assertRunIdOwnership(principal: AuthPrincipal, runId: string | undefined): Promise<void> {
+    if (!runId || isOwnerPrincipal(principal)) return;
+    const existing = await this.db.get<{ token_id: string | null; actor_id: string }>(
+      `SELECT token_id, actor_id FROM audit_events WHERE run_id = ?1 LIMIT 1`,
+      [runId]
+    );
+    if (existing && (existing.token_id !== principal.tokenId || existing.actor_id !== principal.actorId)) {
+      throw new FolioError({
+        message: `Run ID '${runId}' belongs to another actor and cannot be appended to.`,
+        type: 'forbidden_run_id',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+  }
+
+  private async assertListAccessible(principal: AuthPrincipal, listSlug: string): Promise<{ aiHidden: boolean }> {
+    const row = await this.db.get<ListRow>(`SELECT * FROM lists WHERE slug = ?1`, [listSlug]);
+    const aiHidden = row ? row.ai_hidden === 1 : listSlug === 'private';
+    if (!isOwnerPrincipal(principal)) {
+      if (aiHidden) {
+        // Deliberately return not_found so private lists are completely invisible to non-owner tokens
+        throw new FolioError({
+          message: `List '${listSlug}' not found.`,
+          type: 'not_found',
+          httpStatus: 404,
+          exitCode: 3,
+        });
+      }
+      if (principal.allowedLists.size > 0 && !principal.allowedLists.has(listSlug)) {
+        throw new FolioError({
+          message: `Token is not authorized for list '${listSlug}'.`,
+          type: 'list_not_allowed',
+          httpStatus: 403,
+          exitCode: 4,
+        });
+      }
+    }
+    return { aiHidden };
+  }
+
+  private assertPrivateEncryptionAvailable(visibility: Visibility): void {
+    if (visibility === 'private' && !this.encryptionKey) {
+      throw new FolioError({
+        message: 'FOLIO_ENCRYPTION_KEY is required before storing private vault records.',
+        type: 'encryption_key_missing',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+  }
+
+  private async maybeEncrypt(text: string, aad: string, shouldEncrypt: boolean): Promise<{ value: string; encrypted: boolean }> {
+    if (!shouldEncrypt) {
+      return { value: text, encrypted: false };
+    }
+    if (!this.encryptionKey) {
+      throw new FolioError({
+        message: 'FOLIO_ENCRYPTION_KEY is required to encrypt private data.',
+        type: 'encryption_key_missing',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+    return { value: await encryptField(this.encryptionKey, text, aad), encrypted: true };
+  }
+
+  private async maybeDecrypt(text: string, aad: string, isRowEncrypted: boolean): Promise<string> {
+    if (!isRowEncrypted || !isEncryptedValue(text)) return text;
+    if (!this.encryptionKey) {
+      return '[Encrypted — FOLIO_ENCRYPTION_KEY required to decrypt]';
+    }
+    return decryptField(this.encryptionKey, text, aad);
+  }
+
+  private async hydrateCapture(row: RawCaptureRow): Promise<RawCapture> {
+    const isEnc = row.encrypted === 1;
+    const rawText = await this.maybeDecrypt(row.raw_text, `capture:${row.id}:raw_text`, isEnc);
+    const polishedText = row.polished_text
+      ? await this.maybeDecrypt(row.polished_text, `capture:${row.id}:polished_text`, isEnc)
+      : null;
+    return {
+      id: row.id,
+      receiptNo: row.receipt_no,
+      kind: row.kind,
+      rawText,
+      polishedText,
+      sourceChannel: row.source_channel,
+      sourceContext: row.source_context,
+      sourceUri: row.source_uri,
+      visibility: row.visibility,
+      encrypted: isEnc,
+      contentHash: row.content_hash,
+      archiveKey: row.archive_key,
+      triageState: row.triage_state,
+      actorId: row.actor_id,
+      idempotencyKey: row.idempotency_key,
+      capturedAt: row.captured_at,
+      createdAt: row.created_at,
+    };
+  }
+
+  private async hydrateItem(row: ItemRow, includeChildren = false): Promise<FolioItem> {
+    const isEnc = row.encrypted === 1;
+    const title = await this.maybeDecrypt(row.title, `item:${row.id}:title`, isEnc);
+    const bodyMd = await this.maybeDecrypt(row.body_md, `item:${row.id}:body_md`, isEnc);
+    const aiSummary = row.ai_summary ? await this.maybeDecrypt(row.ai_summary, `item:${row.id}:ai_summary`, isEnc) : null;
+    const firstStep = row.first_step ? await this.maybeDecrypt(row.first_step, `item:${row.id}:first_step`, isEnc) : null;
+    const sourceQuote = row.source_quote
+      ? await this.maybeDecrypt(row.source_quote, `item:${row.id}:source_quote`, isEnc)
+      : null;
+
+    const item: FolioItem = {
+      id: row.id,
+      kind: row.kind,
+      title,
+      bodyMd,
+      aiSummary,
+      firstStep,
+      status: row.status,
+      horizon: row.horizon,
+      listSlug: row.list_slug,
+      hardDeadlineAt: row.hard_deadline_at,
+      remindAt: row.remind_at,
+      snoozedUntil: row.snoozed_until,
+      waitingOn: row.waiting_on,
+      energyLevel: row.energy_level,
+      effortMin: row.effort_min,
+      stance: row.stance,
+      confidence: row.confidence,
+      visibility: row.visibility,
+      encrypted: isEnc,
+      tags: JSON.parse(row.tags_json) as string[],
+      aiTags: JSON.parse(row.ai_tags_json) as string[],
+      contexts: JSON.parse(row.contexts_json) as string[],
+      sourceCaptureId: row.source_capture_id,
+      sourceQuote,
+      sourceSpanStart: row.source_span_start,
+      sourceSpanEnd: row.source_span_end,
+      authoredBy: row.authored_by,
+      sortRank: row.sort_rank,
+      version: row.version,
+      etag: row.etag,
+      rolloverCount: row.rollover_count,
+      dwellDays: computeDwellDays(row.created_at),
+      wontDoReason: row.wont_do_reason,
+      createdByActorId: row.created_by_actor_id,
+      createdAt: row.created_at,
+      movedAt: row.moved_at,
+      updatedAt: row.updated_at,
+      completedAt: row.completed_at,
+    };
+
+    if (includeChildren) {
+      const stepRows = await this.db.all<StepRow>(
+        `SELECT * FROM steps WHERE item_id = ?1 ORDER BY sort_rank ASC, created_at ASC`,
+        [row.id]
+      );
+      item.steps = await Promise.all(
+        stepRows.map(async (s) => ({
+          id: s.id,
+          itemId: s.item_id,
+          title: await this.maybeDecrypt(s.title, `step:${s.id}:title`, isEnc),
+          isDone: s.is_done === 1,
+          isStarter: s.is_starter === 1,
+          effortMin: s.effort_min,
+          sortRank: s.sort_rank,
+          acceptanceState: s.acceptance_state,
+          authoredBy: s.authored_by,
+          createdByActorId: s.created_by_actor_id,
+          createdAt: s.created_at,
+          updatedAt: s.updated_at,
+        }))
+      );
+
+      const annRows = await this.db.all<AnnotationRow>(
+        `SELECT * FROM annotations WHERE target_type = 'item' AND target_id = ?1 ORDER BY created_at DESC`,
+        [row.id]
+      );
+      item.annotations = await Promise.all(
+        annRows.map(async (a) => ({
+          id: a.id,
+          targetType: a.target_type,
+          targetId: a.target_id,
+          kind: a.kind,
+          content: await this.maybeDecrypt(a.content, `annotation:${a.id}:content`, isEnc),
+          meta: JSON.parse(a.meta_json) as Record<string, unknown>,
+          confidence: a.confidence,
+          authorActorId: a.author_actor_id,
+          runId: a.run_id,
+          status: a.status,
+          createdAt: a.created_at,
+        }))
+      );
+    }
+
+    return item;
+  }
+
+  private async indexFtsDocument(opts: {
+    docId: string;
+    entityType: 'capture' | 'item';
+    entityId: string;
+    visibility: Visibility;
+    listSlug: string;
+    createdAt: string;
+    plainTexts: string[];
+  }): Promise<void> {
+    await this.db.run(`DELETE FROM search_fts WHERE doc_id = ?1`, [opts.docId]);
+    // Security invariant: NEVER store private plaintext tokens inside unencrypted FTS index!
+    if (opts.visibility === 'private') return;
+    const tokens = tokenizeForFts(opts.plainTexts.filter(Boolean).join(' '));
+    if (!tokens) return;
+    await this.db.run(
+      `INSERT INTO search_fts (doc_id, entity_type, entity_id, visibility, list_slug, created_at, tokens)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+      [opts.docId, opts.entityType, opts.entityId, opts.visibility, opts.listSlug, opts.createdAt, tokens]
+    );
+  }
+
+  private async recordAuditAndBumpRev(opts: {
+    principal: AuthPrincipal;
+    runId?: string | null;
+    entityType: AuditEvent['entityType'];
+    entityId: string;
+    op: string;
+    before: Record<string, unknown> | null;
+    after: Record<string, unknown>;
+    reason?: string | null;
+    revertsRunId?: string | null;
+    summary?: string;
+  }): Promise<{ seq: number; rev: number }> {
+    const now = new Date().toISOString();
+    const hlc = this.clock.next();
+    const eventId = prefixedId('evt');
+
+    const res = await this.db.run(
+      `INSERT INTO audit_events (
+        event_id, run_id, hlc, actor_id, token_id, entity_type, entity_id,
+        op, before_json, after_json, reason, reverts_run_id, created_at
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
+      [
+        eventId,
+        opts.runId ?? null,
+        hlc,
+        opts.principal.actorId,
+        opts.principal.tokenId,
+        opts.entityType,
+        opts.entityId,
+        opts.op,
+        opts.before ? JSON.stringify(opts.before) : null,
+        JSON.stringify(opts.after),
+        opts.reason ?? null,
+        opts.revertsRunId ?? null,
+        now,
+      ]
+    );
+
+    const seq = res.lastInsertRowid;
+    await this.db.run(
+      `INSERT INTO settings (key, value_json, updated_at) VALUES ('workspace_rev', ?1, ?2)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      [JSON.stringify(seq), now]
+    );
+
+    this.onSyncEvent?.({
+      rev: seq,
+      actor: opts.principal.displayName,
+      summary: opts.summary ?? `${opts.op} (${opts.entityId})`,
+      entityType: opts.entityType,
+      entityId: opts.entityId,
+    });
+
+    return { seq, rev: seq };
+  }
+
+  private async mirrorItemToArchive(item: FolioItem): Promise<void> {
+    if (this.archive.backendName === 'none') return;
+    // Never write plaintext private items to Markdown mirror
+    if (item.visibility === 'private') return;
+    const frontmatter = [
+      '---',
+      `id: ${item.id}`,
+      `kind: ${item.kind}`,
+      `status: ${item.status}`,
+      `horizon: ${item.horizon}`,
+      `list: ${item.listSlug}`,
+      `created_at: ${item.createdAt}`,
+      `updated_at: ${item.updatedAt}`,
+      item.sourceCaptureId ? `source_capture_id: ${item.sourceCaptureId}` : null,
+      item.tags.length > 0 ? `tags: [${item.tags.join(', ')}]` : null,
+      item.aiTags.length > 0 ? `ai_tags: [${item.aiTags.join(', ')}]` : null,
+      '---',
+      '',
+      `# ${item.title}`,
+      '',
+      item.firstStep ? `> First 2-min step: ${item.firstStep}\n` : '',
+      item.bodyMd || '',
+      item.aiSummary ? `\n## Agent Notes\n${item.aiSummary}\n` : '',
+      item.sourceQuote ? `\n## Source Excerpt\n> ${item.sourceQuote}\n` : '',
+    ]
+      .filter((x) => x !== null)
+      .join('\n');
+
+    await this.archive
+      .put(`mirror/items/${item.horizon}/${item.id}.md`, frontmatter, { contentType: 'text/markdown; charset=utf-8' })
+      .catch(() => {
+        // Non-fatal mirror write; DB remains authoritative
+      });
+  }
+
+  // ==================== SETTINGS & LISTS ====================
+
+  async getSettings(): Promise<WorkspaceSettings> {
+    const rows = await this.db.all<{ key: string; value_json: string }>(`SELECT key, value_json FROM settings`);
+    const map = new Map(rows.map((r) => [r.key, JSON.parse(r.value_json) as unknown]));
+    return {
+      agentWritesEnabled: Boolean(map.get('agent_writes_enabled') ?? true),
+      todayCapacityLimit: Number(map.get('today_capacity_limit') ?? 5),
+      focusMode: (map.get('focus_mode') as FocusMode) ?? 'standard',
+      staleDaysThreshold: Number(map.get('stale_days_threshold') ?? 4),
+      encryptionEnabled: Boolean(this.encryptionKey),
+      r2ArchiveConfigured: this.archive.backendName !== 'none',
+    };
+  }
+
+  async getCurrentRev(): Promise<number> {
+    const row = await this.db.get<{ value_json: string }>(`SELECT value_json FROM settings WHERE key = 'workspace_rev'`);
+    return row ? Number(JSON.parse(row.value_json)) : 0;
+  }
+
+  async updateSettings(
+    principal: AuthPrincipal,
+    rawPatch: unknown
+  ): Promise<WorkspaceSettings> {
+    assertHumanOnly(principal, 'settings:admin');
+    const patch = UpdateSettingsInputSchema.parse(rawPatch);
+    const before = await this.getSettings();
+    const now = new Date().toISOString();
+    const updates: Array<[string, unknown]> = [];
+    if (typeof patch.agentWritesEnabled === 'boolean') updates.push(['agent_writes_enabled', patch.agentWritesEnabled]);
+    if (typeof patch.todayCapacityLimit === 'number') {
+      updates.push(['today_capacity_limit', Math.max(1, Math.min(20, Math.round(patch.todayCapacityLimit)))]);
+    }
+    if (patch.focusMode) updates.push(['focus_mode', patch.focusMode]);
+    if (typeof patch.staleDaysThreshold === 'number') {
+      updates.push(['stale_days_threshold', Math.max(1, Math.min(60, Math.round(patch.staleDaysThreshold)))]);
+    }
+
+    for (const [k, v] of updates) {
+      await this.db.run(
+        `INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        [k, JSON.stringify(v), now]
+      );
+    }
+
+    const after = await this.getSettings();
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: 'setting',
+      entityId: 'workspace',
+      op: 'settings.update',
+      before: before as unknown as Record<string, unknown>,
+      after: after as unknown as Record<string, unknown>,
+      summary: 'Updated workspace settings',
+    });
+    return after;
+  }
+
+  async listLists(principal: AuthPrincipal): Promise<ListBucket[]> {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read']);
+    const rows = await this.db.all<ListRow>(`SELECT * FROM lists ORDER BY sort_rank ASC`);
+    return rows
+      .filter((r) => {
+        if (isOwnerPrincipal(principal)) return true;
+        if (r.ai_hidden === 1) return false;
+        if (principal.allowedLists.size > 0 && !principal.allowedLists.has(r.slug)) return false;
+        return true;
+      })
+      .map((r) => ({
+        id: r.id,
+        slug: r.slug,
+        name: r.name,
+        aiHidden: r.ai_hidden === 1,
+        sortRank: r.sort_rank,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }));
+  }
+
+  async createList(
+    principal: AuthPrincipal,
+    rawInput: unknown
+  ): Promise<ListBucket> {
+    assertHumanOnly(principal, 'settings:admin');
+    const input = CreateListInputSchema.parse(rawInput);
+    const cleanSlug = input.slug
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    if (!cleanSlug) {
+      throw new FolioError({ message: 'List slug is required', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
+    const last = await this.db.get<{ sort_rank: string }>(`SELECT sort_rank FROM lists ORDER BY sort_rank DESC LIMIT 1`);
+    const now = new Date().toISOString();
+    const id = prefixedId('lst');
+    const rank = rankAfter(last?.sort_rank);
+    await this.db.run(
+      `INSERT INTO lists (id, slug, name, ai_hidden, sort_rank, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+      [id, cleanSlug, input.name.trim(), input.aiHidden ? 1 : 0, rank, now, now]
+    );
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: 'list',
+      entityId: id,
+      op: 'list.create',
+      before: null,
+      after: { slug: input.aiHidden ? '[private]' : cleanSlug, name: input.aiHidden ? '[private]' : input.name.trim(), aiHidden: Boolean(input.aiHidden) },
+      summary: input.aiHidden ? 'Created private list' : `Created list ${cleanSlug}`,
+    });
+    return {
+      id,
+      slug: cleanSlug,
+      name: input.name.trim(),
+      aiHidden: Boolean(input.aiHidden),
+      sortRank: rank,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  // ==================== IMMUTABLE RAW CAPTURES ====================
+
+  async appendCapture(principal: AuthPrincipal, rawInput: unknown): Promise<{ capture: RawCapture; deduplicated: boolean }> {
+    assertScope(principal, 'capture:append');
+    await enforceAgentWriteGuard(this.db, principal, 1, { allowCaptureDuringKillSwitch: true });
+
+    const input = CaptureAppendInputSchema.parse(rawInput);
+
+    // Non-owner tokens cannot create hidden private captures (human owns private partition)
+    if (!isOwnerPrincipal(principal) && input.visibility === 'private') {
+      throw new FolioError({
+        message: 'Agent tokens cannot write to the private encrypted vault.',
+        type: 'private_vault_restricted',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+    this.assertPrivateEncryptionAvailable(input.visibility);
+
+    // Scope idempotency keys by stable owner identity for full owner devices (survives PAT rotation)
+    // and strictly by actorId for all non-owner tokens so cross-actor replay never leaks!
+    const rawIdemKey = input.idempotencyKey ?? prefixedId('idem');
+    const idemActorScope = isOwnerPrincipal(principal) ? OWNER_PRINCIPAL.actorId : principal.actorId;
+    const scopedIdemKey = `${idemActorScope}:${rawIdemKey}`;
+    const existing = await this.db.get<RawCaptureRow>(
+      `SELECT * FROM raw_captures WHERE idempotency_key = ?1`,
+      [scopedIdemKey]
+    );
+    if (existing) {
+      return { capture: await this.hydrateCapture(existing), deduplicated: true };
+    }
+
+    const id = prefixedId('cap');
+    const now = new Date().toISOString();
+    const rawCapturedAt = input.capturedAt?.trim();
+    const parsedCapturedMs =
+      rawCapturedAt && /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(rawCapturedAt)
+        ? Date.parse(rawCapturedAt)
+        : Number.NaN;
+    const capturedAt = !Number.isNaN(parsedCapturedMs) ? new Date(parsedCapturedMs).toISOString() : now;
+    const contentHash = await sha256Hex(`${input.kind}:${input.rawText}`);
+
+    const shouldEncrypt = input.visibility === 'private';
+    const rawEnc = await this.maybeEncrypt(input.rawText, `capture:${id}:raw_text`, shouldEncrypt);
+    const polishedEnc = input.polishedText
+      ? await this.maybeEncrypt(input.polishedText, `capture:${id}:polished_text`, shouldEncrypt)
+      : { value: null as string | null, encrypted: false };
+
+    // Insert FIRST with atomic SQL receipt_no calculation (eliminates MAX(receipt_no) race across R2 network await)
+    let inserted = false;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await this.db.run(
+          `INSERT INTO raw_captures (
+            id, receipt_no, kind, raw_text, polished_text, source_channel, source_context,
+            source_uri, visibility, encrypted, content_hash, archive_key, triage_state,
+            actor_id, idempotency_key, captured_at, created_at
+          ) VALUES (
+            ?1, COALESCE((SELECT MAX(receipt_no) FROM raw_captures), 0) + 1,
+            ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 'raw', ?11, ?12, ?13, ?14
+          )`,
+          [
+            id,
+            input.kind,
+            rawEnc.value,
+            polishedEnc.value,
+            input.sourceChannel,
+            input.sourceContext ?? null,
+            input.sourceUri ?? null,
+            input.visibility,
+            rawEnc.encrypted ? 1 : 0,
+            contentHash,
+            principal.actorId,
+            scopedIdemKey,
+            capturedAt,
+            now,
+          ]
+        );
+        inserted = true;
+        break;
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          // Could be concurrent duplicate idempotency_key OR concurrent receipt_no collision
+          const raceExisting = await this.db.get<RawCaptureRow>(
+            `SELECT * FROM raw_captures WHERE idempotency_key = ?1`,
+            [scopedIdemKey]
+          );
+          if (raceExisting) {
+            return { capture: await this.hydrateCapture(raceExisting), deduplicated: true };
+          }
+          if (attempt < 4) continue;
+        }
+        throw err;
+      }
+    }
+    if (!inserted) {
+      throw new FolioError({ message: 'Failed to allocate unique capture receipt number.', type: 'conflict', httpStatus: 409, exitCode: 5 });
+    }
+
+    const savedBeforeArchive = await this.db.get<RawCaptureRow>(`SELECT * FROM raw_captures WHERE id = ?1`, [id]);
+    const receiptNo = savedBeforeArchive!.receipt_no;
+
+    // Write immutable archive receipt AFTER DB commit, then seal archive_key once (trigger permits NULL -> value)
+    if (this.archive.backendName !== 'none') {
+      const ym = capturedAt.slice(0, 7).replace('-', '/');
+      const archiveKey = `captures/${ym}/${id}.json`;
+      const receiptBody =
+        shouldEncrypt && this.encryptionKey
+          ? JSON.stringify(
+              await encryptBackupEnvelope(this.encryptionKey, {
+                id,
+                receiptNo,
+                kind: input.kind,
+                rawText: input.rawText,
+                polishedText: input.polishedText ?? null,
+                sourceChannel: input.sourceChannel,
+                sourceContext: input.sourceContext ?? null,
+                sourceUri: input.sourceUri ?? null,
+                capturedAt,
+                contentHash,
+              })
+            )
+          : JSON.stringify(
+              {
+                id,
+                receiptNo,
+                kind: input.kind,
+                rawText: input.rawText,
+                polishedText: input.polishedText ?? null,
+                sourceChannel: input.sourceChannel,
+                sourceContext: input.sourceContext ?? null,
+                sourceUri: input.sourceUri ?? null,
+                capturedAt,
+                contentHash,
+              },
+              null,
+              2
+            );
+      const okArchive = await this.archive
+        .putImmutable(archiveKey, receiptBody, 'application/json')
+        .then(() => true)
+        .catch(() => false);
+      if (okArchive) {
+        await this.db
+          .run(`UPDATE raw_captures SET archive_key = ?1 WHERE id = ?2 AND archive_key IS NULL`, [archiveKey, id])
+          .catch(() => {});
+      }
+    }
+
+    await this.indexFtsDocument({
+      docId: `capture:${id}`,
+      entityType: 'capture',
+      entityId: id,
+      visibility: input.visibility,
+      listSlug: 'inbox',
+      createdAt: capturedAt,
+      plainTexts: [input.rawText, input.polishedText ?? '', input.sourceContext ?? ''],
+    });
+
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: 'capture',
+      entityId: id,
+      op: 'capture.append',
+      before: null,
+      after: {
+        receiptNo,
+        kind: input.kind,
+        sourceChannel: input.sourceChannel,
+        visibility: input.visibility,
+        contentHash,
+      },
+      summary: `Captured #${String(receiptNo).padStart(3, '0')} (${input.sourceChannel})`,
+    });
+
+    const saved = await this.db.get<RawCaptureRow>(`SELECT * FROM raw_captures WHERE id = ?1`, [id]);
+    return { capture: await this.hydrateCapture(saved!), deduplicated: false };
+  }
+
+  async listCaptures(
+    principal: AuthPrincipal,
+    opts: { triageState?: TriageState; limit?: number; includePrivate?: boolean } = {}
+  ): Promise<RawCapture[]> {
+    assertScope(principal, 'capture:read');
+    const limit = sanitizeLimit(opts.limit, 50, 200);
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    let idx = 1;
+
+    if (!isOwnerPrincipal(principal) || opts.includePrivate === false) {
+      where.push(`visibility = 'standard'`);
+    }
+    if (opts.triageState) {
+      where.push(`triage_state = ?${idx++}`);
+      params.push(opts.triageState);
+    }
+
+    const sql = `SELECT * FROM raw_captures ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY captured_at DESC LIMIT ?${idx}`;
+    params.push(limit);
+    const rows = await this.db.all<RawCaptureRow>(sql, params);
+    return Promise.all(rows.map((r) => this.hydrateCapture(r)));
+  }
+
+  async getCaptureById(principal: AuthPrincipal, captureId: string): Promise<RawCapture> {
+    assertScope(principal, 'capture:read');
+    const row = await this.db.get<RawCaptureRow>(`SELECT * FROM raw_captures WHERE id = ?1`, [captureId]);
+    if (!row || (row.visibility === 'private' && !isOwnerPrincipal(principal))) {
+      throw new FolioError({ message: `Capture '${captureId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    return this.hydrateCapture(row);
+  }
+
+  async updateCaptureTriageState(
+    principal: AuthPrincipal,
+    captureId: string,
+    triageState: TriageState,
+    runId?: string,
+    internalOpts?: { skipQuotaGuard?: boolean }
+  ): Promise<RawCapture> {
+    assertScope(principal, 'tasks:create');
+    this.assertNotProposeOnly(principal, 'capture:triage_state');
+    await this.assertRunIdOwnership(principal, runId);
+    if (!internalOpts?.skipQuotaGuard) {
+      await enforceAgentWriteGuard(this.db, principal, 1);
+    }
+    const current = await this.getCaptureById(principal, captureId);
+    // Triggers enforce ONLY triage_state / first-time archive_key may ever change
+    await this.db.run(`UPDATE raw_captures SET triage_state = ?1 WHERE id = ?2`, [triageState, captureId]);
+    await this.recordAuditAndBumpRev({
+      principal,
+      runId,
+      entityType: 'capture',
+      entityId: captureId,
+      op: 'capture.triage_state',
+      before: { triageState: current.triageState },
+      after: { triageState },
+    });
+    return { ...current, triageState };
+  }
+
+  // ==================== ITEMS, STEPS & PROVENANCE ====================
+
+  async createItem(
+    principal: AuthPrincipal,
+    rawInput: unknown,
+    internalOpts?: { skipQuotaGuard?: boolean }
+  ): Promise<FolioItem> {
+    assertScope(principal, 'tasks:create');
+    this.assertNotProposeOnly(principal, 'tasks:create');
+
+    const input = CreateItemInputSchema.parse(rawInput);
+    await this.assertRunIdOwnership(principal, input.runId);
+    const { aiHidden } = await this.assertListAccessible(principal, input.listSlug);
+
+    const effectiveVisibility: Visibility =
+      input.visibility === 'private' || aiHidden ? 'private' : 'standard';
+    if (!isOwnerPrincipal(principal) && effectiveVisibility === 'private') {
+      throw new FolioError({
+        message: 'Agent tokens cannot create items inside private vaults.',
+        type: 'private_vault_restricted',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+    this.assertPrivateEncryptionAvailable(effectiveVisibility);
+
+    if (!internalOpts?.skipQuotaGuard) {
+      await enforceAgentWriteGuard(this.db, principal, 1);
+    }
+
+    const idemActorScope = isOwnerPrincipal(principal) ? OWNER_PRINCIPAL.actorId : principal.actorId;
+    const scopedItemIdemKey = input.idempotencyKey ? `item:${idemActorScope}:${input.idempotencyKey}` : null;
+    if (scopedItemIdemKey) {
+      const prev = await this.db.get<{ response_json: string }>(
+        `SELECT response_json FROM idempotency_keys WHERE idem_key = ?1 AND actor_id = ?2`,
+        [scopedItemIdemKey, idemActorScope]
+      );
+      if (prev) {
+        const parsed = JSON.parse(prev.response_json) as { itemId: string };
+        return this.getItemDetail(principal, parsed.itemId);
+      }
+    }
+
+    // Verify capture provenance exists if linked
+    if (input.sourceCaptureId) {
+      await this.getCaptureById(principal, input.sourceCaptureId);
+    }
+
+    const id = prefixedId('itm');
+    const now = new Date().toISOString();
+    const isOwner = isOwnerPrincipal(principal);
+    const createdAt =
+      isOwner && input.createdAt && !Number.isNaN(Date.parse(input.createdAt)) ? input.createdAt : now;
+    const completedAt =
+      input.status === 'done'
+        ? isOwner && input.completedAt && !Number.isNaN(Date.parse(input.completedAt))
+          ? input.completedAt
+          : now
+        : null;
+
+    const lastRankRow = await this.db.get<{ sort_rank: string }>(
+      `SELECT sort_rank FROM items WHERE horizon = ?1 ORDER BY sort_rank DESC LIMIT 1`,
+      [input.horizon]
+    );
+    const sortRank = rankAfter(lastRankRow?.sort_rank);
+    const version = 1;
+    const etag = makeEtag(id, version);
+    const authoredBy: 'human' | 'agent' = isOwner ? 'human' : 'agent';
+
+    const shouldEncrypt = effectiveVisibility === 'private';
+    const titleEnc = await this.maybeEncrypt(input.title, `item:${id}:title`, shouldEncrypt);
+    const bodyEnc = await this.maybeEncrypt(input.bodyMd, `item:${id}:body_md`, shouldEncrypt);
+    const aiSumEnc = input.aiSummary
+      ? await this.maybeEncrypt(input.aiSummary, `item:${id}:ai_summary`, shouldEncrypt)
+      : { value: null as string | null, encrypted: false };
+    const firstStepEnc = input.firstStep
+      ? await this.maybeEncrypt(input.firstStep, `item:${id}:first_step`, shouldEncrypt)
+      : { value: null as string | null, encrypted: false };
+    const quoteEnc = input.sourceQuote
+      ? await this.maybeEncrypt(input.sourceQuote, `item:${id}:source_quote`, shouldEncrypt)
+      : { value: null as string | null, encrypted: false };
+
+    const stmts: SqlStatement[] = [
+      {
+        sql: `INSERT INTO items (
+          id, kind, title, body_md, ai_summary, first_step, status, horizon, list_slug,
+          hard_deadline_at, remind_at, waiting_on, energy_level, effort_min, stance, confidence,
+          visibility, encrypted, tags_json, ai_tags_json, contexts_json,
+          source_capture_id, source_quote, source_span_start, source_span_end,
+          authored_by, sort_rank, version, etag, created_by_actor_id, created_at, moved_at, updated_at, completed_at
+        ) VALUES (
+          ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+          ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+          ?17, ?18, ?19, ?20, ?21,
+          ?22, ?23, ?24, ?25,
+          ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34
+        )`,
+        params: [
+          id,
+          input.kind,
+          titleEnc.value,
+          bodyEnc.value,
+          aiSumEnc.value,
+          firstStepEnc.value,
+          input.status,
+          input.horizon,
+          input.listSlug,
+          input.hardDeadlineAt ?? null,
+          input.remindAt ?? null,
+          input.waitingOn ?? null,
+          input.energyLevel ?? null,
+          input.effortMin ?? null,
+          input.stance,
+          input.confidence ?? null,
+          effectiveVisibility,
+          titleEnc.encrypted ? 1 : 0,
+          JSON.stringify(input.tags),
+          JSON.stringify(input.aiTags),
+          JSON.stringify(input.contexts),
+          input.sourceCaptureId ?? null,
+          quoteEnc.value,
+          input.sourceSpanStart ?? null,
+          input.sourceSpanEnd ?? null,
+          authoredBy,
+          sortRank,
+          version,
+          etag,
+          principal.actorId,
+          createdAt,
+          now,
+          now,
+          completedAt,
+        ],
+      },
+    ];
+
+    if (input.steps && input.steps.length > 0) {
+      for (let idx = 0; idx < input.steps.length; idx++) {
+        const step = input.steps[idx]!;
+        const stepId = prefixedId('stp');
+        const stepTitleEnc = await this.maybeEncrypt(step.title, `step:${stepId}:title`, shouldEncrypt);
+        stmts.push({
+          sql: `INSERT INTO steps (
+            id, item_id, title, is_done, is_starter, effort_min, sort_rank,
+            acceptance_state, authored_by, created_by_actor_id, created_at, updated_at
+          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+          params: [
+            stepId,
+            id,
+            stepTitleEnc.value,
+            isOwner && step.isDone ? 1 : 0,
+            step.isStarter || idx === 0 ? 1 : 0,
+            step.effortMin ?? null,
+            initialRank(idx),
+            authoredBy === 'human' ? 'accepted' : 'proposed',
+            authoredBy,
+            principal.actorId,
+            now,
+            now,
+          ],
+        });
+      }
+    }
+
+    if (scopedItemIdemKey) {
+      // Strict INSERT (not REPLACE) inside the atomic batch prevents concurrent duplicate item creation!
+      stmts.unshift({
+        sql: `INSERT INTO idempotency_keys (idem_key, actor_id, response_json, created_at)
+              VALUES (?1, ?2, ?3, ?4)`,
+        params: [scopedItemIdemKey, idemActorScope, JSON.stringify({ itemId: id }), now],
+      });
+    }
+
+    try {
+      await this.db.batch(stmts);
+    } catch (err) {
+      if (scopedItemIdemKey && isUniqueConstraintError(err)) {
+        const prev = await this.db.get<{ response_json: string }>(
+          `SELECT response_json FROM idempotency_keys WHERE idem_key = ?1 AND actor_id = ?2`,
+          [scopedItemIdemKey, idemActorScope]
+        );
+        if (prev) {
+          const parsed = JSON.parse(prev.response_json) as { itemId: string };
+          return this.getItemDetail(principal, parsed.itemId);
+        }
+      }
+      throw err;
+    }
+
+    await this.indexFtsDocument({
+      docId: `item:${id}`,
+      entityType: 'item',
+      entityId: id,
+      visibility: effectiveVisibility,
+      listSlug: input.listSlug,
+      createdAt,
+      plainTexts: [
+        input.title,
+        input.bodyMd,
+        input.aiSummary ?? '',
+        input.firstStep ?? '',
+        input.sourceQuote ?? '',
+        ...input.tags,
+        ...input.aiTags,
+      ],
+    });
+
+    await this.recordAuditAndBumpRev({
+      principal,
+      runId: input.runId,
+      entityType: 'item',
+      entityId: id,
+      op: 'item.create',
+      before: null,
+      after: {
+        title: effectiveVisibility === 'private' ? '[private]' : input.title,
+        kind: input.kind,
+        horizon: input.horizon,
+        listSlug: input.listSlug,
+        status: input.status,
+        sourceCaptureId: input.sourceCaptureId ?? null,
+      },
+      reason: input.reason ?? null,
+      summary: `Created ${input.kind}: ${effectiveVisibility === 'private' ? '[private]' : input.title}`,
+    });
+
+    const item = await this.getItemDetail(principal, id);
+    await this.mirrorItemToArchive(item);
+    return item;
+  }
+
+  async triageCapture(
+    principal: AuthPrincipal,
+    rawInput: unknown
+  ): Promise<{ runId: string; capture: RawCapture; createdItems: FolioItem[]; dryRun: boolean }> {
+    assertScope(principal, 'tasks:create');
+    assertScope(principal, 'capture:read');
+    this.assertNotProposeOnly(principal, 'triage_capture');
+    const input = TriageCaptureInputSchema.parse(rawInput);
+    await this.assertRunIdOwnership(principal, input.runId);
+
+    const capture = await this.getCaptureById(principal, input.captureId);
+    if (capture.triageState === 'triaged') {
+      throw new FolioError({
+        message: `Capture #${capture.receiptNo} has already been triaged.`,
+        type: 'already_triaged',
+        httpStatus: 409,
+        exitCode: 5,
+        recoverable: false,
+      });
+    }
+    const runId = input.runId ?? prefixedId('run');
+
+    // Pre-validate every derived item's list access & privacy BEFORE charging quota or writing anything!
+    // Private captures ALWAYS propagate private visibility to derived items so private content never leaks.
+    for (const itemSpec of input.items) {
+      const { aiHidden } = await this.assertListAccessible(principal, itemSpec.listSlug);
+      const effectiveVisibility: Visibility =
+        capture.visibility === 'private' || itemSpec.visibility === 'private' || aiHidden ? 'private' : 'standard';
+      if (!isOwnerPrincipal(principal) && effectiveVisibility === 'private') {
+        throw new FolioError({
+          message: 'Agent tokens cannot triage items into private vaults.',
+          type: 'private_vault_restricted',
+          httpStatus: 403,
+          exitCode: 4,
+        });
+      }
+      this.assertPrivateEncryptionAvailable(effectiveVisibility);
+    }
+
+    if (input.dryRun) {
+      return {
+        runId,
+        capture,
+        createdItems: [],
+        dryRun: true,
+      };
+    }
+
+    // Charge blast-radius quota ONCE for the whole triage batch (prevents 2N+1 double counting & partial triage)
+    await enforceAgentWriteGuard(this.db, principal, Math.max(1, input.items.length));
+
+    const createdItems: FolioItem[] = [];
+    for (const itemSpec of input.items) {
+      const effectiveVisibility: Visibility =
+        capture.visibility === 'private' || itemSpec.visibility === 'private' ? 'private' : itemSpec.visibility;
+      const created = await this.createItem(
+        principal,
+        {
+          ...itemSpec,
+          visibility: effectiveVisibility,
+          listSlug: capture.visibility === 'private' && itemSpec.listSlug === 'inbox' ? 'private' : itemSpec.listSlug,
+          sourceCaptureId: capture.id,
+          runId,
+          reason: itemSpec.reason ?? input.reason ?? `Triaged from capture #${capture.receiptNo}`,
+        },
+        { skipQuotaGuard: true }
+      );
+      createdItems.push(created);
+    }
+
+    const updatedCapture = await this.updateCaptureTriageState(principal, capture.id, input.markState, runId, {
+      skipQuotaGuard: true,
+    });
+    return {
+      runId,
+      capture: updatedCapture,
+      createdItems,
+      dryRun: false,
+    };
+  }
+
+  async getItemDetail(principal: AuthPrincipal, itemId: string): Promise<FolioItem> {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read']);
+    const row = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [itemId]);
+    if (!row) {
+      throw new FolioError({ message: `Item '${itemId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (!isOwnerPrincipal(principal)) {
+      const hidden = await this.getHiddenListSlugs();
+      if (row.visibility === 'private' || hidden.has(row.list_slug)) {
+        throw new FolioError({ message: `Item '${itemId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+      }
+      if (principal.allowedLists.size > 0 && !principal.allowedLists.has(row.list_slug)) {
+        throw new FolioError({ message: `Item '${itemId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+      }
+    }
+    return this.hydrateItem(row, true);
+  }
+
+  async queryItems(
+    principal: AuthPrincipal,
+    filter: {
+      kind?: ItemKind;
+      status?: ItemStatus | 'active_all';
+      horizon?: Horizon;
+      listSlug?: string;
+      tag?: string;
+      energyLevel?: EnergyLevel;
+      sourceCaptureId?: string;
+      visibility?: Visibility;
+      query?: string;
+      limit?: number;
+      includeChildren?: boolean;
+    } = {}
+  ): Promise<FolioItem[]> {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read']);
+    if (filter.query && filter.query.trim().length > 0) {
+      const searchRes = await this.recallSearch(principal, filter.query, {
+        entityType: 'item',
+        limit: sanitizeLimit(filter.limit, 50, 100),
+      });
+      return searchRes.items;
+    }
+
+    const isOwner = isOwnerPrincipal(principal);
+    const hiddenLists = isOwner ? new Set<string>() : await this.getHiddenListSlugs();
+    const limit = sanitizeLimit(filter.limit, 100, 200);
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    let idx = 1;
+
+    if (!isOwner) {
+      where.push(`visibility = 'standard'`);
+      if (hiddenLists.size > 0) {
+        const placeholders = Array.from(hiddenLists).map(() => `?${idx++}`);
+        where.push(`list_slug NOT IN (${placeholders.join(',')})`);
+        params.push(...hiddenLists);
+      }
+      if (principal.allowedLists.size > 0) {
+        const placeholders = Array.from(principal.allowedLists).map(() => `?${idx++}`);
+        where.push(`list_slug IN (${placeholders.join(',')})`);
+        params.push(...principal.allowedLists);
+      }
+    } else if (filter.visibility) {
+      where.push(`visibility = ?${idx++}`);
+      params.push(filter.visibility);
+    }
+
+    if (filter.kind) {
+      where.push(`kind = ?${idx++}`);
+      params.push(filter.kind);
+    }
+    if (filter.status === 'active_all') {
+      where.push(`status IN ('inbox','open','active','blocked')`);
+    } else if (filter.status) {
+      where.push(`status = ?${idx++}`);
+      params.push(filter.status);
+    }
+    if (filter.horizon) {
+      where.push(`horizon = ?${idx++}`);
+      params.push(filter.horizon);
+    }
+    if (filter.listSlug) {
+      where.push(`list_slug = ?${idx++}`);
+      params.push(filter.listSlug);
+    }
+    if (filter.energyLevel) {
+      where.push(`energy_level = ?${idx++}`);
+      params.push(filter.energyLevel);
+    }
+    if (filter.sourceCaptureId) {
+      where.push(`source_capture_id = ?${idx++}`);
+      params.push(filter.sourceCaptureId);
+    }
+
+    const sql = `SELECT * FROM items ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY sort_rank ASC, created_at DESC LIMIT ?${idx}`;
+    params.push(limit);
+
+    const rows = await this.db.all<ItemRow>(sql, params);
+    let items = await Promise.all(rows.map((r) => this.hydrateItem(r, Boolean(filter.includeChildren))));
+
+    if (filter.tag) {
+      const needle = filter.tag.toLowerCase();
+      items = items.filter(
+        (it) =>
+          it.tags.some((t) => t.toLowerCase() === needle) || it.aiTags.some((t) => t.toLowerCase() === needle)
+      );
+    }
+    return items;
+  }
+
+  /**
+   * Non-destructive Agent enrichment: appends notes, updates AI sidecar fields, adds AI tags,
+   * and proposes micro-steps — NEVER overwrites human title, body_md, or hard_deadline_at.
+   */
+  async annotateItem(principal: AuthPrincipal, rawInput: unknown): Promise<{ item: FolioItem; runId: string }> {
+    assertScope(principal, 'tasks:annotate');
+    this.assertNotProposeOnly(principal, 'tasks:annotate');
+
+    const input = AnnotateItemInputSchema.parse(rawInput);
+    await this.assertRunIdOwnership(principal, input.runId);
+    await enforceAgentWriteGuard(this.db, principal, 1);
+
+    const current = await this.getItemDetail(principal, input.itemId);
+    this.assertPrivateEncryptionAvailable(current.visibility);
+
+    const runId = input.runId ?? prefixedId('run');
+    const now = new Date().toISOString();
+
+    const nextAiTags = new Set(current.aiTags);
+    for (const t of input.addAiTags ?? []) nextAiTags.add(t);
+    for (const t of input.removeAiTags ?? []) nextAiTags.delete(t);
+
+    const nextBodyMd = input.appendNote
+      ? current.bodyMd
+        ? `${current.bodyMd}\n\n---\n${input.appendNote}`
+        : input.appendNote
+      : current.bodyMd;
+    const nextAiSummary = input.aiSummary !== undefined ? input.aiSummary : current.aiSummary;
+    const nextFirstStep = input.firstStep !== undefined ? input.firstStep : current.firstStep;
+    const nextHorizon = input.horizon ?? current.horizon;
+    const nextEnergy = input.energyLevel !== undefined ? input.energyLevel : current.energyLevel;
+    const nextEffort = input.effortMin !== undefined ? input.effortMin : current.effortMin;
+    const nextConfidence = input.confidence !== undefined ? input.confidence : current.confidence;
+
+    const nextVersion = current.version + 1;
+    const nextEtag = makeEtag(current.id, nextVersion);
+    const shouldEncrypt = current.visibility === 'private';
+
+    const bodyEnc = await this.maybeEncrypt(nextBodyMd, `item:${current.id}:body_md`, shouldEncrypt);
+    const aiSumEnc = nextAiSummary
+      ? await this.maybeEncrypt(nextAiSummary, `item:${current.id}:ai_summary`, shouldEncrypt)
+      : { value: null };
+    const firstStepEnc = nextFirstStep
+      ? await this.maybeEncrypt(nextFirstStep, `item:${current.id}:first_step`, shouldEncrypt)
+      : { value: null };
+
+    // Atomic compare-and-swap on version prevents concurrent annotations from silently clobbering human edits
+    const casRes = await this.db.run(
+      `UPDATE items
+       SET body_md = ?1, ai_summary = ?2, first_step = ?3, ai_tags_json = ?4,
+           horizon = ?5, energy_level = ?6, effort_min = ?7, confidence = ?8,
+           version = ?9, etag = ?10, updated_at = ?11
+       WHERE id = ?12 AND version = ?13`,
+      [
+        bodyEnc.value,
+        aiSumEnc.value,
+        firstStepEnc.value,
+        JSON.stringify(Array.from(nextAiTags)),
+        nextHorizon,
+        nextEnergy,
+        nextEffort,
+        nextConfidence,
+        nextVersion,
+        nextEtag,
+        now,
+        current.id,
+        current.version,
+      ]
+    );
+    if (casRes.changes !== 1) {
+      throw new FolioError({
+        message: `Concurrent modification conflict on item '${current.id}'; re-read latest state before annotating.`,
+        type: 'etag_mismatch',
+        httpStatus: 412,
+        exitCode: 5,
+        recoverable: true,
+      });
+    }
+
+    const stmts: SqlStatement[] = [];
+
+    if (input.annotationContent) {
+      const annId = prefixedId('ann');
+      const annEnc = await this.maybeEncrypt(input.annotationContent, `annotation:${annId}:content`, shouldEncrypt);
+      stmts.push({
+        sql: `INSERT INTO annotations (
+          id, target_type, target_id, kind, content, meta_json, confidence, author_actor_id, run_id, status, created_at
+        ) VALUES (?1, 'item', ?2, ?3, ?4, '{}', ?5, ?6, ?7, 'active', ?8)`,
+        params: [
+          annId,
+          current.id,
+          input.annotationKind ?? 'agent_note',
+          annEnc.value,
+          input.confidence ?? null,
+          principal.actorId,
+          runId,
+          now,
+        ],
+      });
+    }
+
+    if (input.proposeSteps && input.proposeSteps.length > 0) {
+      const existingSteps = current.steps ?? [];
+      let prevRank = existingSteps.length > 0 ? existingSteps[existingSteps.length - 1]!.sortRank : null;
+      for (const step of input.proposeSteps) {
+        prevRank = rankAfter(prevRank);
+        const stepId = prefixedId('stp');
+        const stepTitleEnc = await this.maybeEncrypt(step.title, `step:${stepId}:title`, shouldEncrypt);
+        stmts.push({
+          sql: `INSERT INTO steps (
+            id, item_id, title, is_done, is_starter, effort_min, sort_rank,
+            acceptance_state, authored_by, created_by_actor_id, created_at, updated_at
+          ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, 'proposed', ?7, ?8, ?9, ?10)`,
+          params: [
+            stepId,
+            current.id,
+            stepTitleEnc.value,
+            step.isStarter ? 1 : 0,
+            step.effortMin ?? null,
+            prevRank,
+            isOwnerPrincipal(principal) ? 'human' : 'agent',
+            principal.actorId,
+            now,
+            now,
+          ],
+        });
+      }
+    }
+
+    if (stmts.length > 0) {
+      await this.db.batch(stmts);
+    }
+
+    if (nextHorizon !== current.horizon && this.archive.backendName !== 'none') {
+      await this.archive.delete(`mirror/items/${current.horizon}/${current.id}.md`).catch(() => {});
+    }
+
+    const updated = await this.getItemDetail(principal, current.id);
+    await this.indexFtsDocument({
+      docId: `item:${updated.id}`,
+      entityType: 'item',
+      entityId: updated.id,
+      visibility: updated.visibility,
+      listSlug: updated.listSlug,
+      createdAt: updated.createdAt,
+      plainTexts: [
+        updated.title,
+        updated.bodyMd,
+        updated.aiSummary ?? '',
+        updated.firstStep ?? '',
+        updated.sourceQuote ?? '',
+        ...updated.tags,
+        ...updated.aiTags,
+      ],
+    });
+
+    await this.recordAuditAndBumpRev({
+      principal,
+      runId,
+      entityType: 'item',
+      entityId: current.id,
+      op: 'item.annotate',
+      before: {
+        bodyMd: current.visibility === 'private' ? '[private]' : current.bodyMd,
+        aiSummary: current.visibility === 'private' ? '[private]' : current.aiSummary,
+        firstStep: current.visibility === 'private' ? '[private]' : current.firstStep,
+        aiTags: current.aiTags,
+        horizon: current.horizon,
+        energyLevel: current.energyLevel,
+        effortMin: current.effortMin,
+      },
+      after: {
+        bodyMd: updated.visibility === 'private' ? '[private]' : updated.bodyMd,
+        aiSummary: updated.visibility === 'private' ? '[private]' : updated.aiSummary,
+        firstStep: updated.visibility === 'private' ? '[private]' : updated.firstStep,
+        aiTags: updated.aiTags,
+        horizon: updated.horizon,
+        energyLevel: updated.energyLevel,
+        effortMin: updated.effortMin,
+      },
+      reason: input.reason ?? null,
+      summary: `Annotated ${updated.visibility === 'private' ? '[private]' : updated.title}`,
+    });
+
+    await this.mirrorItemToArchive(updated);
+    return { item: updated, runId };
+  }
+
+  /**
+   * Mutates an item with optimistic concurrency (`ifMatchEtag`).
+   * Enforces per-field scope checks independently and automatically routes high-risk Agent edits
+   * (modifying human-written title/body/hardDeadline or any mutation from a `propose_only` token)
+   * into a server-verified ChangeProposal!
+   */
+  async updateItem(
+    principal: AuthPrincipal,
+    itemId: string,
+    rawPatch: unknown
+  ): Promise<{ mode: 'applied'; item: FolioItem; runId: string } | { mode: 'proposed'; proposal: ChangeProposal }> {
+    const patch = UpdateItemInputSchema.parse(rawPatch);
+    const isOwner = isOwnerPrincipal(principal);
+
+    // Check EVERY mutated field's scope independently so setting `status: 'done'` can never piggyback `title`/`listSlug`!
+    const hasCompleteStatus = patch.status === 'done' || patch.status === 'open';
+    const hasArchiveStatus = patch.status === 'archived' || patch.status === 'wont_do';
+    const hasOtherStatus = patch.status !== undefined && !hasCompleteStatus && !hasArchiveStatus;
+    const hasOrganizeFields =
+      hasOtherStatus ||
+      patch.title !== undefined ||
+      patch.bodyMd !== undefined ||
+      patch.aiSummary !== undefined ||
+      patch.firstStep !== undefined ||
+      patch.kind !== undefined ||
+      patch.horizon !== undefined ||
+      patch.listSlug !== undefined ||
+      patch.hardDeadlineAt !== undefined ||
+      patch.remindAt !== undefined ||
+      patch.snoozedUntil !== undefined ||
+      patch.waitingOn !== undefined ||
+      patch.energyLevel !== undefined ||
+      patch.effortMin !== undefined ||
+      patch.visibility !== undefined ||
+      patch.tags !== undefined ||
+      patch.aiTags !== undefined ||
+      patch.rolloverCount !== undefined ||
+      (patch.wontDoReason !== undefined && !hasArchiveStatus);
+
+    if (hasCompleteStatus) assertScope(principal, 'tasks:complete');
+    if (hasArchiveStatus) assertScope(principal, 'tasks:archive');
+    if (hasOrganizeFields || (!hasCompleteStatus && !hasArchiveStatus)) assertScope(principal, 'tasks:organize');
+
+    await this.assertRunIdOwnership(principal, patch.runId);
+    await enforceAgentWriteGuard(this.db, principal, 1);
+
+    const current = await this.getItemDetail(principal, itemId);
+
+    // Optimistic concurrency guard (mandatory for non-owner tokens!)
+    if (!isOwner && !patch.ifMatchEtag) {
+      throw new FolioError({
+        message: 'Agent updates require `ifMatchEtag` (ETag) for optimistic concurrency safety.',
+        type: 'etag_required',
+        httpStatus: 428,
+        exitCode: 2,
+        recoverable: true,
+        suggestions: [`Fetch item via get_item_detail('${itemId}') and pass its current etag in ifMatchEtag.`],
+      });
+    }
+
+    if (patch.ifMatchEtag && normalizeEtag(patch.ifMatchEtag) !== normalizeEtag(current.etag)) {
+      throw new FolioError({
+        message: `ETag mismatch for item '${itemId}': expected ${current.etag}, got ${patch.ifMatchEtag}.`,
+        type: 'etag_mismatch',
+        httpStatus: 412,
+        exitCode: 5,
+        recoverable: true,
+        suggestions: [`Re-read item '${itemId}' and retry with its latest ETag (${current.etag}).`],
+      });
+    }
+
+    if (patch.listSlug) {
+      await this.assertListAccessible(principal, patch.listSlug);
+    }
+
+    if (!isOwner && patch.visibility === 'private') {
+      throw new FolioError({
+        message: 'Agent tokens cannot move items into the private encrypted vault.',
+        type: 'private_vault_restricted',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+
+    // Tier-2 automatic safety gate for Agents:
+    // If token is `propose_only`, OR Agent tries to rewrite human-authored title/body or hardDeadlineAt
+    const touchesSensitiveHumanField =
+      (current.authoredBy === 'human' &&
+        ((patch.title !== undefined && patch.title !== current.title) ||
+          (patch.bodyMd !== undefined && patch.bodyMd !== current.bodyMd))) ||
+      (patch.hardDeadlineAt !== undefined && patch.hardDeadlineAt !== current.hardDeadlineAt);
+
+    if (!isOwner && (principal.writeMode === 'propose_only' || touchesSensitiveHumanField)) {
+      const { ifMatchEtag: _e, runId: _r, reason: _rsn, ...proposedPatch } = patch;
+      const proposal = await this.createProposal(
+        principal,
+        {
+          runId: patch.runId,
+          agentReason: patch.reason ?? 'High-impact change routed to human review',
+          operations: [
+            {
+              op: patch.hardDeadlineAt !== undefined ? 'set_hard_deadline' : 'update_item',
+              itemId: current.id,
+              ifMatchEtag: current.etag,
+              patch: proposedPatch,
+            },
+          ],
+        },
+        { skipQuotaGuard: true }
+      );
+      return { mode: 'proposed', proposal };
+    }
+
+    const runId = patch.runId ?? prefixedId('run');
+    const now = new Date().toISOString();
+    const nextTitle = patch.title ?? current.title;
+    const nextBodyMd = patch.bodyMd ?? current.bodyMd;
+    const nextAiSummary = patch.aiSummary !== undefined ? patch.aiSummary : current.aiSummary;
+    const nextFirstStep = patch.firstStep !== undefined ? patch.firstStep : current.firstStep;
+    const nextKind = patch.kind ?? current.kind;
+    const nextStatus = patch.status ?? current.status;
+    const nextHorizon = patch.horizon ?? current.horizon;
+    const nextListSlug = patch.listSlug ?? current.listSlug;
+    const nextHardDeadline = patch.hardDeadlineAt !== undefined ? patch.hardDeadlineAt : current.hardDeadlineAt;
+    const nextRemindAt = patch.remindAt !== undefined ? patch.remindAt : current.remindAt;
+    const nextSnoozedUntil = patch.snoozedUntil !== undefined ? patch.snoozedUntil : current.snoozedUntil;
+    const nextWaitingOn = patch.waitingOn !== undefined ? patch.waitingOn : current.waitingOn;
+    const nextEnergy = patch.energyLevel !== undefined ? patch.energyLevel : current.energyLevel;
+    const nextEffort = patch.effortMin !== undefined ? patch.effortMin : current.effortMin;
+    const nextTags = patch.tags ?? current.tags;
+    const nextAiTags = patch.aiTags ?? current.aiTags;
+    const nextWontDoReason = patch.wontDoReason !== undefined ? patch.wontDoReason : current.wontDoReason;
+    const nextRollover = patch.rolloverCount ?? current.rolloverCount;
+
+    const listMeta = await this.assertListAccessible(principal, nextListSlug);
+    const nextVisibility: Visibility =
+      patch.visibility === 'private' || listMeta.aiHidden ? 'private' : patch.visibility ?? current.visibility;
+    if (current.encrypted && !this.encryptionKey) {
+      throw new FolioError({
+        message: 'FOLIO_ENCRYPTION_KEY is required before modifying an encrypted private item.',
+        type: 'encryption_key_missing',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+    this.assertPrivateEncryptionAvailable(nextVisibility);
+
+    // Granola Ink Sovereignty: human owner editing an Agent-created item claims human authorship!
+    const nextAuthoredBy: 'human' | 'agent' =
+      isOwner && (patch.title !== undefined || patch.bodyMd !== undefined || patch.firstStep !== undefined)
+        ? 'human'
+        : current.authoredBy;
+
+    const nextMovedAt = nextListSlug !== current.listSlug || nextHorizon !== current.horizon ? now : current.movedAt;
+    const nextCompletedAt =
+      nextStatus === 'done'
+        ? current.completedAt ?? now
+        : patch.status !== undefined
+          ? null
+          : current.completedAt;
+
+    const nextVersion = current.version + 1;
+    const nextEtag = makeEtag(current.id, nextVersion);
+    const shouldEncrypt = nextVisibility === 'private';
+
+    const titleEnc = await this.maybeEncrypt(nextTitle, `item:${current.id}:title`, shouldEncrypt);
+    const bodyEnc = await this.maybeEncrypt(nextBodyMd, `item:${current.id}:body_md`, shouldEncrypt);
+    const aiSumEnc = nextAiSummary
+      ? await this.maybeEncrypt(nextAiSummary, `item:${current.id}:ai_summary`, shouldEncrypt)
+      : { value: null };
+    const firstStepEnc = nextFirstStep
+      ? await this.maybeEncrypt(nextFirstStep, `item:${current.id}:first_step`, shouldEncrypt)
+      : { value: null };
+    const quoteEnc = current.sourceQuote
+      ? await this.maybeEncrypt(current.sourceQuote, `item:${current.id}:source_quote`, shouldEncrypt)
+      : { value: null };
+
+    // Atomic compare-and-swap on version eliminates lost-update races when two requests share the same ETag
+    const casRes = await this.db.run(
+      `UPDATE items
+       SET kind = ?1, title = ?2, body_md = ?3, ai_summary = ?4, first_step = ?5,
+           status = ?6, horizon = ?7, list_slug = ?8, hard_deadline_at = ?9,
+           remind_at = ?10, snoozed_until = ?11, waiting_on = ?12,
+           energy_level = ?13, effort_min = ?14, visibility = ?15, encrypted = ?16,
+           tags_json = ?17, ai_tags_json = ?18, source_quote = ?19, authored_by = ?20,
+           version = ?21, etag = ?22, rollover_count = ?23, wont_do_reason = ?24,
+           moved_at = ?25, updated_at = ?26, completed_at = ?27
+       WHERE id = ?28 AND version = ?29`,
+      [
+        nextKind,
+        titleEnc.value,
+        bodyEnc.value,
+        aiSumEnc.value,
+        firstStepEnc.value,
+        nextStatus,
+        nextHorizon,
+        nextListSlug,
+        nextHardDeadline,
+        nextRemindAt,
+        nextSnoozedUntil,
+        nextWaitingOn,
+        nextEnergy,
+        nextEffort,
+        nextVisibility,
+        titleEnc.encrypted ? 1 : 0,
+        JSON.stringify(nextTags),
+        JSON.stringify(nextAiTags),
+        quoteEnc.value,
+        nextAuthoredBy,
+        nextVersion,
+        nextEtag,
+        nextRollover,
+        nextWontDoReason,
+        nextMovedAt,
+        now,
+        nextCompletedAt,
+        current.id,
+        current.version,
+      ]
+    );
+    if (casRes.changes !== 1) {
+      throw new FolioError({
+        message: `ETag conflict for item '${current.id}': item was modified concurrently.`,
+        type: 'etag_mismatch',
+        httpStatus: 412,
+        exitCode: 5,
+        recoverable: true,
+        suggestions: [`Re-read item '${current.id}' and retry with its latest ETag.`],
+      });
+    }
+
+    const stmts: SqlStatement[] = [];
+
+    // If visibility changed between standard <-> private, re-encrypt/decrypt child steps & annotations
+    if (nextVisibility !== current.visibility) {
+      for (const s of current.steps ?? []) {
+        const sEnc = await this.maybeEncrypt(s.title, `step:${s.id}:title`, shouldEncrypt);
+        stmts.push({ sql: `UPDATE steps SET title = ?1 WHERE id = ?2`, params: [sEnc.value, s.id] });
+      }
+      for (const a of current.annotations ?? []) {
+        const aEnc = await this.maybeEncrypt(a.content, `annotation:${a.id}:content`, shouldEncrypt);
+        stmts.push({ sql: `UPDATE annotations SET content = ?1 WHERE id = ?2`, params: [aEnc.value, a.id] });
+      }
+    }
+
+    // When moving an item into private vault, redact plaintext fields from prior audit_events for this item
+    if (current.visibility !== 'private' && nextVisibility === 'private') {
+      const priorAuditRows = await this.db.all<{ seq: number; before_json: string | null; after_json: string }>(
+        `SELECT seq, before_json, after_json FROM audit_events WHERE entity_type = 'item' AND entity_id = ?1`,
+        [current.id]
+      );
+      const redactObj = (raw: string | null): string | null => {
+        if (!raw) return null;
+        try {
+          const obj = JSON.parse(raw) as Record<string, unknown>;
+          for (const k of ['title', 'bodyMd', 'aiSummary', 'firstStep', 'sourceQuote', 'wontDoReason']) {
+            if (k in obj && obj[k] !== null && obj[k] !== undefined) obj[k] = '[private]';
+          }
+          return JSON.stringify(obj);
+        } catch {
+          return raw;
+        }
+      };
+      for (const ar of priorAuditRows) {
+        stmts.push({
+          sql: `UPDATE audit_events SET before_json = ?1, after_json = ?2 WHERE seq = ?3`,
+          params: [redactObj(ar.before_json), redactObj(ar.after_json) ?? '{}', ar.seq],
+        });
+      }
+      // Also redact any proposals referencing this item so historical serverDiffSummary/beforeSnapshot never leak plaintext
+      const allProposals = await this.db.all<{ id: string; operations_json: string }>(
+        `SELECT id, operations_json FROM proposals`
+      );
+      for (const pr of allProposals) {
+        try {
+          const ops = JSON.parse(pr.operations_json) as ProposalOperation[];
+          if (!ops.some((op) => op.itemId === current.id)) continue;
+          const redactedOps = ops.map((op) => {
+            if (op.itemId !== current.id) return op;
+            const cleanPatch = { ...op.patch };
+            const cleanBefore = op.beforeSnapshot ? { ...op.beforeSnapshot } : undefined;
+            for (const k of ['title', 'bodyMd', 'aiSummary', 'firstStep', 'wontDoReason']) {
+              if (k in cleanPatch && cleanPatch[k] != null) cleanPatch[k] = '[private]';
+              if (cleanBefore && k in cleanBefore && cleanBefore[k] != null) cleanBefore[k] = '[private]';
+            }
+            return { ...op, patch: cleanPatch, ...(cleanBefore ? { beforeSnapshot: cleanBefore } : {}) };
+          });
+          stmts.push({
+            sql: `UPDATE proposals SET server_diff_summary = ?1, operations_json = ?2 WHERE id = ?3`,
+            params: ['涉及私密条目，内容已脱敏', JSON.stringify(redactedOps), pr.id],
+          });
+        } catch {
+          // ignore malformed legacy JSON
+        }
+      }
+    }
+
+    if (stmts.length > 0) {
+      await this.db.batch(stmts);
+    }
+
+    // Delete old plaintext mirror if moved into private vault OR moved to another horizon
+    if (this.archive.backendName !== 'none' && (nextVisibility === 'private' || nextHorizon !== current.horizon)) {
+      await this.archive.delete(`mirror/items/${current.horizon}/${current.id}.md`).catch(() => {});
+    }
+
+    const updated = await this.getItemDetail(principal, current.id);
+    await this.indexFtsDocument({
+      docId: `item:${updated.id}`,
+      entityType: 'item',
+      entityId: updated.id,
+      visibility: updated.visibility,
+      listSlug: updated.listSlug,
+      createdAt: updated.createdAt,
+      plainTexts: [
+        updated.title,
+        updated.bodyMd,
+        updated.aiSummary ?? '',
+        updated.firstStep ?? '',
+        updated.sourceQuote ?? '',
+        ...updated.tags,
+        ...updated.aiTags,
+      ],
+    });
+
+    await this.recordAuditAndBumpRev({
+      principal,
+      runId,
+      entityType: 'item',
+      entityId: current.id,
+      op: nextStatus === 'done' && current.status !== 'done' ? 'item.complete' : 'item.update',
+      before: {
+        title: current.visibility === 'private' || nextVisibility === 'private' ? '[private]' : current.title,
+        status: current.status,
+        horizon: current.horizon,
+        listSlug: current.listSlug,
+        hardDeadlineAt: current.hardDeadlineAt,
+        energyLevel: current.energyLevel,
+        effortMin: current.effortMin,
+        tags: current.tags,
+        wontDoReason: current.wontDoReason,
+      },
+      after: {
+        title: updated.visibility === 'private' ? '[private]' : updated.title,
+        status: updated.status,
+        horizon: updated.horizon,
+        listSlug: updated.listSlug,
+        hardDeadlineAt: updated.hardDeadlineAt,
+        energyLevel: updated.energyLevel,
+        effortMin: updated.effortMin,
+        tags: updated.tags,
+        wontDoReason: updated.wontDoReason,
+      },
+      reason: patch.reason ?? null,
+      summary: `Updated ${updated.visibility === 'private' ? '[private]' : updated.title}`,
+    });
+
+    await this.mirrorItemToArchive(updated);
+    return { mode: 'applied', item: updated, runId };
+  }
+
+  async toggleStep(
+    principal: AuthPrincipal,
+    itemId: string,
+    stepId: string,
+    rawPatch: unknown
+  ): Promise<FolioItem> {
+    const patch = ToggleStepInputSchema.parse(rawPatch);
+    const isOwner = isOwnerPrincipal(principal);
+    this.assertNotProposeOnly(principal, 'step:update');
+
+    if (patch.acceptanceState !== undefined) {
+      assertHumanOnly(principal, 'proposals:approve');
+    }
+    if (patch.isDone !== undefined) {
+      assertScope(principal, 'tasks:complete');
+    }
+    if (patch.title !== undefined) {
+      assertScope(principal, 'tasks:organize');
+    }
+    if (patch.isDone === undefined && patch.title === undefined && patch.acceptanceState === undefined) {
+      assertScope(principal, 'tasks:complete');
+    }
+
+    await enforceAgentWriteGuard(this.db, principal, 1);
+    const item = await this.getItemDetail(principal, itemId);
+
+    if (!isOwner) {
+      if (!patch.ifMatchEtag) {
+        throw new FolioError({
+          message: 'Agent step updates require parent item `ifMatchEtag`.',
+          type: 'etag_required',
+          httpStatus: 428,
+          exitCode: 2,
+        });
+      }
+      if (normalizeEtag(patch.ifMatchEtag) !== normalizeEtag(item.etag)) {
+        throw new FolioError({
+          message: `ETag mismatch for item '${itemId}': expected ${item.etag}, got ${patch.ifMatchEtag}.`,
+          type: 'etag_mismatch',
+          httpStatus: 412,
+          exitCode: 5,
+        });
+      }
+    }
+
+    const step = (item.steps ?? []).find((s) => s.id === stepId);
+    if (!step) {
+      throw new FolioError({ message: `Step '${stepId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (!isOwner && patch.title !== undefined && step.authoredBy === 'human') {
+      throw new FolioError({
+        message: 'Agent tokens cannot directly rewrite human-authored step titles.',
+        type: 'human_ink_protected',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+
+    const now = new Date().toISOString();
+    const nextDone = patch.isDone !== undefined ? (patch.isDone ? 1 : 0) : step.isDone ? 1 : 0;
+    const nextAcc = patch.acceptanceState ?? step.acceptanceState;
+    const nextTitle = patch.title ?? step.title;
+    const nextAuthored = isOwner && patch.title !== undefined ? 'human' : step.authoredBy;
+    const titleEnc = await this.maybeEncrypt(nextTitle, `step:${stepId}:title`, item.visibility === 'private');
+
+    await this.db.run(
+      `UPDATE steps SET is_done = ?1, acceptance_state = ?2, title = ?3, authored_by = ?4, updated_at = ?5 WHERE id = ?6`,
+      [nextDone, nextAcc, titleEnc.value, nextAuthored, now, stepId]
+    );
+    const isPrivate = item.visibility === 'private';
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: 'step',
+      entityId: stepId,
+      op: 'step.update',
+      before: { isDone: step.isDone, acceptanceState: step.acceptanceState, title: isPrivate ? '[private]' : step.title },
+      after: { isDone: nextDone === 1, acceptanceState: nextAcc, title: isPrivate ? '[private]' : nextTitle },
+      summary: isPrivate ? 'Updated private step' : `Updated step: ${nextTitle}`,
+    });
+    return this.getItemDetail(principal, itemId);
+  }
+
+  async addStep(
+    principal: AuthPrincipal,
+    itemId: string,
+    rawInput: unknown
+  ): Promise<FolioItem> {
+    assertScope(principal, 'tasks:annotate');
+    this.assertNotProposeOnly(principal, 'step:create');
+    const input = AddStepInputSchema.parse(rawInput);
+    await enforceAgentWriteGuard(this.db, principal, 1);
+
+    const item = await this.getItemDetail(principal, itemId);
+    this.assertPrivateEncryptionAvailable(item.visibility);
+
+    const steps = item.steps ?? [];
+    const prevRank = steps.length > 0 ? steps[steps.length - 1]!.sortRank : null;
+    const now = new Date().toISOString();
+    const stepId = prefixedId('stp');
+    const authoredBy = isOwnerPrincipal(principal) ? 'human' : 'agent';
+    const titleEnc = await this.maybeEncrypt(input.title, `step:${stepId}:title`, item.visibility === 'private');
+
+    await this.db.run(
+      `INSERT INTO steps (
+        id, item_id, title, is_done, is_starter, effort_min, sort_rank,
+        acceptance_state, authored_by, created_by_actor_id, created_at, updated_at
+      ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+      [
+        stepId,
+        item.id,
+        titleEnc.value,
+        input.isStarter ? 1 : 0,
+        input.effortMin ?? null,
+        rankAfter(prevRank),
+        authoredBy === 'human' ? 'accepted' : 'proposed',
+        authoredBy,
+        principal.actorId,
+        now,
+        now,
+      ]
+    );
+    const isPrivate = item.visibility === 'private';
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: 'step',
+      entityId: stepId,
+      op: 'step.create',
+      before: null,
+      after: { itemId: item.id, title: isPrivate ? '[private]' : input.title },
+      summary: isPrivate ? 'Added private step' : `Added step: ${input.title}`,
+    });
+    return this.getItemDetail(principal, itemId);
+  }
+
+  // ==================== PROPOSALS (SERVER-GENERATED DIFFS) ====================
+
+  async createProposal(
+    principal: AuthPrincipal,
+    rawInput: unknown,
+    internalOpts?: { skipQuotaGuard?: boolean }
+  ): Promise<ChangeProposal> {
+    const isOwner = isOwnerPrincipal(principal);
+    if (!isOwner) {
+      if (!principal.scopes.has('proposals:create') && !principal.scopes.has('tasks:organize')) {
+        assertScope(principal, 'proposals:create');
+      }
+    }
+    const input = CreateProposalInputSchema.parse(rawInput);
+    await this.assertRunIdOwnership(principal, input.runId);
+    if (!isOwner && !internalOpts?.skipQuotaGuard) {
+      await enforceAgentWriteGuard(this.db, principal, 1);
+    }
+
+    const enrichedOps: ProposalOperation[] = [];
+    const summaryLines: string[] = [];
+
+    // Deterministically generate human-readable diff summary on server (never trust Agent prose alone!)
+    for (const op of input.operations.slice(0, 50)) {
+      const target = await this.getItemDetail(principal, op.itemId);
+      if (op.patch.listSlug) {
+        await this.assertListAccessible(principal, op.patch.listSlug);
+      }
+      if (!isOwner && op.patch.visibility === 'private') {
+        throw new FolioError({
+          message: 'Agent proposals cannot target the private encrypted vault.',
+          type: 'private_vault_restricted',
+          httpStatus: 403,
+          exitCode: 4,
+        });
+      }
+      const changedFields: string[] = [];
+      const beforeSnapshot: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(op.patch)) {
+        if (v === undefined) continue;
+        const oldVal = (target as unknown as Record<string, unknown>)[k];
+        beforeSnapshot[k] = oldVal ?? null;
+        if (JSON.stringify(oldVal) !== JSON.stringify(v)) {
+          changedFields.push(`${k}: ${JSON.stringify(oldVal ?? null)} -> ${JSON.stringify(v)}`);
+        }
+      }
+      enrichedOps.push({
+        op: op.op,
+        itemId: op.itemId,
+        ifMatchEtag: op.ifMatchEtag,
+        patch: op.patch as Record<string, unknown>,
+        beforeSnapshot,
+      });
+      const safeTitle = target.visibility === 'private' ? '[private]' : target.title;
+      summaryLines.push(
+        `[${op.op}] "${safeTitle}" (${target.id}): ${changedFields.length > 0 ? changedFields.join('; ') : 'no-op'}`
+      );
+    }
+
+    const id = prefixedId('prp');
+    const runId = input.runId ?? prefixedId('run');
+    const now = new Date().toISOString();
+    const serverDiffSummary = summaryLines.join('\n');
+
+    await this.db.run(
+      `INSERT INTO proposals (
+        id, run_id, actor_id, token_id, status, server_diff_summary, agent_reason, operations_json, created_at
+      ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8)`,
+      [
+        id,
+        runId,
+        principal.actorId,
+        principal.tokenId,
+        serverDiffSummary,
+        input.agentReason ?? null,
+        JSON.stringify(enrichedOps),
+        now,
+      ]
+    );
+
+    await this.recordAuditAndBumpRev({
+      principal,
+      runId,
+      entityType: 'proposal',
+      entityId: id,
+      op: 'proposal.create',
+      before: null,
+      after: { operationCount: enrichedOps.length, serverDiffSummary },
+      reason: input.agentReason ?? null,
+      summary: `Agent proposed ${enrichedOps.length} change(s)`,
+    });
+
+    return {
+      id,
+      runId,
+      actorId: principal.actorId,
+      tokenId: principal.tokenId,
+      status: 'pending',
+      serverDiffSummary,
+      agentReason: input.agentReason ?? null,
+      operations: enrichedOps,
+      createdAt: now,
+      resolvedAt: null,
+    };
+  }
+
+  async listProposals(principal: AuthPrincipal, status?: ChangeProposal['status']): Promise<ChangeProposal[]> {
+    assertScope(principal, 'proposals:read');
+    const isOwner = isOwnerPrincipal(principal);
+    let rows: ProposalRow[];
+    if (isOwner) {
+      rows = status
+        ? await this.db.all<ProposalRow>(`SELECT * FROM proposals WHERE status = ?1 ORDER BY created_at DESC LIMIT 100`, [status])
+        : await this.db.all<ProposalRow>(`SELECT * FROM proposals ORDER BY created_at DESC LIMIT 100`);
+    } else {
+      rows = status
+        ? await this.db.all<ProposalRow>(
+            `SELECT * FROM proposals WHERE token_id = ?1 AND status = ?2 ORDER BY created_at DESC LIMIT 100`,
+            [principal.tokenId, status]
+          )
+        : await this.db.all<ProposalRow>(
+            `SELECT * FROM proposals WHERE token_id = ?1 ORDER BY created_at DESC LIMIT 100`,
+            [principal.tokenId]
+          );
+    }
+
+    const hiddenLists = isOwner ? new Set<string>() : await this.getHiddenListSlugs();
+    const out: ChangeProposal[] = [];
+
+    for (const r of rows) {
+      const ops = JSON.parse(r.operations_json) as ProposalOperation[];
+      if (!isOwner) {
+        let accessible = true;
+        for (const op of ops) {
+          const itemRow = await this.db.get<{ visibility: Visibility; list_slug: string }>(
+            `SELECT visibility, list_slug FROM items WHERE id = ?1`,
+            [op.itemId]
+          );
+          if (
+            itemRow &&
+            (itemRow.visibility === 'private' ||
+              hiddenLists.has(itemRow.list_slug) ||
+              (principal.allowedLists.size > 0 && !principal.allowedLists.has(itemRow.list_slug)))
+          ) {
+            accessible = false;
+            break;
+          }
+        }
+        if (!accessible) continue;
+      }
+      out.push({
+        id: r.id,
+        runId: r.run_id,
+        actorId: r.actor_id,
+        tokenId: r.token_id,
+        status: r.status,
+        serverDiffSummary: r.server_diff_summary,
+        agentReason: r.agent_reason,
+        operations: ops,
+        createdAt: r.created_at,
+        resolvedAt: r.resolved_at,
+      });
+    }
+    return out;
+  }
+
+  async approveProposal(principal: AuthPrincipal, proposalId: string): Promise<{ proposal: ChangeProposal; appliedItems: FolioItem[] }> {
+    assertHumanOnly(principal, 'proposals:approve');
+    const row = await this.db.get<ProposalRow>(`SELECT * FROM proposals WHERE id = ?1`, [proposalId]);
+    if (!row) {
+      throw new FolioError({ message: `Proposal '${proposalId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (row.status !== 'pending') {
+      throw new FolioError({
+        message: `Proposal '${proposalId}' is already ${row.status}.`,
+        type: 'proposal_not_pending',
+        httpStatus: 409,
+        exitCode: 5,
+      });
+    }
+
+    const ops = JSON.parse(row.operations_json) as ProposalOperation[];
+    // Pre-verify every operation's ETag before mutating anything (fail-closed)
+    for (const op of ops) {
+      const target = await this.getItemDetail(OWNER_PRINCIPAL, op.itemId);
+      if (op.ifMatchEtag && normalizeEtag(op.ifMatchEtag) !== normalizeEtag(target.etag)) {
+        await this.db.run(`UPDATE proposals SET status = 'conflicted', resolved_at = ?1 WHERE id = ?2`, [
+          new Date().toISOString(),
+          proposalId,
+        ]);
+        throw new FolioError({
+          message: `Proposal conflicted: item '${op.itemId}' changed since proposal was created.`,
+          type: 'etag_mismatch',
+          httpStatus: 412,
+          exitCode: 5,
+        });
+      }
+    }
+
+    const appliedItems: FolioItem[] = [];
+    const latestEtagByItem = new Map<string, string>();
+    for (const op of ops) {
+      const effectiveEtag = latestEtagByItem.get(op.itemId) ?? op.ifMatchEtag;
+      const res = await this.updateItem(OWNER_PRINCIPAL, op.itemId, {
+        ...(op.patch as Record<string, unknown>),
+        ifMatchEtag: effectiveEtag,
+        runId: row.run_id,
+        reason: `Approved proposal ${proposalId}`,
+      });
+      if (res.mode === 'applied') {
+        latestEtagByItem.set(op.itemId, res.item.etag);
+        appliedItems.push(res.item);
+      }
+    }
+
+    const now = new Date().toISOString();
+    const markRes = await this.db.run(
+      `UPDATE proposals SET status = 'approved', resolved_at = ?1 WHERE id = ?2 AND status = 'pending'`,
+      [now, proposalId]
+    );
+    if (markRes.changes !== 1) {
+      throw new FolioError({
+        message: `Proposal '${proposalId}' was concurrently resolved.`,
+        type: 'proposal_not_pending',
+        httpStatus: 409,
+        exitCode: 5,
+      });
+    }
+    await this.recordAuditAndBumpRev({
+      principal,
+      runId: row.run_id,
+      entityType: 'proposal',
+      entityId: proposalId,
+      op: 'proposal.approve',
+      before: { status: 'pending' },
+      after: { status: 'approved', appliedCount: appliedItems.length },
+    });
+
+    return {
+      proposal: {
+        id: row.id,
+        runId: row.run_id,
+        actorId: row.actor_id,
+        tokenId: row.token_id,
+        status: 'approved',
+        serverDiffSummary: row.server_diff_summary,
+        agentReason: row.agent_reason,
+        operations: ops,
+        createdAt: row.created_at,
+        resolvedAt: now,
+      },
+      appliedItems,
+    };
+  }
+
+  async rejectProposal(principal: AuthPrincipal, proposalId: string): Promise<ChangeProposal> {
+    assertHumanOnly(principal, 'proposals:approve');
+    const row = await this.db.get<ProposalRow>(`SELECT * FROM proposals WHERE id = ?1`, [proposalId]);
+    if (!row) {
+      throw new FolioError({ message: `Proposal '${proposalId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (row.status !== 'pending') {
+      throw new FolioError({
+        message: `Proposal '${proposalId}' is already ${row.status}.`,
+        type: 'proposal_not_pending',
+        httpStatus: 409,
+        exitCode: 5,
+      });
+    }
+    const now = new Date().toISOString();
+    const updRes = await this.db.run(
+      `UPDATE proposals SET status = 'rejected', resolved_at = ?1 WHERE id = ?2 AND status = 'pending'`,
+      [now, proposalId]
+    );
+    if (updRes.changes !== 1) {
+      throw new FolioError({
+        message: `Proposal '${proposalId}' was concurrently resolved.`,
+        type: 'proposal_not_pending',
+        httpStatus: 409,
+        exitCode: 5,
+      });
+    }
+    await this.recordAuditAndBumpRev({
+      principal,
+      runId: row.run_id,
+      entityType: 'proposal',
+      entityId: proposalId,
+      op: 'proposal.reject',
+      before: { status: row.status },
+      after: { status: 'rejected' },
+    });
+    return {
+      id: row.id,
+      runId: row.run_id,
+      actorId: row.actor_id,
+      tokenId: row.token_id,
+      status: 'rejected',
+      serverDiffSummary: row.server_diff_summary,
+      agentReason: row.agent_reason,
+      operations: JSON.parse(row.operations_json) as ProposalOperation[],
+      createdAt: row.created_at,
+      resolvedAt: now,
+    };
+  }
+
+  // ==================== ATOMIC CONFLICT-SAFE RUN ROLLBACK ====================
+
+  async listAgentRuns(principal: AuthPrincipal, rawLimit = 30): Promise<AgentRunSummary[]> {
+    assertScope(principal, 'tasks:read');
+    const limit = sanitizeLimit(rawLimit, 30, 100);
+    const isOwner = isOwnerPrincipal(principal);
+    const rows = isOwner
+      ? await this.db.all<AuditRow & { token_prefix?: string | null }>(
+          `SELECT e.*, a.display_name AS actor_name, a.kind AS actor_kind, t.prefix AS token_prefix
+           FROM audit_events e
+           LEFT JOIN actors a ON a.id = e.actor_id
+           LEFT JOIN tokens t ON t.id = e.token_id
+           WHERE e.run_id IS NOT NULL
+           ORDER BY e.seq DESC
+           LIMIT 300`
+        )
+      : await this.db.all<AuditRow & { token_prefix?: string | null }>(
+          `SELECT e.*, a.display_name AS actor_name, a.kind AS actor_kind, t.prefix AS token_prefix
+           FROM audit_events e
+           LEFT JOIN actors a ON a.id = e.actor_id
+           LEFT JOIN tokens t ON t.id = e.token_id
+           WHERE e.run_id IS NOT NULL AND e.token_id = ?1
+           ORDER BY e.seq DESC
+           LIMIT 300`,
+          [principal.tokenId]
+        );
+
+    const revertedSet = new Map<string, string>();
+    const revertRows = await this.db.all<{ reverts_run_id: string; created_at: string }>(
+      `SELECT reverts_run_id, created_at FROM audit_events WHERE reverts_run_id IS NOT NULL`
+    );
+    for (const r of revertRows) {
+      if (r.reverts_run_id) revertedSet.set(r.reverts_run_id, r.created_at);
+    }
+
+    const grouped = new Map<string, AgentRunSummary>();
+    for (const r of rows) {
+      if (!r.run_id) continue;
+      const evt: AuditEvent = {
+        seq: r.seq,
+        eventId: r.event_id,
+        runId: r.run_id,
+        hlc: r.hlc,
+        actorId: r.actor_id,
+        actorName: r.actor_name ?? r.actor_id,
+        actorKind: r.actor_kind ?? 'agent',
+        tokenId: r.token_id,
+        entityType: r.entity_type,
+        entityId: r.entity_id,
+        op: r.op,
+        before: r.before_json ? (JSON.parse(r.before_json) as Record<string, unknown>) : null,
+        after: JSON.parse(r.after_json) as Record<string, unknown>,
+        reason: r.reason,
+        revertsRunId: r.reverts_run_id,
+        createdAt: r.created_at,
+      };
+
+      let run = grouped.get(r.run_id);
+      if (!run) {
+        run = {
+          runId: r.run_id,
+          actorId: r.actor_id,
+          actorName: evt.actorName,
+          tokenPrefix: r.token_prefix ?? null,
+          createdAt: r.created_at,
+          eventCount: 0,
+          addedCount: 0,
+          modifiedCount: 0,
+          archivedCount: 0,
+          sourceCaptureIds: [],
+          reverted: revertedSet.has(r.run_id),
+          revertedAt: revertedSet.get(r.run_id) ?? null,
+          events: [],
+        };
+        grouped.set(r.run_id, run);
+      }
+
+      run.eventCount += 1;
+      run.events.push(evt);
+      if (evt.op === 'item.create') {
+        run.addedCount += 1;
+        const sc = evt.after.sourceCaptureId;
+        if (typeof sc === 'string' && !run.sourceCaptureIds.includes(sc)) {
+          run.sourceCaptureIds.push(sc);
+        }
+      } else if (evt.op === 'item.update' || evt.op === 'item.annotate') {
+        if (evt.after.status === 'archived' || evt.after.status === 'wont_do') run.archivedCount += 1;
+        else run.modifiedCount += 1;
+      }
+    }
+
+    return Array.from(grouped.values()).slice(0, limit);
+  }
+
+  /**
+   * Conflict-safe atomic rollback for an Agent run:
+   * - Agents may ONLY rollback runs created by their own token and never touch private/disallowed items.
+   * - Checks EVERY mutated field before reverting so subsequent human edits are NEVER overwritten!
+   * - Re-indexes FTS and refreshes archive mirror after reverting.
+   * - Appends a permanent `run.revert` audit entry (never erases audit history).
+   */
+  async rollbackRun(
+    principal: AuthPrincipal,
+    runId: string
+  ): Promise<{ runId: string; revertedCount: number; skippedConflicts: Array<{ entityId: string; reason: string }> }> {
+    const isOwner = isOwnerPrincipal(principal);
+    if (!isOwner) {
+      assertScope(principal, 'runs:rollback');
+      this.assertNotProposeOnly(principal, 'runs:rollback');
+      await enforceAgentWriteGuard(this.db, principal, 1);
+    }
+
+    const events = await this.db.all<AuditRow>(
+      `SELECT * FROM audit_events WHERE run_id = ?1 ORDER BY seq DESC`,
+      [runId]
+    );
+    if (events.length === 0) {
+      throw new FolioError({ message: `Run '${runId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (!isOwner && events.some((e) => e.token_id !== principal.tokenId)) {
+      throw new FolioError({
+        message: 'Agent tokens can only roll back their own runs.',
+        type: 'forbidden_rollback',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+
+    const hiddenLists = isOwner ? new Set<string>() : await this.getHiddenListSlugs();
+    let revertedCount = 0;
+    const skippedConflicts: Array<{ entityId: string; reason: string }> = [];
+    const skippedSourceCaptures = new Set<string>();
+    const deferredCaptureEvents: AuditRow[] = [];
+    const now = new Date().toISOString();
+
+    for (const evt of events) {
+      if (evt.entity_type === 'capture' && evt.op === 'capture.triage_state') {
+        deferredCaptureEvents.push(evt);
+        continue;
+      }
+      const before = evt.before_json ? (JSON.parse(evt.before_json) as Record<string, unknown>) : null;
+      const after = JSON.parse(evt.after_json) as Record<string, unknown>;
+
+      if (evt.entity_type === 'item' && evt.op === 'item.create') {
+        const row = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [evt.entity_id]);
+        if (!row) continue;
+        if (
+          !isOwner &&
+          (row.visibility === 'private' ||
+            hiddenLists.has(row.list_slug) ||
+            (principal.allowedLists.size > 0 && !principal.allowedLists.has(row.list_slug)))
+        ) {
+          if (typeof after.sourceCaptureId === 'string') skippedSourceCaptures.add(after.sourceCaptureId);
+          skippedConflicts.push({ entityId: evt.entity_id, reason: 'Item moved to protected/private partition; preserved safely.' });
+          continue;
+        }
+        if (row.authored_by === 'human' && (row.version > 1 || evt.actor_id !== row.created_by_actor_id)) {
+          if (typeof after.sourceCaptureId === 'string') skippedSourceCaptures.add(after.sourceCaptureId);
+          skippedConflicts.push({ entityId: evt.entity_id, reason: 'Human subsequently edited this item; preserved safely.' });
+          continue;
+        }
+        // Soft-archive rather than hard-delete to uphold zero-loss hoarder invariant
+        await this.db.run(
+          `UPDATE items SET status = 'archived', wont_do_reason = ?1, version = version + 1, etag = ?2, updated_at = ?3 WHERE id = ?4`,
+          [`Reverted run ${runId}`, makeEtag(row.id, row.version + 1), now, row.id]
+        );
+        const refreshedRow = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [row.id]);
+        if (refreshedRow) {
+          const refreshed = await this.hydrateItem(refreshedRow, false);
+          await this.mirrorItemToArchive(refreshed);
+        }
+        revertedCount += 1;
+      } else if (
+        evt.entity_type === 'item' &&
+        (evt.op === 'item.annotate' || evt.op === 'item.update' || evt.op === 'item.complete') &&
+        before
+      ) {
+        const row = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [evt.entity_id]);
+        if (!row) continue;
+        if (
+          row.visibility === 'private' ||
+          (!isOwner &&
+            (hiddenLists.has(row.list_slug) ||
+              (principal.allowedLists.size > 0 && !principal.allowedLists.has(row.list_slug))))
+        ) {
+          skippedConflicts.push({ entityId: evt.entity_id, reason: 'Item moved to protected/private partition; preserved safely.' });
+          continue;
+        }
+        const hydrated = await this.hydrateItem(row, false);
+
+        // Verify ALL recorded fields still match `after` before restoring `before`
+        let conflictField: string | null = null;
+        if (after.horizon !== undefined && hydrated.horizon !== after.horizon) conflictField = 'horizon';
+        else if (after.status !== undefined && hydrated.status !== after.status) conflictField = 'status';
+        else if (after.listSlug !== undefined && hydrated.listSlug !== after.listSlug) conflictField = 'listSlug';
+        else if (after.title !== undefined && hydrated.title !== after.title) conflictField = 'title';
+        else if (after.bodyMd !== undefined && hydrated.bodyMd !== after.bodyMd) conflictField = 'bodyMd';
+        else if (after.aiSummary !== undefined && hydrated.aiSummary !== after.aiSummary) conflictField = 'aiSummary';
+        else if (after.firstStep !== undefined && hydrated.firstStep !== after.firstStep) conflictField = 'firstStep';
+        else if (after.tags !== undefined && JSON.stringify(hydrated.tags) !== JSON.stringify(after.tags)) {
+          conflictField = 'tags';
+        } else if (after.aiTags !== undefined && JSON.stringify(hydrated.aiTags) !== JSON.stringify(after.aiTags)) {
+          conflictField = 'aiTags';
+        } else if (after.energyLevel !== undefined && hydrated.energyLevel !== after.energyLevel) conflictField = 'energyLevel';
+        else if (after.effortMin !== undefined && hydrated.effortMin !== after.effortMin) conflictField = 'effortMin';
+        else if (after.hardDeadlineAt !== undefined && hydrated.hardDeadlineAt !== after.hardDeadlineAt) {
+          conflictField = 'hardDeadlineAt';
+        } else if (after.wontDoReason !== undefined && hydrated.wontDoReason !== after.wontDoReason) {
+          conflictField = 'wontDoReason';
+        }
+
+        if (conflictField) {
+          skippedConflicts.push({
+            entityId: evt.entity_id,
+            reason: `Field '${conflictField}' was modified after run ${runId}; skipped to protect newer edit.`,
+          });
+          continue;
+        }
+
+        const prevHorizon = row.horizon;
+        const targetHorizon = (before.horizon as Horizon | undefined) ?? row.horizon;
+        const restoredStatus = (before.status as ItemStatus | undefined) ?? row.status;
+        const restoredCompletedAt = restoredStatus === 'done' ? row.completed_at : null;
+        const restoredTitle =
+          typeof before.title === 'string' && before.title !== '[private]' ? before.title : null;
+
+        await this.db.run(
+          `UPDATE items
+           SET title = COALESCE(?1, title),
+               status = COALESCE(?2, status),
+               horizon = COALESCE(?3, horizon),
+               list_slug = COALESCE(?4, list_slug),
+               body_md = COALESCE(?5, body_md),
+               ai_summary = ?6,
+               first_step = ?7,
+               tags_json = COALESCE(?8, tags_json),
+               ai_tags_json = COALESCE(?9, ai_tags_json),
+               energy_level = ?10,
+               effort_min = ?11,
+               hard_deadline_at = ?12,
+               wont_do_reason = ?13,
+               completed_at = ?14,
+               version = version + 1,
+               etag = ?15,
+               updated_at = ?16
+           WHERE id = ?17`,
+          [
+            restoredTitle,
+            (before.status as string | undefined) ?? null,
+            (before.horizon as string | undefined) ?? null,
+            (before.listSlug as string | undefined) ?? null,
+            typeof before.bodyMd === 'string' && before.bodyMd !== '[private]' ? before.bodyMd : null,
+            before.aiSummary !== undefined ? (before.aiSummary as string | null) : row.ai_summary,
+            before.firstStep !== undefined ? (before.firstStep as string | null) : row.first_step,
+            Array.isArray(before.tags) ? JSON.stringify(before.tags) : null,
+            Array.isArray(before.aiTags) ? JSON.stringify(before.aiTags) : null,
+            before.energyLevel !== undefined ? (before.energyLevel as string | null) : row.energy_level,
+            before.effortMin !== undefined ? (before.effortMin as number | null) : row.effort_min,
+            before.hardDeadlineAt !== undefined ? (before.hardDeadlineAt as string | null) : row.hard_deadline_at,
+            before.wontDoReason !== undefined ? (before.wontDoReason as string | null) : row.wont_do_reason,
+            restoredCompletedAt,
+            makeEtag(row.id, row.version + 1),
+            now,
+            row.id,
+          ]
+        );
+
+        if (targetHorizon !== prevHorizon && this.archive.backendName !== 'none') {
+          await this.archive.delete(`mirror/items/${prevHorizon}/${row.id}.md`).catch(() => {});
+        }
+        const refreshedRow = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [row.id]);
+        if (refreshedRow) {
+          const refreshed = await this.hydrateItem(refreshedRow, false);
+          await this.indexFtsDocument({
+            docId: `item:${refreshed.id}`,
+            entityType: 'item',
+            entityId: refreshed.id,
+            visibility: refreshed.visibility,
+            listSlug: refreshed.listSlug,
+            createdAt: refreshed.createdAt,
+            plainTexts: [
+              refreshed.title,
+              refreshed.bodyMd,
+              refreshed.aiSummary ?? '',
+              refreshed.firstStep ?? '',
+              refreshed.sourceQuote ?? '',
+              ...refreshed.tags,
+              ...refreshed.aiTags,
+            ],
+          });
+          await this.mirrorItemToArchive(refreshed);
+        }
+        revertedCount += 1;
+      }
+    }
+
+    for (const evt of deferredCaptureEvents) {
+      const before = evt.before_json ? (JSON.parse(evt.before_json) as Record<string, unknown>) : null;
+      if (!before?.triageState) continue;
+      if (skippedSourceCaptures.has(evt.entity_id)) {
+        // Derived item from this capture was preserved (already recorded in skippedConflicts);
+        // keep capture marked triaged so re-triaging cannot duplicate preserved items.
+        continue;
+      }
+      const capRow = await this.db.get<RawCaptureRow>(`SELECT * FROM raw_captures WHERE id = ?1`, [evt.entity_id]);
+      if (!capRow || (!isOwner && capRow.visibility === 'private')) continue;
+      await this.db.run(`UPDATE raw_captures SET triage_state = ?1 WHERE id = ?2`, [
+        String(before.triageState),
+        evt.entity_id,
+      ]);
+      revertedCount += 1;
+    }
+
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: 'item',
+      entityId: runId,
+      op: 'run.revert',
+      before: { runId },
+      after: { revertedCount, skippedConflictCount: skippedConflicts.length },
+      revertsRunId: runId,
+      summary: `Reverted ${runId} (${revertedCount} restored, ${skippedConflicts.length} protected)`,
+    });
+
+    return { runId, revertedCount, skippedConflicts };
+  }
+
+  // ==================== CJK HYBRID RECALL SEARCH ====================
+
+  async recallSearch(
+    principal: AuthPrincipal,
+    rawQuery: string,
+    opts: { entityType?: 'all' | 'item' | 'capture'; limit?: number } = {}
+  ): Promise<{ items: FolioItem[]; captures: RawCapture[]; softTimeHint: string | null }> {
+    assertAnyReadScope(principal, ['tasks:read', 'vault:read', 'capture:read']);
+    const isOwner = isOwnerPrincipal(principal);
+    const canReadItems = isOwner || principal.scopes.has('tasks:read') || principal.scopes.has('vault:read');
+    const canReadCaptures = isOwner || principal.scopes.has('capture:read');
+
+    const limit = sanitizeLimit(opts.limit, 30, 100);
+    const entityFilter = opts.entityType ?? 'all';
+    const softTime = extractSoftTimeWindow(rawQuery);
+    const ftsQuery = buildSafeFtsQuery(rawQuery);
+
+    const hiddenLists = isOwner ? new Set<string>() : await this.getHiddenListSlugs();
+    const matchedItems: Array<{ item: FolioItem; score: number }> = [];
+    const matchedCaptures: Array<{ capture: RawCapture; score: number }> = [];
+
+    if (ftsQuery) {
+      const ftsRows = await this.db.all<{
+        entity_type: 'capture' | 'item';
+        entity_id: string;
+        visibility: Visibility;
+        list_slug: string;
+        created_at: string;
+        rank_score: number;
+      }>(
+        `SELECT entity_type, entity_id, visibility, list_slug, created_at, bm25(search_fts) AS rank_score
+         FROM search_fts
+         WHERE search_fts MATCH ?1
+         ORDER BY rank_score ASC
+         LIMIT 120`,
+        [ftsQuery]
+      );
+
+      for (let i = 0; i < ftsRows.length; i++) {
+        const row = ftsRows[i]!;
+        if (entityFilter !== 'all' && row.entity_type !== entityFilter) continue;
+        if (!isOwner) {
+          if (row.visibility === 'private' || hiddenLists.has(row.list_slug)) continue;
+          if (principal.allowedLists.size > 0 && !principal.allowedLists.has(row.list_slug)) continue;
+        }
+        const score = computeRecallScore(i, row.created_at, softTime);
+        if (row.entity_type === 'item' && canReadItems) {
+          const itemRow = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [row.entity_id]);
+          if (!itemRow) continue;
+          // Authoritative re-check against DB row (never trust potentially stale FTS columns alone!)
+          if (!isOwner) {
+            if (itemRow.visibility === 'private' || hiddenLists.has(itemRow.list_slug)) continue;
+            if (principal.allowedLists.size > 0 && !principal.allowedLists.has(itemRow.list_slug)) continue;
+          }
+          matchedItems.push({ item: await this.hydrateItem(itemRow, false), score });
+        } else if (row.entity_type === 'capture' && canReadCaptures) {
+          const capRow = await this.db.get<RawCaptureRow>(`SELECT * FROM raw_captures WHERE id = ?1`, [row.entity_id]);
+          if (!capRow) continue;
+          if (!isOwner && capRow.visibility === 'private') continue;
+          matchedCaptures.push({ capture: await this.hydrateCapture(capRow), score });
+        }
+      }
+    }
+
+    // For interactive owner only: decrypt & match private vault entries in memory (never indexed in FTS5!)
+    if (isOwner && rawQuery.trim().length > 0) {
+      const needle = rawQuery.trim().toLowerCase();
+      if (entityFilter === 'all' || entityFilter === 'item') {
+        const privItems = await this.db.all<ItemRow>(`SELECT * FROM items WHERE visibility = 'private' ORDER BY updated_at DESC LIMIT 200`);
+        for (const row of privItems) {
+          const hydrated = await this.hydrateItem(row, false);
+          const hay = `${hydrated.title} ${hydrated.bodyMd} ${hydrated.tags.join(' ')}`.toLowerCase();
+          if (hay.includes(needle)) {
+            matchedItems.push({ item: hydrated, score: computeRecallScore(0, hydrated.createdAt, softTime) });
+          }
+        }
+      }
+      if (entityFilter === 'all' || entityFilter === 'capture') {
+        const privCaps = await this.db.all<RawCaptureRow>(
+          `SELECT * FROM raw_captures WHERE visibility = 'private' ORDER BY captured_at DESC LIMIT 200`
+        );
+        for (const row of privCaps) {
+          const hydrated = await this.hydrateCapture(row);
+          if (`${hydrated.rawText} ${hydrated.polishedText ?? ''}`.toLowerCase().includes(needle)) {
+            matchedCaptures.push({ capture: hydrated, score: computeRecallScore(0, hydrated.capturedAt, softTime) });
+          }
+        }
+      }
+    }
+
+    matchedItems.sort((a, b) => b.score - a.score);
+    matchedCaptures.sort((a, b) => b.score - a.score);
+
+    return {
+      items: matchedItems.slice(0, limit).map((x) => x.item),
+      captures: matchedCaptures.slice(0, limit).map((x) => x.capture),
+      softTimeHint: softTime?.matchedPhrase ?? null,
+    };
+  }
+
+  // ==================== ADHD RESURFACING & CONTEXT SNAPSHOT ====================
+
+  async getResurfaceBrief(principal: AuthPrincipal): Promise<ResurfaceBrief> {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
+    const isOwner = isOwnerPrincipal(principal);
+    const settings = await this.getSettings();
+    const activeItems = await this.queryItems(principal, { status: 'active_all', limit: 200 });
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayStartMs = todayStart.getTime();
+
+    const todayItems = activeItems.filter((i) => i.horizon === 'now' || i.horizon === 'today');
+    const morningCarryover = todayItems.filter((i) => Date.parse(i.movedAt) < todayStartMs).slice(0, 5);
+    const staleNudges = activeItems
+      .filter(
+        (i) =>
+          i.horizon !== 'vault' &&
+          i.horizon !== 'someday' &&
+          (i.dwellDays >= settings.staleDaysThreshold || i.rolloverCount >= 3)
+      )
+      .slice(0, 4);
+
+    // Gentle spaced-serendipity gems from Someday / Vault (never shaming, never forcing deletion)
+    const vaultPool = activeItems.filter((i) => i.horizon === 'vault' || i.horizon === 'someday');
+    const forgottenGems = vaultPool
+      .sort((a, b) => b.dwellDays - a.dwellDays)
+      .slice(0, 3);
+
+    const canReadCaptures = isOwner || principal.scopes.has('capture:read');
+    const rawCapRow = canReadCaptures
+      ? await this.db.get<{ cnt: number }>(
+          isOwner
+            ? `SELECT COUNT(*) AS cnt FROM raw_captures WHERE triage_state = 'raw'`
+            : `SELECT COUNT(*) AS cnt FROM raw_captures WHERE triage_state = 'raw' AND visibility = 'standard'`
+        )
+      : { cnt: 0 };
+
+    const canReadProposals = isOwner || principal.scopes.has('proposals:read');
+    const propRow = canReadProposals
+      ? isOwner
+        ? await this.db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM proposals WHERE status = 'pending'`)
+        : await this.db.get<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM proposals WHERE status = 'pending' AND token_id = ?1`,
+            [principal.tokenId]
+          )
+      : { cnt: 0 };
+
+    return {
+      morningCarryover,
+      staleNudges,
+      forgottenGems,
+      unprocessedCapturesCount: Number(rawCapRow?.cnt ?? 0),
+      pendingProposalsCount: Number(propRow?.cnt ?? 0),
+      todayCount: todayItems.length,
+      todayCapacityLimit: settings.todayCapacityLimit,
+    };
+  }
+
+  async getContextSnapshot(principal: AuthPrincipal): Promise<{
+    serverTime: string;
+    rev: number;
+    settings: WorkspaceSettings;
+    lists: ListBucket[];
+    knownTags: string[];
+    rawCaptures: RawCapture[];
+    todayItems: FolioItem[];
+    eveningItems: FolioItem[];
+    pendingProposals: ChangeProposal[];
+    resurface: ResurfaceBrief;
+  }> {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
+    const isOwner = isOwnerPrincipal(principal);
+    const canReadCaptures = isOwner || principal.scopes.has('capture:read');
+    const canReadProposals = isOwner || principal.scopes.has('proposals:read');
+    const [rev, settings, lists, todayItems, eveningItems, allActive, resurface] = await Promise.all([
+      this.getCurrentRev(),
+      this.getSettings(),
+      this.listLists(principal),
+      this.queryItems(principal, { status: 'active_all', horizon: 'today', includeChildren: true, limit: 50 }),
+      this.queryItems(principal, { status: 'active_all', horizon: 'evening', includeChildren: true, limit: 50 }),
+      this.queryItems(principal, { status: 'active_all', limit: 200 }),
+      this.getResurfaceBrief(principal),
+    ]);
+    const nowItems = await this.queryItems(principal, { status: 'active_all', horizon: 'now', includeChildren: true, limit: 20 });
+
+    const tagSet = new Set<string>();
+    for (const it of allActive) {
+      if (it.visibility === 'private') continue;
+      for (const t of it.tags) tagSet.add(t);
+      for (const t of it.aiTags) tagSet.add(t);
+    }
+
+    const rawCaptures = canReadCaptures ? await this.listCaptures(principal, { triageState: 'raw', limit: 30 }) : [];
+    const pendingProposals = canReadProposals ? await this.listProposals(principal, 'pending') : [];
+
+    return {
+      serverTime: new Date().toISOString(),
+      rev,
+      settings,
+      lists,
+      knownTags: Array.from(tagSet).sort(),
+      rawCaptures,
+      todayItems: [...nowItems, ...todayItems],
+      eveningItems,
+      pendingProposals,
+      resurface,
+    };
+  }
+
+  // ==================== SYNC DELTA & ENCRYPTED R2 BACKUPS ====================
+
+  async getSyncDelta(
+    principal: AuthPrincipal,
+    sinceSeq = 0
+  ): Promise<{ rev: number; nextSince: number; hasMore: boolean; events: AuditEvent[] }> {
+    assertRealtimeOwner(principal, 'sync:delta');
+    const rev = await this.getCurrentRev();
+    const safeSince = Number.isFinite(sinceSeq) ? Math.max(0, Math.floor(sinceSeq)) : 0;
+    const rows = await this.db.all<AuditRow>(
+      `SELECT e.*, a.display_name AS actor_name, a.kind AS actor_kind
+       FROM audit_events e
+       LEFT JOIN actors a ON a.id = e.actor_id
+       WHERE e.seq > ?1
+       ORDER BY e.seq ASC
+       LIMIT 201`,
+      [safeSince]
+    );
+    const hasMore = rows.length > 200;
+    const pageRows = hasMore ? rows.slice(0, 200) : rows;
+
+    const events: AuditEvent[] = pageRows.map((r) => ({
+      seq: r.seq,
+      eventId: r.event_id,
+      runId: r.run_id,
+      hlc: r.hlc,
+      actorId: r.actor_id,
+      actorName: r.actor_name ?? r.actor_id,
+      actorKind: r.actor_kind ?? 'system',
+      tokenId: r.token_id,
+      entityType: r.entity_type,
+      entityId: r.entity_id,
+      op: r.op,
+      before: r.before_json ? (JSON.parse(r.before_json) as Record<string, unknown>) : null,
+      after: JSON.parse(r.after_json) as Record<string, unknown>,
+      reason: r.reason,
+      revertsRunId: r.reverts_run_id,
+      createdAt: r.created_at,
+    }));
+
+    const nextSince = events.length > 0 ? events[events.length - 1]!.seq : safeSince;
+    return { rev, nextSince, hasMore, events };
+  }
+
+  /**
+   * Exports a full AES-256-GCM encrypted backup envelope (+ SHA-256 manifest) to Cloudflare R2 / S3 / Local FS.
+   * Human-only operation. Never stores plaintext private records in cloud buckets.
+   */
+  async exportEncryptedBackup(
+    principal: AuthPrincipal
+  ): Promise<{ archiveKey: string | null; envelope: EncryptedBackupEnvelope; sha256: string; counts: Record<string, number> }> {
+    assertHumanOnly(principal, 'export:all');
+    if (!this.encryptionKey) {
+      throw new FolioError({
+        message: 'FOLIO_ENCRYPTION_KEY is required to produce an encrypted backup.',
+        type: 'encryption_key_missing',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+
+    const [lists, rawCaptureRows, itemRows, propRows, auditRows, settings] = await Promise.all([
+      this.listLists(OWNER_PRINCIPAL),
+      this.db.all<RawCaptureRow>(`SELECT * FROM raw_captures ORDER BY receipt_no ASC`),
+      this.db.all<ItemRow>(`SELECT * FROM items ORDER BY created_at ASC`),
+      this.db.all<ProposalRow>(`SELECT * FROM proposals ORDER BY created_at ASC`),
+      this.db.all<AuditRow>(`SELECT * FROM audit_events ORDER BY seq ASC`),
+      this.getSettings(),
+    ]);
+
+    const captures = await Promise.all(rawCaptureRows.map((r) => this.hydrateCapture(r)));
+    const items = await Promise.all(itemRows.map((r) => this.hydrateItem(r, true)));
+    const stepsCount = items.reduce((acc, it) => acc + (it.steps?.length ?? 0), 0);
+
+    const payload = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      settings,
+      lists,
+      captures,
+      items,
+      proposals: propRows,
+      auditEvents: auditRows,
+    };
+
+    const envelope = await encryptBackupEnvelope(this.encryptionKey, payload);
+    const serialized = JSON.stringify(envelope, null, 2);
+    const sha256 = await sha256Hex(serialized);
+
+    let archiveKey: string | null = null;
+    if (this.archive.backendName !== 'none') {
+      const stamp = envelope.createdAt.replace(/[:.]/g, '-');
+      archiveKey = `backups/${stamp}.enc.json`;
+      await this.archive.putImmutable(archiveKey, serialized, 'application/json');
+      await this.archive.putImmutable(`backups/${stamp}.sha256`, `${sha256}  ${stamp}.enc.json\n`, 'text/plain');
+    }
+
+    return {
+      archiveKey,
+      envelope,
+      sha256,
+      counts: {
+        lists: lists.length,
+        captures: captures.length,
+        items: items.length,
+        steps: stepsCount,
+        auditEvents: auditRows.length,
+      },
+    };
+  }
+
+  async verifyEncryptedBackup(envelope: EncryptedBackupEnvelope): Promise<{ valid: boolean; exportedAt: string; counts: Record<string, number> }> {
+    if (!this.encryptionKey) {
+      throw new FolioError({ message: 'FOLIO_ENCRYPTION_KEY is required to verify backup.', type: 'encryption_key_missing', httpStatus: 400, exitCode: 2 });
+    }
+    const payload = await decryptBackupEnvelope<{
+      exportedAt: string;
+      captures: unknown[];
+      items: unknown[];
+      lists: unknown[];
+      auditEvents: unknown[];
+    }>(this.encryptionKey, envelope);
+    return {
+      valid: true,
+      exportedAt: payload.exportedAt,
+      counts: {
+        lists: payload.lists.length,
+        captures: payload.captures.length,
+        items: payload.items.length,
+        auditEvents: payload.auditEvents.length,
+      },
+    };
+  }
+}

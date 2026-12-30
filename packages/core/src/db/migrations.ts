@@ -1,0 +1,284 @@
+import type { SqlAdapter } from './adapter.js';
+import { LIST_DEFAULT_SLUGS } from '../types.js';
+import { initialRank, prefixedId } from '../ids.js';
+
+export const SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS actors (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('human','device','agent','shortcut','system')),
+    display_name TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS tokens (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL REFERENCES actors(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('cap','ro','agt','pat')),
+    key_id TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    scopes_json TEXT NOT NULL,
+    write_mode TEXT NOT NULL DEFAULT 'direct_safe' CHECK (write_mode IN ('direct_safe','propose_only','read_only')),
+    allowed_lists_json TEXT NOT NULL DEFAULT '[]',
+    daily_write_limit INTEGER NOT NULL DEFAULT 300,
+    minute_write_limit INTEGER NOT NULL DEFAULT 30,
+    writes_today INTEGER NOT NULL DEFAULT 0,
+    writes_today_date TEXT NOT NULL DEFAULT '',
+    writes_minute INTEGER NOT NULL DEFAULT 0,
+    writes_minute_bucket TEXT NOT NULL DEFAULT '',
+    expires_at TEXT,
+    revoked_at TEXT,
+    last_used_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS lists (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    ai_hidden INTEGER NOT NULL DEFAULT 0 CHECK (ai_hidden IN (0,1)),
+    sort_rank TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS raw_captures (
+    id TEXT PRIMARY KEY,
+    receipt_no INTEGER NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('text','voice','link','image','file','clip')),
+    raw_text TEXT NOT NULL,
+    polished_text TEXT,
+    source_channel TEXT NOT NULL,
+    source_context TEXT,
+    source_uri TEXT,
+    visibility TEXT NOT NULL DEFAULT 'standard' CHECK (visibility IN ('standard','private')),
+    encrypted INTEGER NOT NULL DEFAULT 0 CHECK (encrypted IN (0,1)),
+    content_hash TEXT NOT NULL,
+    archive_key TEXT,
+    triage_state TEXT NOT NULL DEFAULT 'raw' CHECK (triage_state IN ('raw','proposed','triaged','parked')),
+    actor_id TEXT NOT NULL REFERENCES actors(id),
+    idempotency_key TEXT NOT NULL UNIQUE,
+    captured_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_captures_triage ON raw_captures(triage_state, captured_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_captures_visibility ON raw_captures(visibility, created_at DESC)`,
+
+  // Physical database-level immutability guards on raw_captures:
+  // Locks EVERY field except triage_state and first-time archive_key assignment.
+  `CREATE TRIGGER IF NOT EXISTS trg_raw_captures_immutable_content
+   BEFORE UPDATE ON raw_captures
+   WHEN NEW.id IS NOT OLD.id
+     OR NEW.receipt_no IS NOT OLD.receipt_no
+     OR NEW.raw_text IS NOT OLD.raw_text
+     OR NEW.polished_text IS NOT OLD.polished_text
+     OR NEW.kind IS NOT OLD.kind
+     OR NEW.source_channel IS NOT OLD.source_channel
+     OR NEW.source_context IS NOT OLD.source_context
+     OR NEW.source_uri IS NOT OLD.source_uri
+     OR NEW.content_hash IS NOT OLD.content_hash
+     OR NEW.actor_id IS NOT OLD.actor_id
+     OR NEW.idempotency_key IS NOT OLD.idempotency_key
+     OR NEW.captured_at IS NOT OLD.captured_at
+     OR NEW.created_at IS NOT OLD.created_at
+     OR NEW.visibility IS NOT OLD.visibility
+     OR NEW.encrypted IS NOT OLD.encrypted
+     OR (OLD.archive_key IS NOT NULL AND NEW.archive_key IS NOT OLD.archive_key)
+   BEGIN
+     SELECT RAISE(ABORT, 'raw_captures content is immutable and cannot be modified');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_raw_captures_no_delete
+   BEFORE DELETE ON raw_captures
+   BEGIN
+     SELECT RAISE(ABORT, 'raw_captures cannot be deleted (zero-loss vault guarantee)');
+   END`,
+
+  `CREATE TABLE IF NOT EXISTS items (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('task','idea','reference','waiting_for','project')),
+    title TEXT NOT NULL,
+    body_md TEXT NOT NULL DEFAULT '',
+    ai_summary TEXT,
+    first_step TEXT,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('inbox','open','active','blocked','done','wont_do','archived')),
+    horizon TEXT NOT NULL DEFAULT 'today' CHECK (horizon IN ('now','today','evening','soon','someday','vault')),
+    list_slug TEXT NOT NULL DEFAULT 'inbox',
+    hard_deadline_at TEXT,
+    remind_at TEXT,
+    snoozed_until TEXT,
+    waiting_on TEXT,
+    energy_level TEXT CHECK (energy_level IN ('low','medium','high') OR energy_level IS NULL),
+    effort_min INTEGER,
+    stance TEXT NOT NULL DEFAULT 'asserted' CHECK (stance IN ('asserted','tentative','negated')),
+    confidence REAL,
+    visibility TEXT NOT NULL DEFAULT 'standard' CHECK (visibility IN ('standard','private')),
+    encrypted INTEGER NOT NULL DEFAULT 0 CHECK (encrypted IN (0,1)),
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    ai_tags_json TEXT NOT NULL DEFAULT '[]',
+    contexts_json TEXT NOT NULL DEFAULT '[]',
+    source_capture_id TEXT REFERENCES raw_captures(id),
+    source_quote TEXT,
+    source_span_start INTEGER,
+    source_span_end INTEGER,
+    authored_by TEXT NOT NULL DEFAULT 'human' CHECK (authored_by IN ('human','agent')),
+    sort_rank TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    etag TEXT NOT NULL,
+    rollover_count INTEGER NOT NULL DEFAULT 0,
+    wont_do_reason TEXT,
+    created_by_actor_id TEXT NOT NULL REFERENCES actors(id),
+    created_at TEXT NOT NULL,
+    moved_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_items_horizon ON items(status, horizon, sort_rank)`,
+  `CREATE INDEX IF NOT EXISTS idx_items_list ON items(list_slug, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_items_capture ON items(source_capture_id) WHERE source_capture_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_items_visibility ON items(visibility, updated_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS steps (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    is_done INTEGER NOT NULL DEFAULT 0 CHECK (is_done IN (0,1)),
+    is_starter INTEGER NOT NULL DEFAULT 0 CHECK (is_starter IN (0,1)),
+    effort_min INTEGER,
+    sort_rank TEXT NOT NULL,
+    acceptance_state TEXT NOT NULL DEFAULT 'accepted' CHECK (acceptance_state IN ('accepted','proposed','dismissed')),
+    authored_by TEXT NOT NULL DEFAULT 'human' CHECK (authored_by IN ('human','agent')),
+    created_by_actor_id TEXT NOT NULL REFERENCES actors(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_steps_item ON steps(item_id, sort_rank)`,
+
+  `CREATE TABLE IF NOT EXISTS annotations (
+    id TEXT PRIMARY KEY,
+    target_type TEXT NOT NULL CHECK (target_type IN ('capture','item')),
+    target_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('summary','triage_note','first_step_suggestion','conflict_copy','uncertainty_flag','agent_note')),
+    content TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    confidence REAL,
+    author_actor_id TEXT NOT NULL REFERENCES actors(id),
+    run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','accepted','dismissed')),
+    created_at TEXT NOT NULL
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_annotations_target ON annotations(target_type, target_id, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS proposals (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL REFERENCES actors(id),
+    token_id TEXT REFERENCES tokens(id),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','conflicted')),
+    server_diff_summary TEXT NOT NULL,
+    agent_reason TEXT,
+    operations_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS audit_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    run_id TEXT,
+    hlc TEXT NOT NULL,
+    actor_id TEXT NOT NULL REFERENCES actors(id),
+    token_id TEXT REFERENCES tokens(id),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('capture','item','step','annotation','proposal','token','setting','list')),
+    entity_id TEXT NOT NULL,
+    op TEXT NOT NULL,
+    before_json TEXT,
+    after_json TEXT NOT NULL,
+    reason TEXT,
+    reverts_run_id TEXT,
+    created_at TEXT NOT NULL
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_audit_run ON audit_events(run_id, seq DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_events(entity_type, entity_id, seq DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS idempotency_keys (
+    idem_key TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+
+  // Derived CJK+Latin FTS5 search index (always rebuildable; NEVER indexes private encrypted text!)
+  `CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+    doc_id UNINDEXED,
+    entity_type UNINDEXED,
+    entity_id UNINDEXED,
+    visibility UNINDEXED,
+    list_slug UNINDEXED,
+    created_at UNINDEXED,
+    tokens,
+    tokenize='unicode61'
+  )`,
+];
+
+export async function runMigrations(db: SqlAdapter): Promise<void> {
+  const now = new Date().toISOString();
+  const defaultSettings: Array<[string, unknown]> = [
+    ['agent_writes_enabled', true],
+    ['today_capacity_limit', 5],
+    ['focus_mode', 'standard'],
+    ['stale_days_threshold', 4],
+    ['workspace_rev', 0],
+  ];
+
+  const seedStatements: Array<{ sql: string; params: Array<string | number | null> }> = [
+    {
+      sql: `INSERT OR IGNORE INTO actors (id, kind, display_name, meta_json, created_at)
+            VALUES (?1, 'human', 'Owner', '{"role":"owner"}', ?2)`,
+      params: ['act_owner', now],
+    },
+    {
+      sql: `INSERT OR IGNORE INTO actors (id, kind, display_name, meta_json, created_at)
+            VALUES (?1, 'system', 'Folio System', '{}', ?2)`,
+      params: ['act_system', now],
+    },
+    ...defaultSettings.map(([k, v]) => ({
+      sql: `INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)`,
+      params: [k, JSON.stringify(v), now] as Array<string | number | null>,
+    })),
+    ...LIST_DEFAULT_SLUGS.map((item, i) => ({
+      sql: `INSERT OR IGNORE INTO lists (id, slug, name, ai_hidden, sort_rank, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+      params: [
+        prefixedId('lst'),
+        item.slug,
+        item.name,
+        item.aiHidden ? 1 : 0,
+        initialRank(i),
+        now,
+        now,
+      ] as Array<string | number | null>,
+    })),
+  ];
+
+  // Execute all DDL + idempotent seed statements in 1 atomic batch (critical for D1 cold-start speed & reliability)
+  await db.batch([
+    ...SCHEMA_STATEMENTS.map((sql) => ({ sql })),
+    ...seedStatements,
+  ]);
+}

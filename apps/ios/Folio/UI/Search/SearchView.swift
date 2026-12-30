@@ -1,0 +1,102 @@
+import SwiftUI
+
+struct SearchView: View {
+    @Environment(AppModel.self) private var model
+    @State private var query = ""
+    @State private var remote: SearchResult?
+    @State private var problem: String?
+
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// 本机结果先出来，服务端结果到了再补上。上锁的私密内容不参与匹配。
+    private var items: [FolioItem] {
+        var seen = Set<String>()
+        let local = model.items.filter { item in
+            matches([item.title, item.bodyMd, item.firstStep ?? "", item.aiSummary ?? ""] + item.allTags)
+        }
+        // 服务端返回的可能比本机旧，同一条以本机为准。
+        let found = (remote?.items ?? []).map { model.item($0.id) ?? $0 }
+        return (local + found).filter { !model.isMasked($0) && seen.insert($0.id).inserted }
+    }
+
+    private var captures: [RawCapture] {
+        var seen = Set<String>()
+        let local = model.captures.filter { matches([$0.rawText, $0.sourceContext ?? "", $0.receiptLabel]) }
+        return (local + (remote?.captures ?? [])).filter { !model.isMasked($0) && seen.insert($0.id).inserted }
+    }
+
+    var body: some View {
+        List {
+            if term.isEmpty {
+                suggestions
+            } else {
+                if let problem {
+                    Text(problem + "，先显示手机里的结果").font(.footnote).foregroundStyle(Palette.signalText)
+                        .paperRow(top: 8, bottom: 8).listRowSeparator(.hidden)
+                }
+                results(items, captures)
+            }
+        }
+        .paperList()
+        .navigationTitle("搜索")
+        .toolbarTitleDisplayMode(.large)
+        .searchable(text: $query, prompt: "条目、原文、标签")
+        .task(id: term) { await search() }
+    }
+
+    @ViewBuilder
+    private func results(_ items: [FolioItem], _ captures: [RawCapture]) -> some View {
+        if !items.isEmpty {
+            Section {
+                ForEach(items) { ItemRow(item: $0, showsHorizon: true).paperRow().listRowSeparatorTint(Palette.line) }
+            } header: { SectionTitle(text: "条目", count: items.count) }
+        }
+        if !captures.isEmpty {
+            Section {
+                ForEach(captures) { CaptureRow(capture: $0).paperRow(top: 14, bottom: 14).listRowSeparatorTint(Palette.line) }
+            } header: { SectionTitle(text: "原文", count: captures.count) }
+        }
+        if items.isEmpty, captures.isEmpty, remote != nil || problem != nil {
+            QuietNote(title: "没找到「\(term)」", detail: model.gate.isOpen ? nil : "私密条目锁着，没有搜它们。",
+                      actionLabel: model.gate.isOpen ? nil : "验证后一起搜") { Task { await model.gate.unlock() } }
+                .paperRow().listRowSeparator(.hidden)
+        }
+    }
+
+    @ViewBuilder
+    private var suggestions: some View {
+        let tags = Array(model.visibleTags.prefix(18))
+        if !tags.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionTitle(text: "常用标签")
+                FlowLayout(spacing: 8) {
+                    ForEach(tags, id: \.self) { tag in
+                        Button("#" + tag) { query = tag }.buttonStyle(.glass)
+                    }
+                }
+            }
+            .paperRow(top: 12, bottom: 12).listRowSeparator(.hidden)
+        }
+    }
+
+    private func matches(_ fields: [String]) -> Bool {
+        fields.contains { $0.localizedStandardContains(term) }
+    }
+
+    private func search() async {
+        remote = nil
+        problem = nil
+        let text = String(term.prefix(200))
+        guard !text.isEmpty, let api = model.api else { return }
+        try? await Task.sleep(for: .milliseconds(280))
+        guard !Task.isCancelled else { return }
+        do {
+            let result = try await api.search(text)
+            guard !Task.isCancelled else { return }
+            remote = result
+        } catch is CancellationError {
+        } catch {
+            problem = FolioAPIError.message(for: error)
+        }
+    }
+}
