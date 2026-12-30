@@ -312,7 +312,7 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
               </label>
 
               <label className="meta-field">
-                <span className="meta-label">上游地址（上游改域名时可原地切换）</span>
+                <span className="meta-label">上游地址（可原地更换）</span>
                 <input
                   type="text"
                   className="meta-input mono"

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { FolioError } from '../types.js';
 
 export const TTS_DRIVERS = ['fish-audio', 'openai-compat', 'custom-http', 'browser'] as const;
 export type TtsDriverId = (typeof TTS_DRIVERS)[number];
@@ -293,10 +294,33 @@ export async function safeUpstreamFetch(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, {
+    // Use `redirect: 'manual'` (Cloudflare Workers workerd rejects `redirect: 'error'` with TypeError!)
+    const res = await fetch(url, {
       ...init,
-      redirect: 'error',
+      redirect: 'manual',
       signal: controller.signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new FolioError({
+        message: `上游服务返回了跳转响应 (HTTP ${res.status})，已出于安全拦截。`,
+        type: 'provider_error',
+        httpStatus: 502,
+        exitCode: 1,
+        recoverable: true,
+      });
+    }
+    return res;
+  } catch (err) {
+    if (err instanceof FolioError) throw err;
+    const isAbort = err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
+    throw new FolioError({
+      message: isAbort
+        ? '上游语音服务响应超时（免费队列较忙时可能需要稍等，请重试）。'
+        : `无法连接上游语音服务：${err instanceof Error ? err.message : '网络错误'}`,
+      type: 'provider_error',
+      httpStatus: isAbort ? 504 : 502,
+      exitCode: 1,
+      recoverable: true,
     });
   } finally {
     clearTimeout(timer);
