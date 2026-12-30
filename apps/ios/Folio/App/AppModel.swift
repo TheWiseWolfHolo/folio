@@ -98,6 +98,7 @@ final class AppModel {
     @ObservationIgnored private var unverifiedReminderIds: Set<String> = []
     @ObservationIgnored private var persistedUnverifiedReminderIds: [String: Int] = [:]
     @ObservationIgnored private var unverifiedRevision = 0
+    @ObservationIgnored private var unverifiedLoadedWorkspace: String?
 
     private init() {
         credential = KeychainVault.load()
@@ -147,9 +148,12 @@ final class AppModel {
         if credential == nil { credential = KeychainVault.load() }
         if let session = FocusController.shared.session, session.workspace != credential?.workspace { FocusController.shared.end() }
         guard let credential else { return }
-        let savedUnverified = loadUnverifiedReminders(for: credential.workspace)
-        unverifiedReminderIds = savedUnverified
-        persistedUnverifiedReminderIds = Dictionary(uniqueKeysWithValues: savedUnverified.map { ($0, 0) })
+        if unverifiedLoadedWorkspace != credential.workspace {
+            let savedUnverified = loadUnverifiedReminders(for: credential.workspace)
+            unverifiedReminderIds = savedUnverified
+            persistedUnverifiedReminderIds = Dictionary(uniqueKeysWithValues: savedUnverified.map { ($0, 0) })
+            unverifiedLoadedWorkspace = credential.workspace
+        }
         reloadOutbox()
         if snapshot == nil {
             let cache = self.cache, started = epoch
@@ -333,6 +337,7 @@ final class AppModel {
         attachmentProblem = nil
         unverifiedReminderIds = []
         persistedUnverifiedReminderIds = [:]
+        unverifiedLoadedWorkspace = nil
         clearWorkspace()
         await reminders.clear()
         await OutboxCourier.shared.stop()

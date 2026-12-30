@@ -202,11 +202,23 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
             with: concealedName,
             options: .regularExpression
         )
-        let lines = result.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
-            let raw = String(line)
-            return isStandaloneFilenameLine(raw) ? concealedName : raw
+        // 按完整换行边界逐行处理并保留原始换行符（兼容 CRLF / LF / CR；Swift 会把 \r\n 视为单个 Character）。
+        var out = ""
+        var index = result.startIndex
+        while index < result.endIndex {
+            let lineRange = result.lineRange(for: index..<index)
+            let segment = result[lineRange]
+            var contentEnd = segment.endIndex
+            while contentEnd > segment.startIndex {
+                let prev = segment.index(before: contentEnd)
+                if segment[prev].isNewline { contentEnd = prev } else { break }
+            }
+            let body = String(segment[..<contentEnd])
+            let newline = String(segment[contentEnd...])
+            out += (isStandaloneFilenameLine(body) ? concealedName : body) + newline
+            index = lineRange.upperBound
         }
-        return lines.joined(separator: "\n")
+        return out
     }
 
     private static func isStandaloneFilenameLine(_ line: String) -> Bool {

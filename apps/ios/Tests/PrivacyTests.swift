@@ -259,6 +259,8 @@ final class PrivacyTests: XCTestCase {
         XCTAssertFalse(encoded.contains("附加影像.heic"))
 
         XCTAssertEqual(AttachmentRecord.redactAttachmentNames(in: "体检资料.7z", knownNames: []), "私密附件")
+        XCTAssertEqual(AttachmentRecord.redactAttachmentNames(in: "体检资料.7z\r\n复诊时间是下午三点", knownNames: []),
+                       "私密附件\r\n复诊时间是下午三点")
         XCTAssertEqual(AttachmentRecord.redactAttachmentNames(in: "肿瘤检查结果.dcm", knownNames: []), "私密附件")
         XCTAssertEqual(AttachmentRecord.redactAttachmentNames(in: "手术模型.3mf", knownNames: []), "私密附件")
         XCTAssertEqual(AttachmentRecord.redactAttachmentNames(in: "病历扫描@2x.png", knownNames: []), "私密附件")
