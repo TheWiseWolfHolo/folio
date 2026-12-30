@@ -240,13 +240,23 @@ final class PrivacyTests: XCTestCase {
         }
         if var items = json["allItems"] as? [[String: Any]], let idx = items.firstIndex(where: { ($0["visibility"] as? String) == "private" }) {
             items[idx]["title"] = "附件：体检报告.pdf"
-            items[idx]["sourceQuote"] = "附件：体检报告.pdf"
+            items[idx]["sourceQuote"] = "裸文件名.jpg"
             json["allItems"] = items
         }
         snapshot = try JSONDecoder().decode(WorkspaceSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
-        let encoded = String(decoding: try JSONEncoder().encode(snapshot.concealingAttachments()), as: UTF8.self)
+        let extra = try Fixture.item {
+            $0.visibility = .restricted
+            $0.title = "附件：额外病历.pdf"
+            $0.sourceQuote = "附加影像.heic"
+        }
+        let cached = CachedWorkspace(server: try PairingLink.origin("https://folio.example.com"),
+                                     snapshot: snapshot, extraItems: [extra], savedAt: Date())
+        let encoded = String(decoding: try JSONEncoder().encode(cached.concealingAttachments()), as: UTF8.self)
         XCTAssertFalse(encoded.contains("体检报告.pdf"))
         XCTAssertFalse(encoded.contains("肿瘤检查结果.jpg"))
+        XCTAssertFalse(encoded.contains("裸文件名.jpg"))
+        XCTAssertFalse(encoded.contains("额外病历.pdf"))
+        XCTAssertFalse(encoded.contains("附加影像.heic"))
     }
 
     func testLockedAndUnlockedUnpersistedDraftStillConfirmsBeforeClosing() {

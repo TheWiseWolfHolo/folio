@@ -45,8 +45,12 @@ struct CaptureSheet: View {
     }
     private var hints: CaptureHints { CaptureHints(text) }
     private var isEffectivelyPrivate: Bool { isPrivate || hints.isPrivate }
-    private var draftFile: SnapshotFile<CaptureDraft>? { model.credential.map { CaptureDraft.file(workspace: $0.workspace) } }
-    private var draftAttachments: DraftAttachments? { model.credential.map { DraftAttachments(workspace: $0.workspace) } }
+    private var draftFile: SnapshotFile<CaptureDraft>? {
+        (openedAnchor?.workspace ?? model.credential?.workspace).map { CaptureDraft.file(workspace: $0) }
+    }
+    private var draftAttachments: DraftAttachments? {
+        (openedAnchor?.workspace ?? model.credential?.workspace).map { DraftAttachments(workspace: $0) }
+    }
 
     nonisolated static func shouldConfirmClose(hasAttachments: Bool, isLocked: Bool, hasUnpersistedDraft: Bool) -> Bool {
         hasUnpersistedDraft || (!isLocked && hasAttachments)
@@ -304,7 +308,8 @@ struct CaptureSheet: View {
     }
 
     private func unlockDraft(droppingFiles: Bool = false) async {
-        guard await gate.unlock() else { return }
+        pinWorkspace()
+        guard await gate.unlock(), isSameWorkspace else { return }
         if droppingFiles { draftAttachments?.clear() }
         reopen()
         if !isLocked { isTyping = true }

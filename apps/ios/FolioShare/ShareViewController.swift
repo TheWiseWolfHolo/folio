@@ -103,8 +103,10 @@ struct SharedContent: Sendable {
     var imageCount = 0
 
     var body: String {
-        // 纯图片分享时，系统常把图片文件名放进 attributedTitle，避免预填进正文绕过私密占位。
-        let includeTitle = url != nil || text != nil || images.isEmpty
+        // 纯图片分享时（即使附带空白文本），系统常把图片文件名放进 attributedTitle，避免预填进正文绕过私密占位。
+        let hasText = text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasUrl = url?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let includeTitle = hasUrl || hasText || images.isEmpty
         var parts: [String] = []
         for part in [includeTitle ? title : nil, text, url] {
             guard let clean = part?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty,

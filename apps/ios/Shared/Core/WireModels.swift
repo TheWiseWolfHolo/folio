@@ -189,7 +189,7 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
         return copy
     }
 
-    /// 遮蔽已知私密附件名以及系统自动生成的「附件：文件名 / 分享的图片：文件名」占位文本。
+    /// 遮蔽已知私密附件名、系统自动生成的附件占位前缀以及独立文件名行。
     static func redactAttachmentNames(in text: String, knownNames: [String]) -> String {
         var result = text
         let targets = Array(Set(knownNames.filter { !$0.isEmpty && $0 != concealedName }))
@@ -197,8 +197,13 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
         for name in targets {
             result = result.replacingOccurrences(of: name, with: concealedName)
         }
-        return result.replacingOccurrences(
+        result = result.replacingOccurrences(
             of: #"(?m)^(?:\d+\s*个)?(?:附件|分享的图片)：[^\n]+"#,
+            with: concealedName,
+            options: .regularExpression
+        )
+        return result.replacingOccurrences(
+            of: #"(?m)^[ \t]*[^/\r\n]+\.[A-Za-z][A-Za-z0-9]{0,7}[ \t]*$"#,
             with: concealedName,
             options: .regularExpression
         )
@@ -462,6 +467,25 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
     func mergedCaptures() -> [RawCapture] {
         var seen = Set<String>()
         return (allCaptures + rawCaptures).filter { seen.insert($0.id).inserted }
+    }
+
+    /// 遮蔽 `extraItems` 中的私密条目附件文件名，供持久化 `CachedWorkspace` 与 `concealingAttachments()` 共用。
+    func concealing(extraItems: [FolioItem]) -> [FolioItem] {
+        var captureNames: [String: [String]] = [:]
+        var itemNames: [String: [String]] = [:]
+        let parents = Set((mergedItems(extra: extraItems)).filter(\.isPrivate).map(\.id) + mergedCaptures().filter(\.isPrivate).map(\.id))
+        for record in attachments ?? [] {
+            let isPrivate = record.isPrivate || [record.itemId, record.captureId].contains { $0.map(parents.contains) == true }
+            if isPrivate {
+                if let captureId = record.captureId { captureNames[captureId, default: []].append(record.filename) }
+                if let itemId = record.itemId { itemNames[itemId, default: []].append(record.filename) }
+            }
+        }
+        return extraItems.map { item in
+            let names = (itemNames[item.id] ?? []) + (item.sourceCaptureId.flatMap { captureNames[$0] } ?? [])
+            guard item.isPrivate || !names.isEmpty else { return item }
+            return item.concealing(filenames: names)
+        }
     }
 
     /// 私密附件只留编号和类型。写进磁盘的缓存一律用这份，上锁后内存里也换成这份。

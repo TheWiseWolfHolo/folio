@@ -144,6 +144,7 @@ final class AppModel {
         if credential == nil { credential = KeychainVault.load() }
         if let session = FocusController.shared.session, session.workspace != credential?.workspace { FocusController.shared.end() }
         guard let credential else { return }
+        unverifiedReminderIds = loadUnverifiedReminders(for: credential.workspace)
         reloadOutbox()
         if snapshot == nil {
             let cache = self.cache, started = epoch
@@ -386,7 +387,7 @@ final class AppModel {
             // 取快照期间本机又改了东西，这份可能是旧的。改动结束时会再取一次。
             guard changes == before, changesInFlight == 0 else { return }
             let saved = CachedWorkspace(server: credential.server, snapshot: fresh, extraItems: extra, savedAt: Date())
-            unverifiedReminderIds = []
+            clearAllUnverifiedReminders()
             show(saved)
             persist(saved)
             Task { await syncReminders() }
@@ -427,9 +428,8 @@ final class AppModel {
     private func persist(_ fresh: CachedWorkspace) {
         let glance = Glance(fresh.snapshot)
         writeFiles { [cache = self.cache] in
-            // 目录已排除在备份之外，快照里有解密后的私密条目。私密附件的文件名和转写不写进去。
-            let saved = CachedWorkspace(server: fresh.server, snapshot: fresh.snapshot.concealingAttachments(),
-                                        extraItems: fresh.extraItems, savedAt: fresh.savedAt)
+            // 目录已排除在备份之外，快照里有解密后的私密条目。私密附件的文件名、转写与 extraItems 自动占位不写进去。
+            let saved = fresh.concealingAttachments()
             try? cache.save(saved)
             var previous = SharedFiles.glance.load()
             previous?.savedAt = glance.savedAt
@@ -629,7 +629,7 @@ final class AppModel {
         busy.remove(item.id)
         switch result {
         case .success(let saved):
-            unverifiedReminderIds.remove(saved.id)
+            clearReminderUnverified(saved.id)
             replace(saved)
             Haptics.success()
             let moment = WireDate.parse(saved.remindAt).map { ReminderAssurance.moment($0) } ?? preset.label
@@ -826,11 +826,11 @@ final class AppModel {
         busy.remove(item.id)
         switch result {
         case .success(.saved(let saved)):
-            unverifiedReminderIds.remove(saved.id)
+            clearReminderUnverified(saved.id)
             replace(saved)
             return ItemEditReply(item: saved, nextOccurrenceItemId: await editor.next)
         case .success(.superseded(let latest)):
-            unverifiedReminderIds.remove(latest.id)
+            clearReminderUnverified(latest.id)
             replace(latest)
             Haptics.warning()
             say("别处刚把它改成了「\(latest.status.isClosed ? latest.status.label : latest.horizon.label)」，这次没有覆盖", .problem)
@@ -842,7 +842,7 @@ final class AppModel {
                 if ReminderPlan.mayRestore(patch: patch, after: error) {
                     restoreReminder(original.id)
                 } else {
-                    unverifiedReminderIds.insert(original.id)
+                    markReminderUnverified(original.id)
                 }
             }
             fail(error)
@@ -861,7 +861,7 @@ final class AppModel {
         guard let result = await change({ try await api.editItem(id, patch: patch, etag: etag) }) else { throw CancellationError() }
         do {
             let reply = try result.get()
-            unverifiedReminderIds.remove(reply.item.id)
+            clearReminderUnverified(reply.item.id)
             replace(reply.item)
             return reply
         } catch {
@@ -869,7 +869,7 @@ final class AppModel {
                 if ReminderPlan.mayRestore(patch: patch, after: error) {
                     restoreReminder(id)
                 } else {
-                    unverifiedReminderIds.insert(id)
+                    markReminderUnverified(id)
                 }
             }
             throw error
@@ -959,8 +959,10 @@ final class AppModel {
         let started = epoch
         let latest = try await api.item(id)
         guard started == epoch else { throw CancellationError() }
-        unverifiedReminderIds.remove(latest.id)
-        if changesInFlight == 0 { replace(latest) }
+        if changesInFlight == 0 {
+            clearReminderUnverified(latest.id)
+            replace(latest)
+        }
         return latest
     }
 
@@ -1187,6 +1189,37 @@ final class AppModel {
         scheduleRefresh()
         return result
     }
+    private static func unverifiedKey(for workspace: String) -> String {
+        "unverifiedReminders-" + FolioGroup.fingerprint(workspace)
+    }
+
+    private func loadUnverifiedReminders(for workspace: String) -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: Self.unverifiedKey(for: workspace)) ?? [])
+    }
+
+    private func saveUnverifiedReminders() {
+        guard let workspace = credential?.workspace else { return }
+        let key = Self.unverifiedKey(for: workspace)
+        if unverifiedReminderIds.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(Array(unverifiedReminderIds), forKey: key)
+        }
+    }
+
+    private func markReminderUnverified(_ id: String) {
+        unverifiedReminderIds.insert(id)
+        saveUnverifiedReminders()
+    }
+
+    private func clearReminderUnverified(_ id: String) {
+        if unverifiedReminderIds.remove(id) != nil { saveUnverifiedReminders() }
+    }
+
+    private func clearAllUnverifiedReminders() {
+        unverifiedReminderIds = []
+        saveUnverifiedReminders()
+    }
 }
 
 struct CachedWorkspace: Codable, Sendable {
@@ -1194,6 +1227,12 @@ struct CachedWorkspace: Codable, Sendable {
     let snapshot: WorkspaceSnapshot
     let extraItems: [FolioItem]
     let savedAt: Date
+
+    /// 持久化到磁盘前连同 `extraItems` 一起遮蔽私密附件文件名与转写。
+    func concealingAttachments() -> CachedWorkspace {
+        CachedWorkspace(server: server, snapshot: snapshot.concealingAttachments(),
+                        extraItems: snapshot.concealing(extraItems: extraItems), savedAt: savedAt)
+    }
 }
 
 enum PairingFailure: Error {

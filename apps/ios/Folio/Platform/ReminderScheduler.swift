@@ -34,6 +34,8 @@ final class ReminderScheduler {
     @ObservationIgnored private var lastWithdrawal = 0
     /// 同步途中临时排上的那条，万一被旧名单顶掉，照这份补回来。
     @ObservationIgnored private var placements: [String: (entry: ReminderPlan.Entry, zone: String)] = [:]
+    /// 串行化并发的 `place()`，避免两次离线推迟同时读到 59 条而超出 60 条上限。
+    @ObservationIgnored private var placementTail: Task<Void, Never>?
 
     func isScheduled(_ itemId: String, at remindAt: String) -> Bool {
         QueuedReminderAction.isSame(scheduled[itemId], remindAt)
@@ -176,12 +178,24 @@ final class ReminderScheduler {
     }
 
     /// 不等同步，先在本机排上一条，和其他提醒一起算上限。推迟还没送到、或者撤了又没改成时用。
+    /// 并发调用按顺序串行执行，添加结束后再次检查上限，确保任何交错都不会超过 60 条。
     func place(_ entry: ReminderPlan.Entry, zone: String) async {
         guard !isPaused else { return }
         lastWithdrawal += 1
         withdrawals[entry.itemId] = lastWithdrawal
         placements[entry.itemId] = (entry, zone)
         let started = generation, mark = lastWithdrawal
+        let previous = placementTail
+        let task = Task {
+            await previous?.value
+            await self.performPlace(entry, zone: zone, started: started, mark: mark)
+        }
+        placementTail = task
+        await task.value
+    }
+
+    private func performPlace(_ entry: ReminderPlan.Entry, zone: String, started: Int, mark: Int) async {
+        guard !isPaused, started == generation, !isWithdrawn(entry.itemId, since: mark) else { return }
         let pending = await ReminderCenter.pending().filter { $0.workspace == entry.workspace }.compactMap(\.entry)
         guard started == generation, !isWithdrawn(entry.itemId, since: mark) else { return }
         let kept = Set(ReminderPlan.placing(entry, among: pending).map(\.id))
@@ -193,11 +207,12 @@ final class ReminderScheduler {
         }
         guard kept.contains(entry.id) else {
             scheduled[entry.itemId] = nil
-            placements[entry.itemId] = nil
+            if placements[entry.itemId]?.entry.id == entry.id { placements[entry.itemId] = nil }
             return
         }
         guard (try? await ReminderCenter.add(entry, zone: zone)) != nil else {
             scheduled[entry.itemId] = nil
+            if placements[entry.itemId]?.entry.id == entry.id { placements[entry.itemId] = nil }
             return
         }
         guard started == generation, !isWithdrawn(entry.itemId, since: mark) else {
@@ -207,6 +222,20 @@ final class ReminderScheduler {
         }
         scheduled[entry.itemId] = entry.remindAt
         synced = nil
+        // 再核对一次系统待发数量，防止与同步循环最后一次添加交错后超过 60 条。
+        await trimOverflow(workspace: entry.workspace, started: started)
+    }
+
+    private func trimOverflow(workspace: String, started: Int) async {
+        let workspaceEntries = await ReminderCenter.pending().filter { $0.workspace == workspace }.compactMap(\.entry)
+        guard started == generation, workspaceEntries.count > ReminderPlan.limit else { return }
+        let keptIds = Set(workspaceEntries.sorted { ($0.date, $0.itemId) < ($1.date, $1.itemId) }.prefix(ReminderPlan.limit).map(\.id))
+        let overflow = workspaceEntries.filter { !keptIds.contains($0.id) }
+        ReminderCenter.removePending(overflow.map(\.id))
+        for dropped in overflow {
+            scheduled[dropped.itemId] = nil
+            if placements[dropped.itemId]?.entry.id == dropped.id { placements[dropped.itemId] = nil }
+        }
     }
 
     func refreshPermission() async { permission = await ReminderCenter.permission() }
@@ -230,6 +259,9 @@ final class ReminderScheduler {
         running = nil
         old?.cancel()
         await old?.value
+        let pendingPlace = placementTail
+        placementTail = nil
+        await pendingPlace?.value
     }
 
     func resume() { isPaused = false }
