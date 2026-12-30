@@ -1,0 +1,396 @@
+use crate::pairing::{owner, Session};
+use axum::{
+    body::{to_bytes, Body},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Request, State,
+    },
+    http::{header::*, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+    routing::get,
+    Router,
+};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
+use std::{sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::watch};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message as Remote},
+};
+use uuid::Uuid;
+
+pub struct Bridge {
+    pub url: url::Url,
+    _lifetime: watch::Sender<()>,
+}
+struct Context {
+    session: Session,
+    client: Client,
+    host: String,
+    cookie: String,
+    bootstrap: String,
+    closed: watch::Receiver<()>,
+    invalid: Box<dyn Fn() + Send + Sync>,
+}
+
+pub async fn start(
+    session: Session,
+    client: Client,
+    invalid: impl Fn() + Send + Sync + 'static,
+) -> std::io::Result<Bridge> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let bootstrap = format!("/start/{}", Uuid::new_v4());
+    let url = url::Url::parse(&format!("http://{host}{bootstrap}")).unwrap();
+    let cookie = format!("folio_{}={}", listener.local_addr()?.port(), Uuid::new_v4());
+    let (tx, mut rx) = watch::channel(());
+    let ctx = Arc::new(Context {
+        session,
+        client,
+        host,
+        cookie,
+        bootstrap,
+        closed: rx.clone(),
+        invalid: Box::new(invalid),
+    });
+    let router = Router::new()
+        .route("/api/v1/ws", get(socket))
+        .fallback(route)
+        .with_state(ctx);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+    Ok(Bridge { url, _lifetime: tx })
+}
+
+fn local(headers: &HeaderMap, host: &str) -> bool {
+    headers.get_all(HOST).iter().count() == 1
+        && headers[HOST] == host
+        && headers
+            .get_all(ORIGIN)
+            .iter()
+            .all(|v| v == format!("http://{host}").as_str())
+        && headers
+            .get("sec-fetch-site")
+            .is_none_or(|v| v == "same-origin" || v == "none")
+}
+impl Context {
+    fn authorized(&self, h: &HeaderMap) -> bool {
+        self.closed.has_changed().is_ok()
+            && local(h, &self.host)
+            && h.get_all(COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(';'))
+                .any(|s| s.trim() == self.cookie)
+    }
+}
+
+fn asset(path: &str) -> Option<&'static [u8]> {
+    include!(concat!(env!("OUT_DIR"), "/assets.rs"))
+}
+
+async fn route(State(ctx): State<Arc<Context>>, req: Request) -> Response {
+    let path = req.uri().path();
+    if path == ctx.bootstrap && local(req.headers(), &ctx.host) && req.method() == "GET" {
+        let mut r = Redirect::to("/").into_response();
+        r.headers_mut().insert(
+            SET_COOKIE,
+            format!("{}; Path=/; HttpOnly; SameSite=Strict", ctx.cookie)
+                .parse()
+                .unwrap(),
+        );
+        r.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return r;
+    }
+    if !ctx.authorized(req.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if path.starts_with("/api/v1/") {
+        return proxy(ctx, req)
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+    }
+    if req.method() != "GET" {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let name = if path == "/" {
+        "index.html"
+    } else {
+        path.trim_start_matches('/')
+    };
+    let Some(bytes) = asset(name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut r = bytes.into_response();
+    let h = r.headers_mut();
+    h.insert(
+        CONTENT_TYPE,
+        mime_guess::from_path(name)
+            .first_or_octet_stream()
+            .as_ref()
+            .parse()
+            .unwrap(),
+    );
+    h.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(CONTENT_SECURITY_POLICY,format!("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://{}; worker-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",ctx.host).parse().unwrap());
+    r
+}
+
+fn upstream(
+    session: &Session,
+    client: &Client,
+    req: &axum::http::request::Parts,
+) -> reqwest::RequestBuilder {
+    let path = req.uri.path_and_query().unwrap().as_str();
+    let mut builder = client
+        .request(req.method.clone(), format!("{}{path}", session.origin))
+        .bearer_auth(&session.pat);
+    for key in [
+        CONTENT_TYPE,
+        ACCEPT,
+        IF_MATCH,
+        IF_NONE_MATCH,
+        HeaderName::from_static("idempotency-key"),
+        HeaderName::from_static("last-event-id"),
+    ] {
+        if let Some(value) = req.headers.get(&key) {
+            builder = builder.header(key, value)
+        }
+    }
+    if req.uri.path() != "/api/v1/events" {
+        builder = builder.timeout(Duration::from_secs(60))
+    }
+    builder
+}
+
+async fn proxy(ctx: Arc<Context>, req: Request) -> Result<Response, StatusCode> {
+    let (parts, body) = req.into_parts();
+    let bytes = to_bytes(body, 16 * 1024 * 1024)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let remote = upstream(&ctx.session, &ctx.client, &parts)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let status = remote.status();
+    if status.is_redirection() && status != 304 {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let mut response = Response::builder()
+        .status(status)
+        .header(CACHE_CONTROL, "no-store")
+        .header(
+            CONTENT_SECURITY_POLICY,
+            "default-src 'none'; frame-ancestors 'none'; sandbox",
+        )
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff");
+    for key in [CONTENT_TYPE, ETAG, CONTENT_DISPOSITION, RETRY_AFTER] {
+        if let Some(v) = remote.headers().get(&key) {
+            response = response.header(key, v)
+        }
+    }
+    let body = if parts.uri.path() == "/api/v1/auth/status" {
+        let data = remote.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if status == 401
+            || (status.is_success() && !serde_json::from_slice(&data).is_ok_and(|s| owner(&s)))
+        {
+            (ctx.invalid)();
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Body::from(data)
+    } else {
+        let mut stop = ctx.closed.clone();
+        Body::from_stream(remote.bytes_stream().take_until(async move {
+            let _ = stop.changed().await;
+        }))
+    };
+    response.body(body).map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+async fn socket(
+    State(ctx): State<Arc<Context>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !ctx.authorized(&headers) || !headers.contains_key(ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    ws.on_upgrade(move |browser| relay(browser, ctx))
+}
+
+async fn relay(mut browser: WebSocket, ctx: Arc<Context>) {
+    let endpoint = format!("{}/api/v1/ws", ctx.session.origin.replacen("http", "ws", 1));
+    let Ok(mut req) = endpoint.into_client_request() else {
+        return;
+    };
+    let Ok(mut auth) = HeaderValue::from_str(&format!("Bearer {}", ctx.session.pat)) else {
+        return;
+    };
+    auth.set_sensitive(true);
+    req.headers_mut().insert(AUTHORIZATION, auth);
+    let Ok(Ok((mut server, _))) =
+        tokio::time::timeout(Duration::from_secs(15), connect_async(req)).await
+    else {
+        return;
+    };
+    let mut stop = ctx.closed.clone();
+    loop {
+        tokio::select! {
+            _=stop.changed()=>break,
+            m=browser.recv()=>{
+                let out=match m {
+                    Some(Ok(Message::Text(t)))=>Remote::text(t.to_string()),
+                    Some(Ok(Message::Binary(b)))=>Remote::Binary(b),
+                    Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
+                    _=>break
+                };
+                if server.send(out).await.is_err(){break}
+            },
+            m=server.next()=>{
+                let out=match m {
+                    Some(Ok(Remote::Text(t)))=>Message::Text(t.to_string().into()),
+                    Some(Ok(Remote::Binary(b)))=>Message::Binary(b),
+                    Some(Ok(Remote::Ping(_)|Remote::Pong(_)))=>continue,
+                    _=>break
+                };
+                if browser.send(out).await.is_err(){break}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn websocket_requires_origin_and_injects_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let remote = Router::new().route(
+            "/api/v1/ws",
+            get(|h: HeaderMap, ws: WebSocketUpgrade| async move {
+                assert_eq!(h[AUTHORIZATION], "Bearer test-only");
+                assert!(!h.contains_key(COOKIE));
+                ws.on_upgrade(|mut socket| async move {
+                    let message = socket.recv().await.unwrap().unwrap();
+                    socket.send(message).await.unwrap();
+                })
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, remote).await.unwrap() });
+        let c = crate::pairing::client().unwrap();
+        let bridge = start(
+            Session {
+                origin,
+                pat: "test-only".into(),
+            },
+            c.clone(),
+            || {},
+        )
+        .await
+        .unwrap();
+        let r = c.get(bridge.url.clone()).send().await.unwrap();
+        let cookie = r.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let addr = bridge.url.origin().ascii_serialization();
+        let mut req = format!("{}/api/v1/ws", addr.replacen("http", "ws", 1))
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(COOKIE, cookie.parse().unwrap());
+        assert!(connect_async(req.clone()).await.is_err());
+        req.headers_mut().insert(ORIGIN, addr.parse().unwrap());
+        let (mut ws, _) = connect_async(req).await.unwrap();
+        ws.send(Remote::text("folio")).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(4), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg, Remote::text("folio"));
+    }
+
+    #[test]
+    fn exact_host_and_origin() {
+        let host = "127.0.0.1:4545";
+        let mut h = HeaderMap::new();
+        for bad in [
+            "localhost:4545",
+            "127.0.0.1:1234",
+            "127.0.0.1:4545.evil",
+            "example.org",
+        ] {
+            h.insert(HOST, bad.parse().unwrap());
+            assert!(!local(&h, host));
+        }
+        h.insert(HOST, host.parse().unwrap());
+        assert!(local(&h, host));
+        h.insert(ORIGIN, "http://127.0.0.1:4444".parse().unwrap());
+        assert!(!local(&h, host));
+        h.insert(ORIGIN, "http://127.0.0.1:4545".parse().unwrap());
+        assert!(local(&h, host));
+        h.append(HOST, host.parse().unwrap());
+        assert!(!local(&h, host));
+    }
+    #[test]
+    fn only_rust_supplies_credentials() {
+        let s = Session {
+            origin: "https://example.org".into(),
+            pat: "test-only".into(),
+        };
+        let req = Request::builder()
+            .uri("/api/v1/items?q=1")
+            .header(AUTHORIZATION, "spoof")
+            .header(COOKIE, "secret")
+            .header(IF_MATCH, "v1")
+            .body(())
+            .unwrap();
+        let r = upstream(&s, &Client::new(), &req.into_parts().0)
+            .build()
+            .unwrap();
+        assert_eq!(r.headers()[AUTHORIZATION], "Bearer test-only");
+        assert!(!r.headers().contains_key(COOKIE));
+        assert_eq!(r.headers()[IF_MATCH], "v1");
+        assert_eq!(r.url().query(), Some("q=1"));
+    }
+    #[tokio::test]
+    async fn bootstrap_protects_assets_and_api() {
+        let c = crate::pairing::client().unwrap();
+        let b = start(
+            Session {
+                origin: "https://example.invalid".into(),
+                pat: "test-only".into(),
+            },
+            c.clone(),
+            || {},
+        )
+        .await
+        .unwrap();
+        let root = b.url.join("/").unwrap();
+        for u in [root.clone(), b.url.join("/api/v1/items").unwrap()] {
+            assert_eq!(c.get(u).send().await.unwrap().status(), 403);
+        }
+        let r = c.get(b.url.clone()).send().await.unwrap();
+        assert_eq!(r.status(), 303);
+        let cookie = r.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let html = c.get(root).header(COOKIE, cookie).send().await.unwrap();
+        assert_eq!(html.status(), 200);
+        assert!(html.text().await.unwrap().contains("<title>Folio</title>"));
+    }
+}

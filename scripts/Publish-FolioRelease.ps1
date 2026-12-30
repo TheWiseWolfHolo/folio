@@ -251,9 +251,15 @@ with zipfile.ZipFile(path, 'r') as z:
         'entries': len(names),
     }))
 '@
-  $out = & python -c $pyCode $IpaFile 2>&1
-  if ($LASTEXITCODE -ne 0) { throw "IPA 结构核验失败：$out" }
-  return ($out | ConvertFrom-Json)
+  $tmpPy = Join-Path $env:TEMP ("folio-inspect-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".py")
+  try {
+    [System.IO.File]::WriteAllText($tmpPy, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
+    $out = & python $tmpPy $IpaFile 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "IPA 结构核验失败：$out" }
+    return ($out | ConvertFrom-Json)
+  } finally {
+    Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
+  }
 }
 
 $openSsl = Resolve-OpenSsl $OpenSslPath

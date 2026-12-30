@@ -1,0 +1,19 @@
+{
+  "productName": "Folio",
+  "identifier": "dev.holo.folio.desktop",
+  "version": "0.1.0",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self'",
+      "capabilities": [{ "identifier": "capture", "windows": ["quick-capture"], "permissions": [] }]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"]
+  }
+}

@@ -1,0 +1,41 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light dark;
+  --paper: #efebe3f5; --ink: #1a1815; --muted: #635e55; --line: #16161526;
+  --accent: #d84920; --sage: #2b7055; --reverse: #fbf9f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #12110ff5; --ink: #efebe3; --muted: #bcb5a8; --line: #efebe32e;
+    --accent: #f0643c; --sage: #62ba98; --reverse: #12110f;
+  }
+}
+body {
+  margin: 0; height: 100vh; padding: 10px 18px 12px; border-radius: 13px;
+  border: 1px solid var(--line); background: var(--paper); color: var(--ink);
+  display: grid; grid-template-rows: 26px 1fr 40px;
+  font: 13px "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+}
+header, footer { display: flex; align-items: center; gap: 8px; color: var(--muted); user-select: none }
+strong { font: italic 21px Georgia, serif; color: var(--ink); margin-right: 3px }
+strong::after { content: "."; color: var(--accent) }
+output { flex: 1; color: var(--accent); text-align: right }
+textarea {
+  min-height: 0; padding: 8px 0; width: 100%; resize: none; border: none; outline: none;
+  font: 19px/1.45 "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+  color: var(--ink); background: transparent; caret-color: var(--accent);
+}
+textarea::placeholder { color: var(--muted) }
+footer { border-top: 1px solid var(--line); padding-top: 10px }
+button {
+  border: 1px solid var(--line); font: inherit; color: inherit; background: transparent;
+  cursor: pointer; border-radius: 6px; padding: 4px 9px;
+}
+button:focus-visible { outline: 2px solid var(--accent) }
+button:hover { border-color: currentColor }
+button[aria-pressed=true] { border-color: var(--accent); color: var(--ink) }
+button[data-tag="@私密"] { color: var(--sage) }
+button[data-tag="@私密"][aria-pressed=true] { border-color: var(--sage) }
+#dismiss { font-size: 11px; padding: 2px 6px }
+footer span { font-size: 12px; margin-left: auto; margin-right: 4px }
+#save { color: var(--reverse); background: var(--ink); padding: 5px 15px }

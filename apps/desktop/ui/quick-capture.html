@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Folio 快速记录</title>
+  <link rel="stylesheet" href="quick-capture.css">
+  <script src="quick-capture.js" defer></script>
+</head>
+<body>
+  <header><strong>Folio</strong><span>快速记录</span><output role="status"></output><button id="dismiss" aria-label="收起">Esc</button></header>
+  <textarea autofocus aria-label="记录内容" placeholder="记点什么，或按 Win + H 开始听写…" spellcheck="false"></textarea>
+  <footer>
+    <button data-tag="@私密">@私密</button><button data-tag="!今日">!今日</button><button data-tag="!今晚">!今晚</button>
+    <span>Shift + Enter 换行</span><button id="save">记录 ↵</button>
+  </footer>
+</body>
+</html>

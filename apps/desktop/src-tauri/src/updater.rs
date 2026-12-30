@@ -1,0 +1,264 @@
+use crate::pairing::{Result, Session};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use reqwest::{Client, Method};
+use ring::{digest, signature};
+use serde::Deserialize;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const KEY: &str = "REPLACE_WITH_ED25519_SPKI_PUBKEY";
+const CAP: u64 = 256 * 1024 * 1024;
+const INVALID: &str = "更新清单格式或签名无效";
+const DOWNLOAD: &str = "无法下载更新，请检查网络和配对";
+const STORE: &str = "无法保存更新文件";
+const HASH: &str = "安装包大小或 SHA-256 不匹配";
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    schema_version: u32,
+    platform: String,
+    bundle_id: String,
+    version_name: String,
+    build: u64,
+    sha256: String,
+    size_bytes: u64,
+    commit: String,
+    package_path: String,
+    signature_ed25519: String,
+    signature_mldsa65: String,
+}
+
+impl Manifest {
+    fn payload(&self) -> String {
+        format!(
+            "folio-update-v1\nwindows\n{}\n{}\n{}\n{}\n{}",
+            self.version_name,
+            self.build,
+            self.sha256.to_ascii_lowercase(),
+            self.size_bytes,
+            self.commit.to_ascii_lowercase()
+        )
+    }
+    fn verify(&self, key: &str, current: u64) -> Result<bool> {
+        let pattern=regex::Regex::new(r"^/api/v1/updates/windows/packages/folio-windows-v([0-9]+(?:\.[0-9]+)*)-b([1-9][0-9]*)\.(exe|msi|zip)$").unwrap();
+        let groups = pattern.captures(&self.package_path).ok_or(INVALID)?;
+        if self.schema_version != 1
+            || self.platform != "windows"
+            || self.bundle_id != "dev.holo.folio.desktop"
+            || groups[1] != self.version_name
+            || groups[2] != self.build.to_string()
+            || self.commit.len() != 40
+            || self.sha256.len() != 64
+            || !self
+                .commit
+                .bytes()
+                .chain(self.sha256.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+            || !(1..=CAP).contains(&self.size_bytes)
+        {
+            return Err(INVALID);
+        }
+        let decode = |s: &str| STANDARD.decode(s).map_err(|_| INVALID);
+        let spki = decode(key)?;
+        // The publish protocol supplies only the Ed25519 verification key to clients.
+        if spki.len() != 44 || decode(&self.signature_mldsa65)?.len() != 3309 {
+            return Err(INVALID);
+        }
+        signature::UnparsedPublicKey::new(&signature::ED25519, &spki[12..])
+            .verify(self.payload().as_bytes(), &decode(&self.signature_ed25519)?)
+            .map_err(|_| INVALID)?;
+        Ok(self.build > current)
+    }
+
+    async fn download(&self, client: &Client, s: &Session, dir: &Path) -> Result<PathBuf> {
+        let mut response = s
+            .request(client, Method::GET, &self.package_path)
+            .timeout(Duration::from_secs(1800))
+            .send()
+            .await
+            .map_err(|_| DOWNLOAD)?;
+        if response.status() != 200
+            || response
+                .content_length()
+                .is_some_and(|n| n != self.size_bytes)
+        {
+            return Err(DOWNLOAD);
+        }
+        fs::create_dir_all(dir).map_err(|_| STORE)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| STORE)?;
+        let mut stream = Verifier::new(self.size_bytes);
+        while let Some(chunk) = response.chunk().await.map_err(|_| DOWNLOAD)? {
+            stream.push(&chunk)?;
+            tmp.write_all(&chunk).map_err(|_| STORE)?;
+        }
+        stream.finish(&self.sha256)?;
+        tmp.as_file().sync_all().map_err(|_| STORE)?;
+        let path = dir.join(self.package_path.rsplit('/').next().ok_or(INVALID)?);
+        tmp.persist(&path).map_err(|_| STORE)?;
+        Ok(path)
+    }
+}
+
+struct Verifier {
+    remaining: u64,
+    hash: digest::Context,
+}
+impl Verifier {
+    fn new(size: u64) -> Self {
+        Self {
+            remaining: size,
+            hash: digest::Context::new(&digest::SHA256),
+        }
+    }
+    fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.remaining > CAP {
+            return Err(HASH);
+        }
+        self.remaining = self.remaining.checked_sub(bytes.len() as u64).ok_or(HASH)?;
+        self.hash.update(bytes);
+        Ok(())
+    }
+    fn finish(self, expected: &str) -> Result<()> {
+        let actual: String = self
+            .hash
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if self.remaining != 0 || !expected.eq_ignore_ascii_case(&actual) {
+            return Err(HASH);
+        }
+        Ok(())
+    }
+}
+
+pub async fn check(client: &Client, s: &Session, root: &Path) -> Result<Option<PathBuf>> {
+    let mut response = s
+        .request(client, Method::GET, "/api/v1/updates/windows/latest.json")
+        .header("Cache-Control", "no-store")
+        .send()
+        .await
+        .map_err(|_| DOWNLOAD)?;
+    if response.status() == 404 {
+        return Ok(None);
+    }
+    if response.status() != 200 {
+        return Err(DOWNLOAD);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| DOWNLOAD)? {
+        if buf.len() + chunk.len() > 128 * 1024 {
+            return Err(INVALID);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let manifest: Manifest = serde_json::from_slice(&buf).map_err(|_| INVALID)?;
+    if !manifest.verify(KEY, env!("FOLIO_WINDOWS_BUILD").parse().unwrap())? {
+        return Ok(None);
+    }
+    manifest
+        .download(client, s, &root.join("updates"))
+        .await
+        .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn signed() -> (Manifest, String) {
+        let pair = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pair.as_ref()).unwrap();
+        let mut spki = STANDARD.decode(KEY).unwrap();
+        spki[12..].copy_from_slice(pair.public_key().as_ref());
+        let mut m = Manifest {
+            schema_version: 1,
+            platform: "windows".into(),
+            bundle_id: "dev.holo.folio.desktop".into(),
+            version_name: "1.2".into(),
+            build: 3,
+            sha256: "a".repeat(64),
+            commit: "b".repeat(40),
+            size_bytes: 123,
+            package_path: "/api/v1/updates/windows/packages/folio-windows-v1.2-b3.exe".into(),
+            signature_ed25519: String::new(),
+            signature_mldsa65: STANDARD.encode(vec![1u8; 3309]),
+        };
+        m.signature_ed25519 = STANDARD.encode(pair.sign(m.payload().as_bytes()).as_ref());
+        (m, STANDARD.encode(spki))
+    }
+
+    #[test]
+    fn signature_tamper_and_downgrade() {
+        let (m, k) = signed();
+        assert!(m.verify(&k, 2).unwrap());
+        assert!(!m.verify(&k, 3).unwrap());
+        assert!(!m.verify(&k, 4).unwrap());
+        assert!(m.verify(KEY, 2).is_err());
+        for bad in [
+            Manifest {
+                sha256: "d".repeat(64),
+                ..m.clone()
+            },
+            Manifest {
+                size_bytes: 124,
+                ..m.clone()
+            },
+            Manifest {
+                signature_mldsa65: STANDARD.encode(vec![0; 3308]),
+                ..m.clone()
+            },
+            Manifest {
+                bundle_id: "dev.holo.folio".into(),
+                ..m.clone()
+            },
+            Manifest {
+                platform: "ios".into(),
+                ..m.clone()
+            },
+            Manifest {
+                schema_version: 2,
+                ..m.clone()
+            },
+        ] {
+            assert!(bad.verify(&k, 1).is_err())
+        }
+    }
+    #[test]
+    fn only_signed_path() {
+        let (m, k) = signed();
+        for suffix in [
+            "../v1.2-b3.exe",
+            "v1.2-b3.ipa",
+            "v1.2-b4.exe",
+            "v1.2-b3.msi?x",
+            "v1.4-b3.zip",
+            "v1.2-b03.exe",
+        ] {
+            let mut bad = m.clone();
+            bad.package_path = bad.package_path.replace("v1.2-b3.exe", suffix);
+            assert!(bad.verify(&k, 1).is_err())
+        }
+    }
+    #[test]
+    fn bounded_stream() {
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut v = Verifier::new(3);
+        v.push(b"a").unwrap();
+        v.push(b"bc").unwrap();
+        v.finish(expected).unwrap();
+        assert!(Verifier::new(2).push(b"abc").is_err());
+        assert!(Verifier::new(CAP + 1).push(b"a").is_err());
+        let mut v = Verifier::new(3);
+        v.push(b"abd").unwrap();
+        assert!(v.finish(expected).is_err());
+        assert!(Verifier::new(3).finish(expected).is_err());
+    }
+}
