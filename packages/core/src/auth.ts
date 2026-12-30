@@ -422,7 +422,7 @@ export function isOwnerPrincipal(principal: AuthPrincipal): boolean {
 }
 
 export function assertScope(principal: AuthPrincipal, scope: Scope): void {
-  if (isInteractiveOwner(principal)) return;
+  if (isOwnerPrincipal(principal)) return;
   if (!principal.scopes.has(scope)) {
     throw new FolioError({
       message: `Missing required scope: ${scope}`,

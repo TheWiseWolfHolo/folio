@@ -38,7 +38,15 @@ export const SCHEMA_STATEMENTS: string[] = [
     id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
+    icon TEXT NOT NULL DEFAULT 'folder',
+    tone TEXT NOT NULL DEFAULT 'ink',
+    kind TEXT NOT NULL DEFAULT 'area' CHECK (kind IN ('system','area','project','collection')),
+    description TEXT NOT NULL DEFAULT '',
+    is_starter INTEGER NOT NULL DEFAULT 0 CHECK (is_starter IN (0,1)),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1)),
     ai_hidden INTEGER NOT NULL DEFAULT 0 CHECK (ai_hidden IN (0,1)),
+    archived_at TEXT,
+    authored_by TEXT NOT NULL DEFAULT 'system' CHECK (authored_by IN ('system','human','agent')),
     sort_rank TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -262,12 +270,17 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
       params: [k, JSON.stringify(v), now] as Array<string | number | null>,
     })),
     ...LIST_DEFAULT_SLUGS.map((item, i) => ({
-      sql: `INSERT OR IGNORE INTO lists (id, slug, name, ai_hidden, sort_rank, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+      sql: `INSERT OR IGNORE INTO lists (id, slug, name, icon, tone, kind, description, is_starter, pinned, ai_hidden, archived_at, authored_by, sort_rank, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, NULL, 'system', ?10, ?11, ?12)`,
       params: [
         prefixedId('lst'),
         item.slug,
-        item.name,
+        item.zhName,
+        item.icon,
+        item.tone,
+        item.kind,
+        item.description,
+        item.isStarter ? 1 : 0,
         item.aiHidden ? 1 : 0,
         initialRank(i),
         now,
@@ -279,6 +292,62 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
   // Execute all DDL + idempotent seed statements in 1 atomic batch (critical for D1 cold-start speed & reliability)
   await db.batch([
     ...SCHEMA_STATEMENTS.map((sql) => ({ sql })),
-    ...seedStatements,
   ]);
+
+  // Additive schema evolution for existing SQLite / Cloudflare D1 databases
+  const listCols = await db.all<{ name: string }>(`PRAGMA table_info(lists)`);
+  const existingColNames = new Set(listCols.map((c) => c.name));
+  const listAlters: Array<{ sql: string }> = [];
+  if (!existingColNames.has('icon')) {
+    listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN icon TEXT NOT NULL DEFAULT 'folder'` });
+  }
+  if (!existingColNames.has('tone')) {
+    listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN tone TEXT NOT NULL DEFAULT 'ink'` });
+  }
+  if (!existingColNames.has('kind')) {
+    listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN kind TEXT NOT NULL DEFAULT 'area'` });
+  }
+  if (!existingColNames.has('description')) {
+    listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN description TEXT NOT NULL DEFAULT ''` });
+  }
+  if (!existingColNames.has('is_starter')) {
+    listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN is_starter INTEGER NOT NULL DEFAULT 0` });
+  }
+  if (!existingColNames.has('pinned')) {
+    listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0` });
+  }
+  if (!existingColNames.has('archived_at')) {
+    listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN archived_at TEXT` });
+  }
+  if (!existingColNames.has('authored_by')) {
+    listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN authored_by TEXT NOT NULL DEFAULT 'system'` });
+  }
+  if (listAlters.length > 0) {
+    await db.batch(listAlters);
+  }
+
+  // Idempotent starter seed & metadata backfill (only updates untouched legacy starter rows)
+  const backfillStatements: Array<{ sql: string; params: Array<string | number | null> }> =
+    LIST_DEFAULT_SLUGS.map((item) => ({
+      sql: `UPDATE lists
+            SET icon = CASE WHEN icon = 'folder' THEN ?1 ELSE icon END,
+                tone = CASE WHEN tone = 'ink' THEN ?2 ELSE tone END,
+                kind = CASE WHEN kind = 'area' THEN ?3 ELSE kind END,
+                description = CASE WHEN description = '' THEN ?4 ELSE description END,
+                is_starter = CASE WHEN authored_by = 'system' THEN ?5 ELSE is_starter END,
+                name = CASE WHEN name = ?6 THEN ?7 ELSE name END
+            WHERE slug = ?8`,
+      params: [
+        item.icon,
+        item.tone,
+        item.kind,
+        item.description,
+        item.isStarter ? 1 : 0,
+        item.name,
+        item.zhName,
+        item.slug,
+      ] as Array<string | number | null>,
+    }));
+
+  await db.batch([...seedStatements, ...backfillStatements]);
 }

@@ -9,11 +9,52 @@ export type CaptureKind = 'text' | 'voice' | 'link' | 'image' | 'file' | 'clip';
 export type TriageState = 'raw' | 'proposed' | 'triaged' | 'parked';
 export type WriteMode = 'direct_safe' | 'propose_only' | 'read_only';
 
+export type ListKind = 'system' | 'area' | 'project' | 'collection';
+export type ListTone = 'ink' | 'vermilion' | 'sage' | 'amber' | 'cobalt' | 'plum';
+export type ListIcon =
+  | 'inbox'
+  | 'compass'
+  | 'rocket'
+  | 'sparkles'
+  | 'wrench'
+  | 'book-open'
+  | 'lightbulb'
+  | 'users'
+  | 'heart'
+  | 'lock'
+  | 'folder'
+  | 'layers'
+  | 'code'
+  | 'terminal'
+  | 'flame'
+  | 'bookmark'
+  | 'film'
+  | 'music'
+  | 'shopping-bag'
+  | 'plane'
+  | 'wallet'
+  | 'graduation-cap'
+  | 'briefcase'
+  | 'home'
+  | 'star'
+  | 'globe'
+  | 'calendar'
+  | 'cpu';
+
 export interface ListBucket {
   id: string;
   slug: string;
   name: string;
+  icon: ListIcon;
+  tone: ListTone;
+  kind: ListKind;
+  description: string;
+  isStarter: boolean;
+  pinned: boolean;
   aiHidden: boolean;
+  archivedAt: string | null;
+  authoredBy: 'system' | 'human' | 'agent';
+  itemCount?: number;
 }
 
 export interface MicroStep {

@@ -184,6 +184,49 @@ export const api = {
       { method: 'PATCH', body: JSON.stringify(patch) }
     ),
 
+  listLists: (includeArchived = false) =>
+    apiFetch<{ ok: boolean; lists: import('./types').ListBucket[] }>(
+      `/api/v1/lists${includeArchived ? '?includeArchived=1' : ''}`
+    ),
+
+  createList: (body: {
+    name: string;
+    slug?: string;
+    icon?: import('./types').ListIcon;
+    tone?: import('./types').ListTone;
+    kind?: import('./types').ListKind;
+    description?: string;
+    pinned?: boolean;
+    aiHidden?: boolean;
+  }) =>
+    apiFetch<{ ok: boolean; list: import('./types').ListBucket; runId: string }>('/api/v1/lists', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateList: (
+    slug: string,
+    patch: {
+      name?: string;
+      icon?: import('./types').ListIcon;
+      tone?: import('./types').ListTone;
+      kind?: import('./types').ListKind;
+      description?: string;
+      pinned?: boolean;
+      archived?: boolean;
+    }
+  ) =>
+    apiFetch<{ ok: boolean; list: import('./types').ListBucket; runId: string }>(
+      `/api/v1/lists/${encodeURIComponent(slug)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) }
+    ),
+
+  mergeList: (sourceSlug: string, targetSlug: string, archiveSource = true) =>
+    apiFetch<{ ok: boolean; sourceSlug: string; targetSlug: string; movedCount: number; archivedSource: boolean; runId: string }>(
+      `/api/v1/lists/${encodeURIComponent(sourceSlug)}/merge`,
+      { method: 'POST', body: JSON.stringify({ targetSlug, archiveSource }) }
+    ),
+
   approveProposal: (id: string) =>
     apiFetch<{ ok: boolean; proposal: ChangeProposal }>(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {
       method: 'POST',

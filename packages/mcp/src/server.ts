@@ -9,9 +9,13 @@ import {
   isInteractiveOwner,
   ITEM_KINDS,
   ITEM_STATUSES,
+  LIST_ICONS,
+  LIST_KINDS,
+  LIST_TONES,
   STANCES,
   type AuthPrincipal,
   type FolioItem,
+  type ListBucket,
   type RawCapture,
   type Scope,
 } from '@folio/core';
@@ -134,18 +138,38 @@ function formatError(err: unknown) {
 
 export const FOLIO_SKILL_MARKDOWN = `---
 name: folio-triage
-description: ADHD-safe, zero-loss voice capture and task triage workflow for Folio. Always call get_context_snapshot before organizing, never alter raw_captures, never invent hard deadlines, and attach a concrete 2-minute firstStep for large tasks.
+description: ADHD-safe, zero-loss voice capture, living taxonomy management, and task triage workflow for Folio. Always call get_context_snapshot before organizing, reuse or evolve groups thoughtfully with manage_lists, never alter raw_captures, never invent hard deadlines, and attach a concrete 2-minute firstStep for large tasks.
 ---
 
-# Folio ADHD Triage & Zero-Loss Protocol
+# Folio ADHD Triage, Living Taxonomy & Zero-Loss Protocol
 
-1. **Read context first**: Call \`get_context_snapshot\` before triaging so you reuse existing \`lists\` and \`knownTags\` and respect \`todayCapacityLimit\`.
-2. **Original captures are sacred**: Raw voice/text dumps in \`raw_captures\` are physically immutable. Never claim to edit them; derive structured items via \`triage_capture\` with \`sourceQuote\` pointing back to the verbatim words.
-3. **Zero-drop multi-type split**: Separate genuine \`task\` items from \`idea\`, \`reference\`, and \`waiting_for\`. Put half-baked thoughts or saved links in \`horizon: "vault"\` or \`"someday"\` so hoarding never clutters Today.
-4. **Soft horizons by default**: Never invent a \`hardDeadlineAt\` unless the user explicitly stated a real external cutoff (bill, flight, rent, appointment). Default to \`today\`, \`evening\`, \`soon\`, \`someday\`, or \`vault\`.
-5. **Beat initiation paralysis**: Attach a concrete, tiny 2-minute \`firstStep\` (e.g. "Open wrangler.toml and check bucket name") plus \`energyLevel\` and rough \`effortMin\`.
-6. **Propose on high-impact edits**: Rewriting human-authored titles/notes, setting hard deadlines, or reorganizing in bulk should use \`propose_changes\` (and pass fresh \`ifMatchEtag\`). Always cite \`runId\` so the owner can roll back cleanly in one click.
+1. **Read context first**: Call \`get_context_snapshot\` before triaging so you inspect active \`lists\` (each with \`icon\`, \`tone\`, \`kind\`, \`description\`, \`isStarter\`, and \`itemCount\`), \`knownTags\`, and \`todayCapacityLimit\`.
+2. **Treat starter groups as light hints, not cages**: Built-in starter groups (\`isStarter: true\`) exist only as gentle visual cues. When an existing group's \`description\` fits, reuse it. When the user asks or a clear recurring theme/project/collection emerges, proactively create, rename, re-icon, describe, merge, or archive groups with \`manage_lists\` (requires \`lists:manage\`).
+   - Use \`kind: "area"\` for ongoing life/work domains, \`kind: "project"\` for concrete finite missions, and \`kind: "collection"\` for hoarded reading/inspiration/wishlists.
+   - Always pick a fitting optical \`icon\` and quiet \`tone\`, plus a crisp 1-line \`description\` so both the human and other Agents route consistently.
+   - Keep the taxonomy lean: avoid spawning one-off groups for single trivial chores; merge or archive unused starter groups when asked.
+3. **Original captures are sacred**: Raw voice/text dumps in \`raw_captures\` are physically immutable. Never claim to edit them; derive structured items via \`triage_capture\` with \`sourceQuote\` pointing back to the verbatim words.
+4. **Zero-drop multi-type split**: Separate genuine \`task\` items from \`idea\`, \`reference\`, and \`waiting_for\`. Put half-baked thoughts or saved links in \`horizon: "vault"\` or \`"someday"\` so hoarding never clutters Today.
+5. **Soft horizons by default**: Never invent a \`hardDeadlineAt\` unless the user explicitly stated a real external cutoff (bill, flight, rent, appointment). Default to \`today\`, \`evening\`, \`soon\`, \`someday\`, or \`vault\`.
+6. **Beat initiation paralysis**: Attach a concrete, tiny 2-minute \`firstStep\` (e.g. "Open wrangler.toml and check bucket name") plus \`energyLevel\` and rough \`effortMin\`.
+7. **Batch cleanly & stay reversible**: Use \`organize_tasks\` \`updates\` array to reclassify multiple items under one shared \`runId\`, and cite \`runId\` so the owner can roll back cleanly in one click. Private (\`ai_hidden\`) partitions are strictly off-limits to Agents.
 `;
+
+function formatListForAgent(l: ListBucket) {
+  return {
+    slug: l.slug,
+    name: l.name,
+    icon: l.icon,
+    tone: l.tone,
+    kind: l.kind,
+    description: l.description,
+    isStarter: l.isStarter,
+    pinned: l.pinned,
+    authoredBy: l.authoredBy,
+    itemCount: l.itemCount ?? 0,
+    ...(l.archivedAt ? { archivedAt: l.archivedAt } : {}),
+  };
+}
 
 /**
  * Builds a scoped, stateless-ready 12-tool Folio MCP Server instance.
@@ -262,7 +286,9 @@ export function createFolioMcpServer(engine: FolioEngine, principal: AuthPrincip
             rev: snap.rev,
             todayCapacityLimit: snap.settings.todayCapacityLimit,
             focusMode: snap.settings.focusMode,
-            lists: snap.lists.map((l) => ({ slug: l.slug, name: l.name })),
+            lists: snap.lists.map(formatListForAgent),
+            availableListIcons: [...LIST_ICONS],
+            availableListTones: [...LIST_TONES],
             knownTags: snap.knownTags,
             rawCaptures: snap.rawCaptures.map(wrapUntrustedCapture),
             todayItems: snap.todayItems.map(wrapUntrustedItem),
@@ -527,29 +553,97 @@ export function createFolioMcpServer(engine: FolioEngine, principal: AuthPrincip
     );
   }
 
-  // 8. organize_tasks (ETag-protected state/list/horizon updates; high-risk edits auto-route to Proposal!)
+  // 8. organize_tasks (ETag-protected single OR batch state/list/horizon updates; high-risk edits auto-route to Proposal!)
   if (hasAnyScope(principal, ['tasks:organize', 'tasks:complete'])) {
+    const organizeEntrySchema = z.object({
+      itemId: z.string().min(1),
+      ifMatchEtag: z.string().min(1),
+      status: z.enum(ITEM_STATUSES).optional(),
+      horizon: z.enum(HORIZONS).optional(),
+      listSlug: z.string().optional(),
+      kind: z.enum(ITEM_KINDS).optional(),
+      title: z.string().optional(),
+      hardDeadlineAt: z.string().nullable().optional(),
+      aiTags: z.array(z.string()).optional(),
+      wontDoReason: z.string().nullable().optional(),
+    });
+
     server.registerTool(
       'organize_tasks',
       {
-        title: 'Organize or Complete Tasks (ETag Protected)',
+        title: 'Organize or Complete Tasks (Single or Batch, ETag Protected)',
         description:
-          'Move items between horizons/lists or mark done/open. Requires fresh ifMatchEtag from get_item_detail. Rewriting human-authored title/body or hardDeadlineAt automatically routes to a human-review Proposal.',
+          'Move one or up to 30 items between groups/horizons or mark done/open under one reversible runId. Pass either single-item fields (itemId + ifMatchEtag) or `updates` array. Rewriting human-authored title/body or hardDeadlineAt automatically routes to a human-review Proposal.',
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         inputSchema: {
-          itemId: z.string().min(1),
-          ifMatchEtag: z.string().min(1),
+          itemId: z.string().min(1).optional(),
+          ifMatchEtag: z.string().min(1).optional(),
           status: z.enum(ITEM_STATUSES).optional(),
           horizon: z.enum(HORIZONS).optional(),
           listSlug: z.string().optional(),
+          kind: z.enum(ITEM_KINDS).optional(),
           title: z.string().optional(),
           hardDeadlineAt: z.string().nullable().optional(),
+          aiTags: z.array(z.string()).optional(),
           wontDoReason: z.string().nullable().optional(),
+          updates: z.array(organizeEntrySchema).min(1).max(30).optional().describe('Batch mode: up to 30 items reorganized under one shared runId'),
           reason: z.string().optional(),
         },
       },
       async (args) => {
         try {
+          if (args.updates && args.updates.length > 0) {
+            let sharedRunId: string | undefined;
+            const results: Array<Record<string, unknown>> = [];
+            for (const u of args.updates) {
+              const res = await engine.updateItem(principal, u.itemId, {
+                ...u,
+                runId: sharedRunId,
+                reason: args.reason,
+              });
+              if (res.mode === 'proposed') {
+                sharedRunId = sharedRunId ?? res.proposal.runId;
+                results.push({
+                  itemId: u.itemId,
+                  mode: 'proposed',
+                  proposalId: res.proposal.id,
+                  serverDiffSummary: res.proposal.serverDiffSummary,
+                });
+              } else {
+                sharedRunId = sharedRunId ?? res.runId;
+                results.push({
+                  itemId: res.item.id,
+                  mode: 'applied',
+                  status: res.item.status,
+                  horizon: res.item.horizon,
+                  listSlug: res.item.listSlug,
+                  etag: res.item.etag,
+                });
+              }
+            }
+            return jsonToolResult({
+              ok: true,
+              runId: sharedRunId,
+              count: results.length,
+              results,
+            });
+          }
+
+          if (!args.itemId || !args.ifMatchEtag) {
+            return jsonToolResult(
+              {
+                ok: false,
+                error: {
+                  code: 2,
+                  type: 'validation_error',
+                  message: 'Provide either (itemId + ifMatchEtag) or `updates` array.',
+                  recoverable: true,
+                },
+              },
+              true
+            );
+          }
+
           const res = await engine.updateItem(principal, args.itemId, args);
           if (res.mode === 'proposed') {
             return jsonToolResult({
@@ -572,6 +666,103 @@ export function createFolioMcpServer(engine: FolioEngine, principal: AuthPrincip
               etag: res.item.etag,
             },
           });
+        } catch (err) {
+          return formatError(err);
+        }
+      }
+    );
+  }
+
+  // 8b. manage_lists (Living Taxonomy: create, rename, re-icon, describe, archive, restore, or merge groups)
+  if (hasAllScopes(principal, ['lists:manage'])) {
+    server.registerTool(
+      'manage_lists',
+      {
+        title: 'Manage Semantic Groups (Create, Update, Archive, Restore, Merge)',
+        description:
+          'Actively evolve Folio groups when requested or when clear themes/projects/collections emerge. Supports list/create/update/archive/restore/merge with optical icon, quiet tone, kind (area/project/collection), and 1-line routing description. Private/system anchors remain protected.',
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+        inputSchema: {
+          action: z.enum(['list', 'create', 'update', 'archive', 'restore', 'merge']),
+          slug: z.string().min(1).max(64).optional().describe('Group slug (for create optional; required for update/archive/restore/merge as sourceSlug)'),
+          targetSlug: z.string().min(1).max(64).optional().describe('Destination group slug for action="merge"'),
+          name: z.string().min(1).max(80).optional().describe('Display name, e.g. "日常运维" or "播客灵感"'),
+          icon: z.enum(LIST_ICONS).optional().describe('Optical icon token'),
+          tone: z.enum(LIST_TONES).optional().describe('Quiet mineral accent: ink | vermilion | sage | amber | cobalt | plum'),
+          kind: z.enum(LIST_KINDS).optional().describe('area | project | collection'),
+          description: z.string().max(240).optional().describe('Short 1-line hint & auto-routing rule for humans and Agents'),
+          pinned: z.boolean().optional(),
+          archiveSource: z.boolean().optional().describe('For merge: archive source group after moving items (default true)'),
+          includeArchived: z.boolean().optional().describe('For list: include archived groups'),
+          reason: z.string().max(500).optional(),
+        },
+      },
+      async (args) => {
+        try {
+          if (args.action === 'list') {
+            const lists = await engine.listLists(principal, { includeArchived: Boolean(args.includeArchived) });
+            return jsonToolResult({
+              ok: true,
+              count: lists.length,
+              lists: lists.map(formatListForAgent),
+              availableIcons: [...LIST_ICONS],
+              availableTones: [...LIST_TONES],
+            });
+          }
+          if (args.action === 'create') {
+            if (!args.name) {
+              return jsonToolResult(
+                { ok: false, error: { code: 2, type: 'validation_error', message: '`name` is required for action="create".' } },
+                true
+              );
+            }
+            const res = await engine.createList(principal, {
+              slug: args.slug,
+              name: args.name,
+              icon: args.icon,
+              tone: args.tone,
+              kind: args.kind,
+              description: args.description,
+              pinned: args.pinned,
+              reason: args.reason,
+            });
+            return jsonToolResult({ ok: true, runId: res.runId, list: formatListForAgent(res.list) });
+          }
+          if (args.action === 'update' || args.action === 'archive' || args.action === 'restore') {
+            if (!args.slug) {
+              return jsonToolResult(
+                { ok: false, error: { code: 2, type: 'validation_error', message: '`slug` is required.' } },
+                true
+              );
+            }
+            const res = await engine.updateList(principal, args.slug, {
+              name: args.name,
+              icon: args.icon,
+              tone: args.tone,
+              kind: args.kind,
+              description: args.description,
+              pinned: args.pinned,
+              archived: args.action === 'archive' ? true : args.action === 'restore' ? false : undefined,
+              reason: args.reason,
+            });
+            return jsonToolResult({ ok: true, runId: res.runId, list: formatListForAgent(res.list) });
+          }
+          if (args.action === 'merge') {
+            if (!args.slug || !args.targetSlug) {
+              return jsonToolResult(
+                { ok: false, error: { code: 2, type: 'validation_error', message: '`slug` (source) and `targetSlug` are required for merge.' } },
+                true
+              );
+            }
+            const res = await engine.mergeList(principal, {
+              sourceSlug: args.slug,
+              targetSlug: args.targetSlug,
+              archiveSource: args.archiveSource,
+              reason: args.reason,
+            });
+            return jsonToolResult({ ok: true, ...res });
+          }
+          return jsonToolResult({ ok: false, error: { code: 2, type: 'validation_error', message: 'Unsupported action.' } }, true);
         } catch (err) {
           return formatError(err);
         }

@@ -476,7 +476,8 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     const principal = await resolvePrincipal(c);
     const snap = await engine.getContextSnapshot(principal!);
     const isOwner = isOwnerPrincipal(principal!);
-    const [allItems, allCaptures, runs] = await Promise.all([
+    const [allLists, allItems, allCaptures, runs] = await Promise.all([
+      isOwner ? engine.listLists(principal!, { includeArchived: true }) : Promise.resolve(snap.lists),
       engine.queryItems(principal!, { limit: 200, includeChildren: true }),
       isOwner || principal!.scopes.has('capture:read')
         ? engine.listCaptures(principal!, { limit: 100 })
@@ -488,6 +489,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     return c.json({
       ok: true,
       ...snap,
+      lists: allLists,
       allItems,
       allCaptures,
       runs,
@@ -632,15 +634,30 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
 
   app.get('/api/v1/lists', async (c) => {
     const principal = await resolvePrincipal(c);
-    const lists = await engine.listLists(principal!);
+    const includeArchived = c.req.query('includeArchived') === '1' || c.req.query('includeArchived') === 'true';
+    const lists = await engine.listLists(principal!, { includeArchived });
     return c.json({ ok: true, lists });
   });
 
   app.post('/api/v1/lists', async (c) => {
     const principal = await resolvePrincipal(c);
     const body = await c.req.json();
-    const list = await engine.createList(principal!, body);
-    return c.json({ ok: true, list }, 201);
+    const res = await engine.createList(principal!, body);
+    return c.json({ ok: true, list: res.list, runId: res.runId }, 201);
+  });
+
+  app.patch('/api/v1/lists/:slug', async (c) => {
+    const principal = await resolvePrincipal(c);
+    const body = await c.req.json();
+    const res = await engine.updateList(principal!, c.req.param('slug'), body);
+    return c.json({ ok: true, list: res.list, runId: res.runId });
+  });
+
+  app.post('/api/v1/lists/:slug/merge', async (c) => {
+    const principal = await resolvePrincipal(c);
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const res = await engine.mergeList(principal!, { ...body, sourceSlug: c.req.param('slug') });
+    return c.json({ ok: true, ...res });
   });
 
   app.get('/api/v1/proposals', async (c) => {

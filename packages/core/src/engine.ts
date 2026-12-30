@@ -34,9 +34,11 @@ import {
   CreateListInputSchema,
   CreateProposalInputSchema,
   FolioError,
+  MergeListInputSchema,
   ToggleStepInputSchema,
   TriageCaptureInputSchema,
   UpdateItemInputSchema,
+  UpdateListInputSchema,
   UpdateSettingsInputSchema,
   type AgentAnnotation,
   type AgentRunSummary,
@@ -50,6 +52,9 @@ import {
   type ItemKind,
   type ItemStatus,
   type ListBucket,
+  type ListIcon,
+  type ListKind,
+  type ListTone,
   type MicroStep,
   type ProposalOperation,
   type RawCapture,
@@ -192,7 +197,15 @@ interface ListRow {
   id: string;
   slug: string;
   name: string;
+  icon: string;
+  tone: string;
+  kind: string;
+  description: string;
+  is_starter: number;
+  pinned: number;
   ai_hidden: number;
+  archived_at: string | null;
+  authored_by: string;
   sort_rank: string;
   created_at: string;
   updated_at: string;
@@ -626,67 +639,455 @@ export class FolioEngine {
     return after;
   }
 
-  async listLists(principal: AuthPrincipal): Promise<ListBucket[]> {
+  private hydrateList(r: ListRow, itemCount?: number): ListBucket {
+    return {
+      id: r.id,
+      slug: r.slug,
+      name: r.name,
+      icon: (r.icon || 'folder') as ListIcon,
+      tone: (r.tone || 'ink') as ListTone,
+      kind: (r.kind || 'area') as ListKind,
+      description: r.description ?? '',
+      isStarter: r.is_starter === 1,
+      pinned: r.pinned === 1,
+      aiHidden: r.ai_hidden === 1,
+      archivedAt: r.archived_at ?? null,
+      authoredBy: (r.authored_by === 'human' || r.authored_by === 'agent' ? r.authored_by : 'system'),
+      sortRank: r.sort_rank,
+      ...(itemCount !== undefined ? { itemCount } : {}),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  private async assertCanManageLists(principal: AuthPrincipal): Promise<void> {
+    if (isOwnerPrincipal(principal)) return;
+    assertScope(principal, 'lists:manage');
+    if (principal.writeMode === 'read_only') {
+      throw new FolioError({
+        message: 'Read-only tokens cannot modify lists.',
+        type: 'read_only_token',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+    this.assertNotProposeOnly(principal, 'lists:manage');
+    if (principal.allowedLists.size > 0) {
+      throw new FolioError({
+        message: 'Tokens restricted to specific lists cannot manage workspace-wide groups.',
+        type: 'list_scope_restricted',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+    await enforceAgentWriteGuard(this.db, principal, 1);
+  }
+
+  async listLists(
+    principal: AuthPrincipal,
+    opts: { includeArchived?: boolean; includeCounts?: boolean } = {}
+  ): Promise<ListBucket[]> {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read']);
-    const rows = await this.db.all<ListRow>(`SELECT * FROM lists ORDER BY sort_rank ASC`);
+    const isOwner = isOwnerPrincipal(principal);
+    const rows = await this.db.all<ListRow>(
+      `SELECT * FROM lists
+       ORDER BY
+         CASE WHEN slug = 'inbox' THEN 0 WHEN ai_hidden = 1 THEN 2 ELSE 1 END ASC,
+         pinned DESC,
+         sort_rank ASC`
+    );
+
+    const includeArchived = Boolean(opts.includeArchived);
+    const includeCounts = opts.includeCounts !== false;
+    const countMap = new Map<string, number>();
+
+    if (includeCounts) {
+      const countSql = isOwner
+        ? `SELECT list_slug, COUNT(*) AS cnt FROM items WHERE status NOT IN ('done','wont_do','archived') GROUP BY list_slug`
+        : `SELECT list_slug, COUNT(*) AS cnt FROM items WHERE visibility = 'standard' AND status NOT IN ('done','wont_do','archived') GROUP BY list_slug`;
+      const countRows = await this.db.all<{ list_slug: string; cnt: number }>(countSql);
+      for (const c of countRows) {
+        countMap.set(c.list_slug, Number(c.cnt));
+      }
+    }
+
     return rows
       .filter((r) => {
-        if (isOwnerPrincipal(principal)) return true;
+        if (!includeArchived && r.archived_at) return false;
+        if (isOwner) return true;
         if (r.ai_hidden === 1) return false;
         if (principal.allowedLists.size > 0 && !principal.allowedLists.has(r.slug)) return false;
         return true;
       })
-      .map((r) => ({
-        id: r.id,
-        slug: r.slug,
-        name: r.name,
-        aiHidden: r.ai_hidden === 1,
-        sortRank: r.sort_rank,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-      }));
+      .map((r) => this.hydrateList(r, includeCounts ? countMap.get(r.slug) ?? 0 : undefined));
   }
 
   async createList(
     principal: AuthPrincipal,
     rawInput: unknown
-  ): Promise<ListBucket> {
-    assertHumanOnly(principal, 'settings:admin');
+  ): Promise<{ list: ListBucket; runId: string }> {
+    const isOwner = isOwnerPrincipal(principal);
+    await this.assertCanManageLists(principal);
     const input = CreateListInputSchema.parse(rawInput);
-    const cleanSlug = input.slug
-      .trim()
+
+    if (!isOwner && input.aiHidden) {
+      throw new FolioError({
+        message: 'Only the human owner can create private AI-hidden groups.',
+        type: 'private_vault_restricted',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+    if (!isOwner && input.kind === 'system') {
+      throw new FolioError({
+        message: 'Agent tokens cannot create system-anchored groups.',
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+
+    const rawSlugSource = input.slug?.trim() || input.name.trim();
+    const asciiSlug = rawSlugSource
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    if (!cleanSlug) {
-      throw new FolioError({ message: 'List slug is required', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    const cleanSlug =
+      asciiSlug ||
+      `grp-${prefixedId('g').slice(-8).toLowerCase()}`;
+
+    if (cleanSlug === 'private' || cleanSlug === 'inbox') {
+      throw new FolioError({
+        message: `Slug '${cleanSlug}' is reserved for a system group.`,
+        type: 'conflict',
+        httpStatus: 409,
+        exitCode: 5,
+      });
     }
+
+    const existing = await this.db.get<ListRow>(`SELECT * FROM lists WHERE slug = ?1`, [cleanSlug]);
+    if (existing) {
+      if (!isOwner && existing.ai_hidden === 1) {
+        throw new FolioError({
+          message: `Group '${cleanSlug}' is unavailable.`,
+          type: 'conflict',
+          httpStatus: 409,
+          exitCode: 5,
+        });
+      }
+      throw new FolioError({
+        message: existing.archived_at
+          ? `Group '${cleanSlug}' already exists in archive; restore it with update instead.`
+          : `Group '${cleanSlug}' already exists.`,
+        type: 'conflict',
+        httpStatus: 409,
+        exitCode: 5,
+        suggestions: existing.archived_at
+          ? [`Call manage_lists(action: "restore", slug: "${cleanSlug}") to unarchive it.`]
+          : [`Reuse existing slug '${cleanSlug}' or pick another slug.`],
+      });
+    }
+
+    const runId = input.runId ?? prefixedId('run');
+    await this.assertRunIdOwnership(principal, runId);
+
     const last = await this.db.get<{ sort_rank: string }>(`SELECT sort_rank FROM lists ORDER BY sort_rank DESC LIMIT 1`);
     const now = new Date().toISOString();
     const id = prefixedId('lst');
     const rank = rankAfter(last?.sort_rank);
+    const icon: ListIcon = input.icon ?? (input.aiHidden ? 'lock' : input.kind === 'project' ? 'rocket' : input.kind === 'collection' ? 'bookmark' : 'folder');
+    const tone: ListTone = input.tone ?? (input.aiHidden ? 'sage' : 'ink');
+    const kind: ListKind = input.kind ?? 'area';
+    const description = (input.description ?? '').trim();
+    const pinned = Boolean(input.pinned);
+    const authoredBy: 'human' | 'agent' = isOwner ? 'human' : 'agent';
+
     await this.db.run(
-      `INSERT INTO lists (id, slug, name, ai_hidden, sort_rank, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-      [id, cleanSlug, input.name.trim(), input.aiHidden ? 1 : 0, rank, now, now]
+      `INSERT INTO lists (id, slug, name, icon, tone, kind, description, is_starter, pinned, ai_hidden, archived_at, authored_by, sort_rank, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, NULL, ?10, ?11, ?12, ?13)`,
+      [id, cleanSlug, input.name.trim(), icon, tone, kind, description, pinned ? 1 : 0, input.aiHidden ? 1 : 0, authoredBy, rank, now, now]
     );
     await this.recordAuditAndBumpRev({
       principal,
+      runId,
       entityType: 'list',
       entityId: id,
       op: 'list.create',
       before: null,
-      after: { slug: input.aiHidden ? '[private]' : cleanSlug, name: input.aiHidden ? '[private]' : input.name.trim(), aiHidden: Boolean(input.aiHidden) },
-      summary: input.aiHidden ? 'Created private list' : `Created list ${cleanSlug}`,
+      after: {
+        slug: input.aiHidden ? '[private]' : cleanSlug,
+        name: input.aiHidden ? '[private]' : input.name.trim(),
+        icon,
+        tone,
+        kind,
+        description: input.aiHidden ? '[private]' : description,
+        pinned,
+        aiHidden: Boolean(input.aiHidden),
+      },
+      reason: input.reason ?? null,
+      summary: input.aiHidden ? 'Created private group' : `Created group ${input.name.trim()} (${cleanSlug})`,
     });
-    return {
+    const created: ListBucket = {
       id,
       slug: cleanSlug,
       name: input.name.trim(),
+      icon,
+      tone,
+      kind,
+      description,
+      isStarter: false,
+      pinned,
       aiHidden: Boolean(input.aiHidden),
+      archivedAt: null,
+      authoredBy,
       sortRank: rank,
+      itemCount: 0,
       createdAt: now,
       updatedAt: now,
+    };
+    return { list: created, runId };
+  }
+
+  async updateList(
+    principal: AuthPrincipal,
+    slugOrId: string,
+    rawInput: unknown,
+    opts?: { skipQuotaGuard?: boolean }
+  ): Promise<{ list: ListBucket; runId: string }> {
+    const isOwner = isOwnerPrincipal(principal);
+    if (!opts?.skipQuotaGuard) {
+      await this.assertCanManageLists(principal);
+    } else if (!isOwner) {
+      assertScope(principal, 'lists:manage');
+      this.assertNotProposeOnly(principal, 'lists:manage');
+    }
+    const input = UpdateListInputSchema.parse(rawInput);
+
+    const row = await this.db.get<ListRow>(
+      `SELECT * FROM lists WHERE slug = ?1 OR id = ?1 LIMIT 1`,
+      [slugOrId.trim()]
+    );
+    if (!row || (!isOwner && row.ai_hidden === 1)) {
+      throw new FolioError({
+        message: `Group '${slugOrId}' not found.`,
+        type: 'not_found',
+        httpStatus: 404,
+        exitCode: 3,
+      });
+    }
+
+    const isSystemAnchor = row.slug === 'inbox' || row.slug === 'private' || row.kind === 'system';
+    if (isSystemAnchor && input.archived === true) {
+      throw new FolioError({
+        message: `System group '${row.slug}' cannot be archived.`,
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+    if (!isOwner && input.kind === 'system') {
+      throw new FolioError({
+        message: 'Agent tokens cannot assign system group kind.',
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+    if (isSystemAnchor && input.kind && input.kind !== 'system') {
+      throw new FolioError({
+        message: `System group '${row.slug}' must remain kind 'system'.`,
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+
+    const runId = input.runId ?? prefixedId('run');
+    await this.assertRunIdOwnership(principal, runId);
+
+    const now = new Date().toISOString();
+    const nextName = input.name?.trim() ?? row.name;
+    const nextIcon = (input.icon ?? row.icon ?? 'folder') as ListIcon;
+    const nextTone = (input.tone ?? row.tone ?? 'ink') as ListTone;
+    const nextKind = (input.kind ?? row.kind ?? 'area') as ListKind;
+    const nextDescription = input.description !== undefined ? input.description.trim() : row.description ?? '';
+    const nextPinned = input.pinned !== undefined ? input.pinned : row.pinned === 1;
+    const nextArchivedAt =
+      input.archived === undefined ? row.archived_at : input.archived ? (row.archived_at ?? now) : null;
+    const nextAuthoredBy: 'system' | 'human' | 'agent' = isOwner
+      ? 'human'
+      : row.authored_by === 'human'
+        ? 'human'
+        : 'agent';
+    const nextIsStarter = row.is_starter === 1 && !input.name && !input.description && !input.icon && !input.kind ? 1 : 0;
+
+    await this.db.run(
+      `UPDATE lists
+       SET name = ?1, icon = ?2, tone = ?3, kind = ?4, description = ?5,
+           is_starter = ?6, pinned = ?7, archived_at = ?8, authored_by = ?9, updated_at = ?10
+       WHERE id = ?11`,
+      [
+        nextName,
+        nextIcon,
+        nextTone,
+        nextKind,
+        nextDescription,
+        nextIsStarter,
+        nextPinned ? 1 : 0,
+        nextArchivedAt,
+        nextAuthoredBy,
+        now,
+        row.id,
+      ]
+    );
+
+    const isHidden = row.ai_hidden === 1;
+    await this.recordAuditAndBumpRev({
+      principal,
+      runId,
+      entityType: 'list',
+      entityId: row.id,
+      op: 'list.update',
+      before: {
+        slug: isHidden ? '[private]' : row.slug,
+        name: isHidden ? '[private]' : row.name,
+        icon: row.icon,
+        tone: row.tone,
+        kind: row.kind,
+        description: isHidden ? '[private]' : row.description,
+        pinned: row.pinned === 1,
+        archivedAt: row.archived_at,
+      },
+      after: {
+        slug: isHidden ? '[private]' : row.slug,
+        name: isHidden ? '[private]' : nextName,
+        icon: nextIcon,
+        tone: nextTone,
+        kind: nextKind,
+        description: isHidden ? '[private]' : nextDescription,
+        pinned: nextPinned,
+        archivedAt: nextArchivedAt,
+      },
+      reason: input.reason ?? null,
+      summary: isHidden ? 'Updated private group' : `Updated group ${nextName} (${row.slug})`,
+    });
+
+    const refreshed = await this.db.get<ListRow>(`SELECT * FROM lists WHERE id = ?1`, [row.id]);
+    const countRow = await this.db.get<{ cnt: number }>(
+      isOwner
+        ? `SELECT COUNT(*) AS cnt FROM items WHERE list_slug = ?1 AND status NOT IN ('done','wont_do','archived')`
+        : `SELECT COUNT(*) AS cnt FROM items WHERE list_slug = ?1 AND visibility = 'standard' AND status NOT IN ('done','wont_do','archived')`,
+      [row.slug]
+    );
+    return {
+      list: this.hydrateList(refreshed!, Number(countRow?.cnt ?? 0)),
+      runId,
+    };
+  }
+
+  async mergeList(
+    principal: AuthPrincipal,
+    rawInput: unknown
+  ): Promise<{ sourceSlug: string; targetSlug: string; movedCount: number; archivedSource: boolean; runId: string }> {
+    const isOwner = isOwnerPrincipal(principal);
+    await this.assertCanManageLists(principal);
+    if (!isOwner) {
+      assertScope(principal, 'tasks:organize');
+    }
+    const input = MergeListInputSchema.parse(rawInput);
+
+    if (input.sourceSlug === input.targetSlug) {
+      throw new FolioError({
+        message: 'Source and target groups must be different.',
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+
+    const [sourceRow, targetRow] = await Promise.all([
+      this.db.get<ListRow>(`SELECT * FROM lists WHERE slug = ?1`, [input.sourceSlug]),
+      this.db.get<ListRow>(`SELECT * FROM lists WHERE slug = ?1`, [input.targetSlug]),
+    ]);
+
+    if (!sourceRow || (!isOwner && sourceRow.ai_hidden === 1)) {
+      throw new FolioError({ message: `Source group '${input.sourceSlug}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (!targetRow || (!isOwner && targetRow.ai_hidden === 1)) {
+      throw new FolioError({ message: `Target group '${input.targetSlug}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (targetRow.archived_at) {
+      throw new FolioError({
+        message: `Target group '${input.targetSlug}' is archived. Restore it before merging items into it.`,
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+
+    const shouldArchiveSource = input.archiveSource !== false;
+    const isSourceSystem = sourceRow.slug === 'inbox' || sourceRow.slug === 'private' || sourceRow.kind === 'system';
+    if (shouldArchiveSource && isSourceSystem) {
+      throw new FolioError({
+        message: `System group '${sourceRow.slug}' cannot be archived during merge; pass archiveSource: false to only move items.`,
+        type: 'validation_error',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+
+    const runId = input.runId ?? prefixedId('run');
+    await this.assertRunIdOwnership(principal, runId);
+
+    const candidateRows = await this.db.all<ItemRow>(
+      isOwner
+        ? `SELECT * FROM items WHERE list_slug = ?1`
+        : `SELECT * FROM items WHERE list_slug = ?1 AND visibility = 'standard'`,
+      [sourceRow.slug]
+    );
+
+    if (!isOwner && candidateRows.length > 0) {
+      await enforceAgentWriteGuard(this.db, principal, candidateRows.length);
+    }
+
+    let movedCount = 0;
+    for (const row of candidateRows) {
+      const res = await this.updateItem(
+        principal,
+        row.id,
+        {
+          listSlug: targetRow.slug,
+          ifMatchEtag: row.etag,
+          runId,
+          reason: input.reason ?? `Merged group ${sourceRow.slug} into ${targetRow.slug}`,
+        },
+        { skipQuotaGuard: true }
+      );
+      if (res.mode === 'applied') movedCount += 1;
+    }
+
+    let archivedSource = false;
+    if (shouldArchiveSource && !sourceRow.archived_at) {
+      await this.updateList(
+        principal,
+        sourceRow.slug,
+        {
+          archived: true,
+          runId,
+          reason: input.reason ?? `Archived after merging into ${targetRow.slug}`,
+        },
+        { skipQuotaGuard: true }
+      );
+      archivedSource = true;
+    }
+
+    return {
+      sourceSlug: sourceRow.slug,
+      targetSlug: targetRow.slug,
+      movedCount,
+      archivedSource,
+      runId,
     };
   }
 
@@ -1549,7 +1950,8 @@ export class FolioEngine {
   async updateItem(
     principal: AuthPrincipal,
     itemId: string,
-    rawPatch: unknown
+    rawPatch: unknown,
+    opts?: { skipQuotaGuard?: boolean }
   ): Promise<{ mode: 'applied'; item: FolioItem; runId: string } | { mode: 'proposed'; proposal: ChangeProposal }> {
     const patch = UpdateItemInputSchema.parse(rawPatch);
     const isOwner = isOwnerPrincipal(principal);
@@ -1584,7 +1986,9 @@ export class FolioEngine {
     if (hasOrganizeFields || (!hasCompleteStatus && !hasArchiveStatus)) assertScope(principal, 'tasks:organize');
 
     await this.assertRunIdOwnership(principal, patch.runId);
-    await enforceAgentWriteGuard(this.db, principal, 1);
+    if (!opts?.skipQuotaGuard) {
+      await enforceAgentWriteGuard(this.db, principal, 1);
+    }
 
     const current = await this.getItemDetail(principal, itemId);
 
@@ -2633,6 +3037,64 @@ export class FolioEngine {
           await this.mirrorItemToArchive(refreshed);
         }
         revertedCount += 1;
+      } else if (evt.entity_type === 'list' && evt.op === 'list.create') {
+        const row = await this.db.get<ListRow>(`SELECT * FROM lists WHERE id = ?1`, [evt.entity_id]);
+        if (!row) continue;
+        if (!isOwner && row.ai_hidden === 1) continue;
+        if (row.slug === 'inbox' || row.slug === 'private' || row.kind === 'system') continue;
+        if (!isOwner && row.authored_by === 'human') {
+          skippedConflicts.push({ entityId: evt.entity_id, reason: 'Human subsequently edited this group; preserved safely.' });
+          continue;
+        }
+        await this.db.run(`UPDATE lists SET archived_at = ?1, updated_at = ?1 WHERE id = ?2`, [now, row.id]);
+        revertedCount += 1;
+      } else if (evt.entity_type === 'list' && evt.op === 'list.update' && before) {
+        const row = await this.db.get<ListRow>(`SELECT * FROM lists WHERE id = ?1`, [evt.entity_id]);
+        if (!row) continue;
+        if (!isOwner && row.ai_hidden === 1) continue;
+        let conflictField: string | null = null;
+        if (after.name !== undefined && after.name !== '[private]' && row.name !== after.name) conflictField = 'name';
+        else if (after.icon !== undefined && row.icon !== after.icon) conflictField = 'icon';
+        else if (after.tone !== undefined && row.tone !== after.tone) conflictField = 'tone';
+        else if (after.kind !== undefined && row.kind !== after.kind) conflictField = 'kind';
+        else if (after.description !== undefined && after.description !== '[private]' && row.description !== after.description) {
+          conflictField = 'description';
+        } else if (after.pinned !== undefined && (row.pinned === 1) !== Boolean(after.pinned)) {
+          conflictField = 'pinned';
+        } else if (after.archivedAt !== undefined && row.archived_at !== after.archivedAt) {
+          conflictField = 'archivedAt';
+        }
+        if (conflictField) {
+          skippedConflicts.push({
+            entityId: evt.entity_id,
+            reason: `Group field '${conflictField}' was modified after run ${runId}; skipped to protect newer edit.`,
+          });
+          continue;
+        }
+        await this.db.run(
+          `UPDATE lists
+           SET name = COALESCE(?1, name),
+               icon = COALESCE(?2, icon),
+               tone = COALESCE(?3, tone),
+               kind = COALESCE(?4, kind),
+               description = COALESCE(?5, description),
+               pinned = COALESCE(?6, pinned),
+               archived_at = ?7,
+               updated_at = ?8
+           WHERE id = ?9`,
+          [
+            typeof before.name === 'string' && before.name !== '[private]' ? before.name : null,
+            typeof before.icon === 'string' ? before.icon : null,
+            typeof before.tone === 'string' ? before.tone : null,
+            typeof before.kind === 'string' ? before.kind : null,
+            typeof before.description === 'string' && before.description !== '[private]' ? before.description : null,
+            typeof before.pinned === 'boolean' ? (before.pinned ? 1 : 0) : null,
+            before.archivedAt !== undefined ? (before.archivedAt as string | null) : row.archived_at,
+            now,
+            row.id,
+          ]
+        );
+        revertedCount += 1;
       }
     }
 
@@ -2938,7 +3400,7 @@ export class FolioEngine {
     }
 
     const [lists, rawCaptureRows, itemRows, propRows, auditRows, settings] = await Promise.all([
-      this.listLists(OWNER_PRINCIPAL),
+      this.listLists(OWNER_PRINCIPAL, { includeArchived: true, includeCounts: false }),
       this.db.all<RawCaptureRow>(`SELECT * FROM raw_captures ORDER BY receipt_no ASC`),
       this.db.all<ItemRow>(`SELECT * FROM items ORDER BY created_at ASC`),
       this.db.all<ProposalRow>(`SELECT * FROM proposals ORDER BY created_at ASC`),

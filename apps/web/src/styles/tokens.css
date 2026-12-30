@@ -45,6 +45,14 @@
   --danger-soft: rgba(184, 50, 39, 0.09);
   --danger-line: rgba(184, 50, 39, 0.32);
 
+  /* Quiet Mineral Ink Tones for Semantic Group Glyphs (WCAG AA on #EFEBE3 & #FBF9F5) */
+  --tone-ink: #4B4740;
+  --tone-vermilion: #B83A18;
+  --tone-sage: #1F6B50;
+  --tone-amber: #8C5A16;
+  --tone-cobalt: #2D5380;
+  --tone-plum: #6D466B;
+
   /* Glass. Clear in the middle, bright at the bevel, weight carried by the cast shadow. */
   --glass-core-filter: blur(9px) saturate(1.7) brightness(1.03);
   --glass-bevel-filter: blur(1px) saturate(2) brightness(1.08);
@@ -177,6 +185,13 @@
   --danger: #F07264;
   --danger-soft: rgba(240, 114, 100, 0.13);
   --danger-line: rgba(240, 114, 100, 0.38);
+
+  --tone-ink: #CBC6BC;
+  --tone-vermilion: #F06A42;
+  --tone-sage: #58C49A;
+  --tone-amber: #DFA453;
+  --tone-cobalt: #7BA8D9;
+  --tone-plum: #C293BE;
 
   /* Glass. On obsidian it reads as light being gathered, so the core brightens its backdrop. */
   --glass-core-filter: blur(9px) saturate(1.6) brightness(1.35);

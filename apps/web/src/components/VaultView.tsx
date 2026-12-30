@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, Lock } from 'lucide-react';
+import { Archive, ArrowUpRight, ChevronUp, Lock, Pencil, Pin, Plus, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { api } from '../lib/api';
 import {
   CAPTURE_KIND_LABELS,
   displayListName,
   formatLocalDateTime,
   HORIZON_LABELS,
   KIND_LABELS,
+  LIST_KIND_LABELS,
   TRIAGE_STATE_LABELS,
 } from '../lib/format';
-import type { FolioItem, Horizon, ListBucket, RawCapture } from '../lib/types';
+import { LIST_ICON_OPTIONS, LIST_KIND_OPTIONS, LIST_TONE_OPTIONS, ListGlyph } from './ListGlyph';
+import type { FolioItem, Horizon, ListBucket, ListIcon, ListKind, ListTone, RawCapture } from '../lib/types';
 
 interface VaultViewProps {
   mode: 'inbox' | 'vault';
@@ -24,6 +27,9 @@ interface VaultViewProps {
   onQuickTriage: (capture: RawCapture, horizon: Horizon, kind: 'task' | 'idea' | 'reference') => Promise<void>;
   onParkCapture: (capture: RawCapture) => Promise<void>;
   onPromoteItem: (item: FolioItem, horizon: Horizon) => Promise<void>;
+  onListsChanged?: () => Promise<void>;
+  onNotify?: (label: string, sub?: string, tone?: 'sage' | 'signal' | 'danger') => void;
+  onError?: (err: unknown) => void;
 }
 
 const CLOSED_STATUSES = new Set(['done', 'wont_do', 'archived']);
@@ -42,12 +48,28 @@ export function VaultView({
   onQuickTriage,
   onParkCapture,
   onPromoteItem,
+  onListsChanged,
+  onNotify,
+  onError,
 }: VaultViewProps) {
-  const [vaultFilter, setVaultFilter] = useState<'all' | 'ideas' | 'refs' | 'private' | 'closed'>('all');
+  const [vaultFilter, setVaultFilter] = useState<'all' | 'active' | 'ideas' | 'refs' | 'private' | 'closed'>('all');
   const [captureFilter, setCaptureFilter] = useState<'raw' | 'all'>('raw');
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  // Inline Group Studio state (create / edit / archive / restore)
+  const [studioMode, setStudioMode] = useState<'closed' | 'create' | 'manage' | 'edit'>('closed');
+  const [editingList, setEditingList] = useState<ListBucket | null>(null);
+  const [formName, setFormName] = useState('');
+  const [formIcon, setFormIcon] = useState<ListIcon>('folder');
+  const [formTone, setFormTone] = useState<ListTone>('ink');
+  const [formKind, setFormKind] = useState<Exclude<ListKind, 'system'>>('area');
+  const [formDesc, setFormDesc] = useState('');
+  const [formPinned, setFormPinned] = useState(false);
+  const [studioBusy, setStudioBusy] = useState(false);
+
   const listMap = useMemo(() => new Map(lists.map((l) => [l.slug, l])), [lists]);
+  const activeLists = useMemo(() => lists.filter((l) => !l.archivedAt), [lists]);
+  const archivedLists = useMemo(() => lists.filter((l) => Boolean(l.archivedAt)), [lists]);
 
   const vaultScopedItems = useMemo(
     () =>
@@ -58,6 +80,9 @@ export function VaultView({
         if (vaultFilter === 'private') return it.visibility === 'private';
         if (vaultFilter === 'ideas') return it.kind === 'idea' || it.horizon === 'someday';
         if (vaultFilter === 'refs') return it.kind === 'reference';
+        if (vaultFilter === 'active') return it.horizon === 'now' || it.horizon === 'today' || it.horizon === 'evening';
+        // When browsing a specific group, show every open item in that group (including Today/Now)
+        if (activeListSlug) return true;
         return (
           it.horizon === 'vault' ||
           it.horizon === 'someday' ||
@@ -65,26 +90,30 @@ export function VaultView({
           it.visibility === 'private'
         );
       }),
-    [items, vaultFilter]
+    [items, vaultFilter, activeListSlug]
   );
 
-  const listCounts = useMemo(() => {
+  // Per-list open item count across ALL non-closed items so group badges reflect true full scope
+  const openListCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const it of vaultScopedItems) {
+    for (const it of items) {
+      if (CLOSED_STATUSES.has(it.status)) continue;
       counts.set(it.listSlug, (counts.get(it.listSlug) ?? 0) + 1);
     }
     return counts;
-  }, [vaultScopedItems]);
+  }, [items]);
 
-  const indexLists = useMemo(
-    () => lists.filter((l) => (listCounts.get(l.slug) ?? 0) > 0 || activeListSlug === l.slug),
-    [lists, listCounts, activeListSlug]
+  const stripLists = useMemo(
+    () => activeLists.filter((l) => l.slug !== 'inbox'),
+    [activeLists]
   );
 
   const filteredVault = useMemo(
     () => (activeListSlug ? vaultScopedItems.filter((it) => it.listSlug === activeListSlug) : vaultScopedItems),
     [vaultScopedItems, activeListSlug]
   );
+
+  const activeListObj = activeListSlug ? listMap.get(activeListSlug) ?? null : null;
 
   useEffect(() => {
     if (mode !== 'inbox' || !highlightCaptureId) return;
@@ -98,6 +127,91 @@ export function VaultView({
     }, 60);
     return () => clearTimeout(timer);
   }, [mode, highlightCaptureId, captures]);
+
+  function openCreateStudio() {
+    setEditingList(null);
+    setFormName('');
+    setFormIcon('sparkles');
+    setFormTone('cobalt');
+    setFormKind('project');
+    setFormDesc('');
+    setFormPinned(false);
+    setStudioMode((m) => (m === 'create' ? 'closed' : 'create'));
+  }
+
+  function openEditStudio(target: ListBucket) {
+    setEditingList(target);
+    setFormName(displayListName(target));
+    setFormIcon(target.icon || 'folder');
+    setFormTone(target.tone || 'ink');
+    setFormKind(target.kind === 'system' ? 'area' : target.kind);
+    setFormDesc(target.description || '');
+    setFormPinned(target.pinned);
+    setStudioMode('edit');
+  }
+
+  async function handleSubmitStudio(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanName = formName.trim();
+    if (!cleanName) {
+      onNotify?.('分组名称不能为空', undefined, 'signal');
+      return;
+    }
+    setStudioBusy(true);
+    try {
+      if (studioMode === 'create') {
+        const res = await api.createList({
+          name: cleanName,
+          icon: formIcon,
+          tone: formTone,
+          kind: formKind,
+          description: formDesc.trim(),
+          pinned: formPinned,
+        });
+        onNotify?.(`已创建分组「${res.list.name}」`, 'Agent 下次整理时会自动识别并使用它');
+        await onListsChanged?.();
+        onSelectListSlug?.(res.list.slug);
+        setStudioMode('closed');
+      } else if (studioMode === 'edit' && editingList) {
+        const isSystem = editingList.slug === 'inbox' || editingList.slug === 'private' || editingList.kind === 'system';
+        const res = await api.updateList(editingList.slug, {
+          name: cleanName,
+          icon: formIcon,
+          tone: formTone,
+          ...(isSystem ? {} : { kind: formKind }),
+          description: formDesc.trim(),
+          pinned: formPinned,
+        });
+        onNotify?.(`已更新分组「${displayListName(res.list)}」`);
+        await onListsChanged?.();
+        setStudioMode('closed');
+        setEditingList(null);
+      }
+    } catch (err) {
+      onError?.(err);
+    } finally {
+      setStudioBusy(false);
+    }
+  }
+
+  async function handleToggleArchiveList(target: ListBucket, archived: boolean) {
+    setStudioBusy(true);
+    try {
+      await api.updateList(target.slug, { archived });
+      onNotify?.(
+        archived ? `已隐藏分组「${displayListName(target)}」` : `已恢复分组「${displayListName(target)}」`,
+        archived ? '里面的原有条目不会丢失，随时可恢复' : undefined
+      );
+      if (archived && activeListSlug === target.slug) {
+        onSelectListSlug?.(null);
+      }
+      await onListsChanged?.();
+    } catch (err) {
+      onError?.(err);
+    } finally {
+      setStudioBusy(false);
+    }
+  }
 
   if (mode === 'inbox') {
     const rawCount = captures.filter((c) => c.triageState === 'raw').length;
@@ -262,6 +376,7 @@ export function VaultView({
           {(
             [
               ['all', '全部'],
+              ['active', '今日'],
               ['ideas', '灵感'],
               ['refs', '资料'],
               ['private', '私密'],
@@ -283,39 +398,315 @@ export function VaultView({
         </div>
       </div>
 
-      {/* Quiet Horizontal List-Index Strip (replaces 228px left sidebar) */}
-      <nav className="list-index-strip vault-list-index" aria-label="按清单筛选">
+      {/* Quiet Horizontal Semantic Group Index Strip with Optical Icons */}
+      <nav className="list-index-strip vault-list-index" aria-label="按分组筛选">
         <button
           type="button"
           className="vault-list-btn"
           aria-current={activeListSlug === null ? 'true' : undefined}
           onClick={() => handleSelectList(null)}
         >
-          <span>全部清单</span>
+          <span>全部分组</span>
         </button>
-        {indexLists.map((l) => {
-          const count = listCounts.get(l.slug) ?? 0;
+        {stripLists.map((l) => {
+          const count = openListCounts.get(l.slug) ?? 0;
           const selected = activeListSlug === l.slug;
+          const isQuietStarter = l.isStarter && count === 0 && !selected;
           return (
-            <React.Fragment key={l.slug}>
-              <button
-                type="button"
-                className="vault-list-btn"
-                aria-current={selected ? 'true' : undefined}
-                onClick={() => handleSelectList(l.slug)}
-              >
-                {l.aiHidden && <Lock size={11} strokeWidth={1.8} aria-hidden="true" />}
-                <span>{displayListName(l)}</span>
-                {count > 0 && (
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--faint)' }}>
-                    {count}
-                  </span>
-                )}
-              </button>
-            </React.Fragment>
+            <button
+              key={l.slug}
+              type="button"
+              className="vault-list-btn"
+              data-quiet={isQuietStarter ? 'true' : undefined}
+              aria-current={selected ? 'true' : undefined}
+              title={l.description || displayListName(l)}
+              onClick={() => handleSelectList(l.slug)}
+            >
+              <ListGlyph list={l} size={13} />
+              <span>{displayListName(l)}</span>
+              {count > 0 && (
+                <span className="mono list-index-count">
+                  {count}
+                </span>
+              )}
+            </button>
           );
         })}
+
+        <span className="vault-list-actions">
+          <button
+            type="button"
+            className="vault-list-tool-btn"
+            aria-expanded={studioMode === 'create'}
+            onClick={openCreateStudio}
+          >
+            {studioMode === 'create' ? <ChevronUp size={12.5} strokeWidth={2} /> : <Plus size={12.5} strokeWidth={2} />}
+            <span>新建分组</span>
+          </button>
+          <button
+            type="button"
+            className="vault-list-tool-btn"
+            aria-expanded={studioMode === 'manage'}
+            onClick={() => setStudioMode((m) => (m === 'manage' ? 'closed' : 'manage'))}
+          >
+            <SlidersHorizontal size={12} strokeWidth={1.8} />
+            <span>管理</span>
+          </button>
+        </span>
       </nav>
+
+      {/* Inline Group Studio: Create / Edit */}
+      {(studioMode === 'create' || studioMode === 'edit') && (
+        <form className="group-studio" onSubmit={(e) => void handleSubmitStudio(e)}>
+          <div className="group-studio-head">
+            <div className="group-studio-title">
+              <ListGlyph icon={formIcon} tone={formTone} size={15} />
+              <span>{studioMode === 'create' ? '新建语义分组' : `编辑「${editingList ? displayListName(editingList) : ''}」`}</span>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => {
+                setStudioMode('closed');
+                setEditingList(null);
+              }}
+            >
+              取消
+            </button>
+          </div>
+
+          <div className="group-studio-fields">
+            <label className="meta-field">
+              <span className="meta-label">名称</span>
+              <input
+                type="text"
+                className="meta-input"
+                value={formName}
+                maxLength={80}
+                placeholder="例如：日常运维、播客灵感、硬件愿望单"
+                onChange={(e) => setFormName(e.target.value)}
+              />
+            </label>
+
+            {(!editingList || editingList.kind !== 'system') && (
+              <div className="meta-field">
+                <span className="meta-label">定位</span>
+                <div className="bare-mode-switcher" role="radiogroup" aria-label="分组定位">
+                  {LIST_KIND_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={formKind === opt.id}
+                      className="bare-mode-btn"
+                      title={opt.hint}
+                      onClick={() => setFormKind(opt.id)}
+                    >
+                      <span className="bare-mode-dot" aria-hidden="true" />
+                      <span>{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <label className="meta-field" style={{ marginTop: 12 }}>
+            <span className="meta-label">一句话说明（同时作为 Agent 自动归类规则）</span>
+            <input
+              type="text"
+              className="meta-input"
+              value={formDesc}
+              maxLength={240}
+              placeholder="例如：平时想到的播客选题、视频脚本和值得深挖的参考链接"
+              onChange={(e) => setFormDesc(e.target.value)}
+            />
+          </label>
+
+          <div className="group-studio-visuals">
+            <div className="meta-field">
+              <span className="meta-label">图标</span>
+              <div className="icon-picker-grid" role="radiogroup" aria-label="选择图标">
+                {LIST_ICON_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={formIcon === opt.id}
+                    aria-label={opt.label}
+                    title={opt.label}
+                    className="icon-pick-btn"
+                    onClick={() => setFormIcon(opt.id)}
+                  >
+                    <ListGlyph icon={opt.id} tone={formIcon === opt.id ? formTone : 'ink'} size={14} />
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="meta-field">
+              <span className="meta-label">墨色点缀</span>
+              <div className="tone-dot-row" role="radiogroup" aria-label="选择颜色">
+                {LIST_TONE_OPTIONS.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={formTone === t.id}
+                    className="tone-pick-btn"
+                    data-tone={t.id}
+                    onClick={() => setFormTone(t.id)}
+                  >
+                    <span className="tone-swatch" data-tone={t.id} aria-hidden="true" />
+                    <span>{t.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              <label className="group-pin-toggle">
+                <input
+                  type="checkbox"
+                  checked={formPinned}
+                  onChange={(e) => setFormPinned(e.target.checked)}
+                />
+                <Pin size={12} strokeWidth={1.8} />
+                <span>置顶到分组条前排</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="group-studio-foot">
+            <span className="group-studio-hint">
+              内置分组只是起步提示；给 Agent 开了「管理分组」权限后，也可以直接口述让它创建和整理
+            </span>
+            <button type="submit" className="btn-ink btn-xs" disabled={studioBusy}>
+              {studioBusy ? '保存中…' : studioMode === 'create' ? '创建分组' : '保存修改'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Inline Group Directory Manager (Rename / Hide Starter / Restore Archived) */}
+      {studioMode === 'manage' && (
+        <section className="group-studio">
+          <div className="group-studio-head">
+            <div className="group-studio-title">
+              <SlidersHorizontal size={14} strokeWidth={1.8} />
+              <span>管理全部分组</span>
+            </div>
+            <button type="button" className="btn-secondary btn-xs" onClick={() => setStudioMode('closed')}>
+              收起
+            </button>
+          </div>
+          <p className="group-studio-hint" style={{ marginBottom: 12 }}>
+            用不到的内置提示分组随时可以隐藏，原有条目安全保留。给 Agent 开启「管理分组」后，它也能按你的口述新建、改名和归并分组。
+          </p>
+
+          <div className="group-manage-list">
+            {activeLists.map((l) => {
+              const count = openListCounts.get(l.slug) ?? 0;
+              const isSystem = l.slug === 'inbox' || l.slug === 'private' || l.kind === 'system';
+              return (
+                <div key={l.id} className="group-manage-row">
+                  <div className="group-manage-main">
+                    <ListGlyph list={l} size={14} />
+                    <div className="group-manage-copy">
+                      <div className="group-manage-name">
+                        <span>{displayListName(l)}</span>
+                        <span className="state-chip">{LIST_KIND_LABELS[l.kind]}</span>
+                        {l.isStarter && <span className="group-tag-subtle">内置提示</span>}
+                        {l.authoredBy === 'agent' && <span className="group-tag-subtle">Agent 创建</span>}
+                        <span className="mono list-index-count">{count} 项</span>
+                      </div>
+                      {l.description && <div className="group-manage-desc">{l.description}</div>}
+                    </div>
+                  </div>
+                  <div className="group-manage-actions">
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => openEditStudio(l)}
+                    >
+                      <Pencil size={12} strokeWidth={1.8} />
+                      <span>编辑</span>
+                    </button>
+                    {!isSystem && (
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        disabled={studioBusy}
+                        onClick={() => void handleToggleArchiveList(l, true)}
+                      >
+                        <Archive size={12} strokeWidth={1.8} />
+                        <span>隐藏</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {archivedLists.length > 0 && (
+            <div className="group-archived-block">
+              <div className="meta-label" style={{ marginBottom: 8 }}>已隐藏分组（{archivedLists.length}）</div>
+              <div className="group-archived-chips">
+                {archivedLists.map((l) => (
+                  <button
+                    key={l.id}
+                    type="button"
+                    className="ghost-btn"
+                    disabled={studioBusy}
+                    onClick={() => void handleToggleArchiveList(l, false)}
+                  >
+                    <ListGlyph list={l} size={12} />
+                    <span>{displayListName(l)}</span>
+                    <RotateCcw size={11.5} strokeWidth={1.8} />
+                    <span>恢复</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Selected Group Editorial Header Banner */}
+      {activeListObj && studioMode === 'closed' && (
+        <div className="group-banner">
+          <div className="group-banner-main">
+            <ListGlyph list={activeListObj} size={15} />
+            <div>
+              <div className="group-banner-title">
+                <span>{displayListName(activeListObj)}</span>
+                <span className="state-chip">{LIST_KIND_LABELS[activeListObj.kind]}</span>
+                {activeListObj.isStarter && <span className="group-tag-subtle">起步提示</span>}
+                {activeListObj.authoredBy === 'agent' && <span className="group-tag-subtle">由 Agent 建立</span>}
+              </div>
+              {activeListObj.description && (
+                <div className="group-banner-desc">{activeListObj.description}</div>
+              )}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            <button type="button" className="ghost-btn" onClick={() => openEditStudio(activeListObj)}>
+              <Pencil size={12} strokeWidth={1.8} />
+              <span>编辑</span>
+            </button>
+            {activeListObj.slug !== 'inbox' && activeListObj.slug !== 'private' && activeListObj.kind !== 'system' && (
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={studioBusy}
+                onClick={() => void handleToggleArchiveList(activeListObj, true)}
+              >
+                <Archive size={12} strokeWidth={1.8} />
+                <span>隐藏</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {vaultFilter === 'all' && !activeListSlug && agedGems.length > 0 && (
         <section className="ledger-section">
@@ -339,7 +730,10 @@ export function VaultView({
                 <div className="row-title">{gem.title}</div>
                 <div className="row-submeta">
                   <span>{KIND_LABELS[gem.kind]}</span>
-                  <span>{displayListName(gem.listSlug, listMap)}</span>
+                  <span className="row-list-chip">
+                    <ListGlyph list={listMap.get(gem.listSlug)} size={11.5} />
+                    <span>{displayListName(gem.listSlug, listMap)}</span>
+                  </span>
                   <span className="mono">{gem.dwellDays} 天</span>
                 </div>
               </div>
@@ -354,15 +748,20 @@ export function VaultView({
 
       <section className="ledger-section">
         <div className="section-header">
-          <span className="section-title">
-            {activeListSlug ? displayListName(activeListSlug, listMap) : '条目'}
+          <span className="section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            {activeListObj && <ListGlyph list={activeListObj} size={13.5} />}
+            <span>{activeListSlug ? displayListName(activeListSlug, listMap) : '条目'}</span>
           </span>
           <span className="section-note">{filteredVault.length} 项</span>
         </div>
         {filteredVault.length === 0 ? (
           <div className="editorial-empty">
             <div className="editorial-empty-title">暂无条目</div>
-            <div className="editorial-empty-sub">整理后的灵感、资料和稍后处理的内容会存放在这里</div>
+            <div className="editorial-empty-sub">
+              {activeListObj
+                ? '这个分组下暂时没有进行中的条目，可以随时往收件箱丢想法让 Agent 自动归进来'
+                : '整理后的灵感、资料和稍后处理的内容会存放在这里'}
+            </div>
           </div>
         ) : (
           <div className="ledger-list" role="list">
@@ -401,7 +800,10 @@ export function VaultView({
                   </div>
                   <div className="row-submeta">
                     <span>{KIND_LABELS[it.kind]}</span>
-                    <span>{displayListName(it.listSlug, listMap)}</span>
+                    <span className="row-list-chip">
+                      <ListGlyph list={listMap.get(it.listSlug)} size={11.5} />
+                      <span>{displayListName(it.listSlug, listMap)}</span>
+                    </span>
                     <span>{HORIZON_LABELS[it.horizon]}</span>
                     {it.wontDoReason && <span>原因：{it.wontDoReason}</span>}
                   </div>

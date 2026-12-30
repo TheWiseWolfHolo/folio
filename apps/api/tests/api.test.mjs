@@ -435,6 +435,62 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
       body: JSON.stringify({ scopes: ['tasks:read', 'tasks:complete'] }),
     });
     assert.equal(narrowPatchEsc.status, 403);
+
+    // 18. Living semantic groups REST API: owner + high-privilege lists:manage Agent CRUD & merge; unprivileged Agent blocked
+    const createListOwner = await app.request('http://127.0.0.1:8787/api/v1/lists', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({
+        name: '影音囤货',
+        icon: 'film',
+        tone: 'plum',
+        kind: 'collection',
+        description: '想看的纪录片、电影和播客清单',
+      }),
+    });
+    assert.equal(createListOwner.status, 201);
+    const createdListJson = await createListOwner.json();
+    assert.equal(createdListJson.list.icon, 'film');
+    assert.equal(createdListJson.list.tone, 'plum');
+    assert.equal(createdListJson.list.kind, 'collection');
+    assert.ok(createdListJson.list.slug.startsWith('grp-'));
+
+    const updateListOwner = await app.request(`http://127.0.0.1:8787/api/v1/lists/${createdListJson.list.slug}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ name: '影音与播客', pinned: true, archived: false }),
+    });
+    assert.equal(updateListOwner.status, 200);
+    const updatedListJson = await updateListOwner.json();
+    assert.equal(updatedListJson.list.name, '影音与播客');
+    assert.equal(updatedListJson.list.pinned, true);
+
+    // Agent without lists:manage is blocked (403); Steward Agent with lists:manage can create non-private groups
+    const unprivListRes = await app.request('http://127.0.0.1:8787/api/v1/lists', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${agentBearer}` },
+      body: JSON.stringify({ name: 'Should Fail' }),
+    });
+    assert.equal(unprivListRes.status, 403);
+
+    const stewardPat = await createCapabilityToken(db, pepper, {
+      name: 'Agent Steward',
+      kind: 'agt',
+      scopes: ['tasks:read', 'tasks:organize', 'lists:manage'],
+      writeMode: 'direct_safe',
+    });
+    const stewardListRes = await app.request('http://127.0.0.1:8787/api/v1/lists', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${stewardPat.plaintextToken}` },
+      body: JSON.stringify({ slug: 'ops-daily', name: '日常运维', icon: 'sparkles', tone: 'cobalt', kind: 'area' }),
+    });
+    assert.equal(stewardListRes.status, 201);
+    const stewardPrivRes = await app.request('http://127.0.0.1:8787/api/v1/lists', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${stewardPat.plaintextToken}` },
+      body: JSON.stringify({ slug: 'sneaky-priv', name: 'Sneaky', aiHidden: true }),
+    });
+    assert.equal(stewardPrivRes.status, 403);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

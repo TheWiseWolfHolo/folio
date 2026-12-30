@@ -73,6 +73,7 @@ const ALL_AGENT_SCOPES = [
   'tasks:organize',
   'tasks:complete',
   'tasks:archive',
+  'lists:manage',
   'proposals:create',
   'proposals:read',
   'runs:rollback',
@@ -126,6 +127,18 @@ const ROLE_PRESETS: Array<{
     daily: 200,
   },
   {
+    id: 'steward',
+    title: '全权管家',
+    desc: '可主动建组、改名、归并、分类整理与批注；私密清单仍完全隔离，所有批次可一键撤销',
+    defaultName: '全权管家',
+    kind: 'agt',
+    writeMode: 'direct_safe',
+    scopes: ALL_AGENT_SCOPES,
+    daily: 1000,
+    minute: 60,
+    ttlDays: '365',
+  },
+  {
     id: 'assistant',
     title: '云端助手',
     desc: '整理待办备注，改原文需确认',
@@ -168,7 +181,8 @@ const ROLE_PRESETS: Array<{
 ];
 
 const EXTRA_CAPABILITIES: Array<{ scope: string; label: string }> = [
-  { scope: 'tasks:organize', label: '调整清单与时间' },
+  { scope: 'lists:manage', label: '管理分组（新建/改名/归并）' },
+  { scope: 'tasks:organize', label: '调整分组与时间' },
   { scope: 'tasks:complete', label: '标记完成' },
   { scope: 'tasks:archive', label: '归档条目' },
   { scope: 'runs:rollback', label: '允许自我撤销' },

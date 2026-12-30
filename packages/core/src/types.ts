@@ -17,6 +17,7 @@ export const AGENT_SCOPES = [
   'tasks:organize',
   'tasks:complete',
   'tasks:archive',
+  'lists:manage',
   'proposals:create',
   'proposals:read',
   'runs:rollback',
@@ -66,25 +67,182 @@ export type Visibility = (typeof VISIBILITIES)[number];
 export const STANCES = ['asserted', 'tentative', 'negated'] as const;
 export type EpistemicStance = (typeof STANCES)[number];
 
-export const LIST_DEFAULT_SLUGS = [
-  { slug: 'inbox', name: 'Inbox', zhName: '收件箱', aiHidden: false },
-  { slug: 'focus', name: 'Focus', zhName: '主线', aiHidden: false },
-  { slug: 'deploy', name: 'Deploy', zhName: '发布与运维', aiHidden: false },
-  { slug: 'ai', name: 'AI', zhName: 'AI 与工具', aiHidden: false },
-  { slug: 'fixes', name: 'Fixes', zhName: '修补与琐事', aiHidden: false },
-  { slug: 'reading', name: 'Reading', zhName: '阅读与资料', aiHidden: false },
-  { slug: 'concepts', name: 'Concepts', zhName: '灵感与构想', aiHidden: false },
-  { slug: 'people', name: 'People', zhName: '人际与跟进', aiHidden: false },
-  { slug: 'health', name: 'Health', zhName: '健康与作息', aiHidden: false },
-  { slug: 'private', name: 'Private Vault', zhName: '私密保险柜', aiHidden: true },
+export const LIST_KINDS = ['system', 'area', 'project', 'collection'] as const;
+export type ListKind = (typeof LIST_KINDS)[number];
+
+export const LIST_TONES = ['ink', 'vermilion', 'sage', 'amber', 'cobalt', 'plum'] as const;
+export type ListTone = (typeof LIST_TONES)[number];
+
+export const LIST_ICONS = [
+  'inbox',
+  'compass',
+  'rocket',
+  'sparkles',
+  'wrench',
+  'book-open',
+  'lightbulb',
+  'users',
+  'heart',
+  'lock',
+  'folder',
+  'layers',
+  'code',
+  'terminal',
+  'flame',
+  'bookmark',
+  'film',
+  'music',
+  'shopping-bag',
+  'plane',
+  'wallet',
+  'graduation-cap',
+  'briefcase',
+  'home',
+  'star',
+  'globe',
+  'calendar',
+  'cpu',
 ] as const;
+export type ListIcon = (typeof LIST_ICONS)[number];
+
+export const LIST_DEFAULT_SLUGS: ReadonlyArray<{
+  slug: string;
+  name: string;
+  zhName: string;
+  icon: ListIcon;
+  tone: ListTone;
+  kind: ListKind;
+  description: string;
+  isStarter: boolean;
+  aiHidden: boolean;
+}> = [
+  {
+    slug: 'inbox',
+    name: 'Inbox',
+    zhName: '收件箱',
+    icon: 'inbox',
+    tone: 'ink',
+    kind: 'system',
+    description: '随手丢进来的原始想法、语音和链接，稍后由你或 Agent 分拣',
+    isStarter: false,
+    aiHidden: false,
+  },
+  {
+    slug: 'focus',
+    name: 'Focus',
+    zhName: '主线',
+    icon: 'compass',
+    tone: 'vermilion',
+    kind: 'area',
+    description: '近期最值得推进的核心事项与阶段目标',
+    isStarter: true,
+    aiHidden: false,
+  },
+  {
+    slug: 'ai',
+    name: 'AI',
+    zhName: 'AI 与工具',
+    icon: 'sparkles',
+    tone: 'cobalt',
+    kind: 'area',
+    description: 'Agent、MCP、提示词、自动化工作流与顺手工具',
+    isStarter: true,
+    aiHidden: false,
+  },
+  {
+    slug: 'deploy',
+    name: 'Deploy',
+    zhName: '发布与运维',
+    icon: 'rocket',
+    tone: 'amber',
+    kind: 'area',
+    description: '服务器、域名、发版、备份与基础设施维护',
+    isStarter: true,
+    aiHidden: false,
+  },
+  {
+    slug: 'fixes',
+    name: 'Fixes',
+    zhName: '修补与琐事',
+    icon: 'wrench',
+    tone: 'ink',
+    kind: 'area',
+    description: '顺手修掉的小 bug、零碎杂务与临时跑腿',
+    isStarter: true,
+    aiHidden: false,
+  },
+  {
+    slug: 'concepts',
+    name: 'Concepts',
+    zhName: '灵感与构想',
+    icon: 'lightbulb',
+    tone: 'plum',
+    kind: 'collection',
+    description: '半成品点子、产品脑暴与值得先囤下来的想法',
+    isStarter: true,
+    aiHidden: false,
+  },
+  {
+    slug: 'reading',
+    name: 'Reading',
+    zhName: '阅读与资料',
+    icon: 'book-open',
+    tone: 'sage',
+    kind: 'collection',
+    description: '文章、仓库、视频参考和稍后细看的收藏资料',
+    isStarter: true,
+    aiHidden: false,
+  },
+  {
+    slug: 'people',
+    name: 'People',
+    zhName: '人际与跟进',
+    icon: 'users',
+    tone: 'amber',
+    kind: 'area',
+    description: '要回复的人、约定事项与等待对方反馈的跟进',
+    isStarter: true,
+    aiHidden: false,
+  },
+  {
+    slug: 'health',
+    name: 'Health',
+    zhName: '健康与作息',
+    icon: 'heart',
+    tone: 'sage',
+    kind: 'area',
+    description: '睡眠、运动、体检、吃药与日常状态照顾',
+    isStarter: true,
+    aiHidden: false,
+  },
+  {
+    slug: 'private',
+    name: 'Private Vault',
+    zhName: '私密',
+    icon: 'lock',
+    tone: 'sage',
+    kind: 'system',
+    description: '端到端加密，仅本人可见，所有 Agent 无法读取或修改',
+    isStarter: false,
+    aiHidden: true,
+  },
+];
 
 export interface ListBucket {
   id: string;
   slug: string;
   name: string;
+  icon: ListIcon;
+  tone: ListTone;
+  kind: ListKind;
+  description: string;
+  isStarter: boolean;
+  pinned: boolean;
   aiHidden: boolean;
+  archivedAt: string | null;
+  authoredBy: 'system' | 'human' | 'agent';
   sortRank: string;
+  itemCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -491,7 +649,34 @@ export const UpdateSettingsInputSchema = z.object({
 });
 
 export const CreateListInputSchema = z.object({
-  slug: z.string().min(1).max(64),
+  slug: z.string().trim().min(1).max(64).optional(),
   name: z.string().trim().min(1).max(80),
+  icon: z.enum(LIST_ICONS).optional(),
+  tone: z.enum(LIST_TONES).optional(),
+  kind: z.enum(LIST_KINDS).optional(),
+  description: z.string().trim().max(240).optional(),
+  pinned: z.boolean().optional(),
   aiHidden: z.boolean().optional(),
+  runId: z.string().max(64).optional(),
+  reason: z.string().max(500).optional(),
+});
+
+export const UpdateListInputSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  icon: z.enum(LIST_ICONS).optional(),
+  tone: z.enum(LIST_TONES).optional(),
+  kind: z.enum(LIST_KINDS).optional(),
+  description: z.string().trim().max(240).optional(),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  runId: z.string().max(64).optional(),
+  reason: z.string().max(500).optional(),
+});
+
+export const MergeListInputSchema = z.object({
+  sourceSlug: z.string().trim().min(1).max(64),
+  targetSlug: z.string().trim().min(1).max(64),
+  archiveSource: z.boolean().optional(),
+  runId: z.string().max(64).optional(),
+  reason: z.string().max(500).optional(),
 });

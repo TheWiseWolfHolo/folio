@@ -3,6 +3,7 @@ import { Archive, Calendar, Check, ChevronDown, Lock, Plus, Quote, RotateCcw, Ta
 import { displayListName, formatLocalDate, KIND_LABELS } from '../lib/format';
 import { InkCheck } from './InkCheck';
 import { LiquidSurface } from './LiquidSurface';
+import { ListGlyph } from './ListGlyph';
 import type { EnergyLevel, FolioItem, Horizon, ListBucket, RawCapture } from '../lib/types';
 
 interface SideFolioProps {
@@ -440,19 +441,22 @@ export function SideFolio({
             </div>
 
             <div className="prop-row">
-              <span className="prop-key">清单</span>
-              <div className="prop-select-wrap">
+              <span className="prop-key">分组</span>
+              <div className="prop-select-wrap" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <ListGlyph list={lists.find((l) => l.slug === item.listSlug)} size={13} />
                 <select
                   className="prop-select"
                   value={item.listSlug}
                   onChange={(e) => void enqueuePatch({ listSlug: e.target.value })}
                 >
-                  {lists.map((l) => (
-                    <option key={l.slug} value={l.slug}>
-                      {displayListName(l)}
-                      {l.aiHidden ? '（私密）' : ''}
-                    </option>
-                  ))}
+                  {lists
+                    .filter((l) => !l.archivedAt || l.slug === item.listSlug)
+                    .map((l) => (
+                      <option key={l.slug} value={l.slug}>
+                        {displayListName(l)}
+                        {l.aiHidden ? '（私密）' : l.archivedAt ? '（已隐藏）' : ''}
+                      </option>
+                    ))}
                 </select>
                 <ChevronDown size={13} strokeWidth={1.75} className="prop-select-chevron" aria-hidden="true" />
               </div>

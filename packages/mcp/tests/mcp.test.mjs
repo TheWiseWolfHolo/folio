@@ -129,7 +129,105 @@ test('mcp: dynamic tools/list scope filtering, untrusted_text wrapping, and end-
     const skillRes = await agtClient.readResource({ uri: 'skill://folio-triage/SKILL.md' });
     assert.ok(skillRes.contents[0].text.includes('Folio ADHD Triage'));
 
-    await Promise.all([capClient.close(), agtClient.close()]);
+    // Without lists:manage, manage_lists MUST NOT be exposed
+    const agtTools = await agtClient.listTools();
+    assert.equal(agtTools.tools.some((t) => t.name === 'manage_lists'), false);
+
+    // 4. High-privilege Steward Agent with lists:manage can create/update/merge groups, batch-organize, and rollback while private stays invisible
+    const { plaintextToken: stewardTok } = await createCapabilityToken(db, pepper, {
+      name: 'Agent Steward',
+      kind: 'agt',
+      scopes: [
+        'capture:read',
+        'tasks:read',
+        'tasks:create',
+        'tasks:organize',
+        'lists:manage',
+        'runs:rollback',
+      ],
+    });
+    const stewardPrincipal = await authenticateBearerToken(db, pepper, stewardTok, { surface: 'mcp' });
+    const [stClientTransport, stServerTransport] = InMemoryTransport.createLinkedPair();
+    const stServer = createFolioMcpServer(engine, stewardPrincipal);
+    const stClient = new Client({ name: 'test-steward', version: '0.1.0' });
+    await Promise.all([stServer.connect(stServerTransport), stClient.connect(stClientTransport)]);
+
+    const stTools = await stClient.listTools();
+    assert.equal(stTools.tools.some((t) => t.name === 'manage_lists'), true);
+
+    // Create a semantic project group
+    const createGrpRes = await stClient.callTool({
+      name: 'manage_lists',
+      arguments: {
+        action: 'create',
+        slug: 'daily-ops',
+        name: '日常运维',
+        icon: 'terminal',
+        tone: 'cobalt',
+        kind: 'project',
+        description: '助手同步过来的日常自动化与运维事项',
+      },
+    });
+    const createdGrp = JSON.parse(createGrpRes.content[0].text);
+    assert.equal(createdGrp.ok, true);
+    assert.equal(createdGrp.list.slug, 'daily-ops');
+    assert.equal(createdGrp.list.icon, 'terminal');
+    assert.equal(createdGrp.list.authoredBy, 'agent');
+
+    // Batch organize both triaged items into the new group under ONE runId
+    const batchOrgRes = await stClient.callTool({
+      name: 'organize_tasks',
+      arguments: {
+        reason: '归入新建立的 日常运维分组',
+        updates: triaged.createdItems.map((it) => ({
+          itemId: it.id,
+          ifMatchEtag: it.etag,
+          listSlug: 'daily-ops',
+        })),
+      },
+    });
+    const batchOrg = JSON.parse(batchOrgRes.content[0].text);
+    assert.equal(batchOrg.ok, true);
+    assert.equal(batchOrg.count, 2);
+    assert.ok(batchOrg.runId);
+    assert.equal(batchOrg.results.every((r) => r.listSlug === 'daily-ops'), true);
+
+    // Private group and inbox anchor remain strictly protected even for high-privilege Steward Agent
+    const touchPrivRes = await stClient.callTool({
+      name: 'manage_lists',
+      arguments: { action: 'update', slug: 'private', name: 'Exposed' },
+    });
+    assert.equal(JSON.parse(touchPrivRes.content[0].text).ok, false);
+
+    const archiveInboxRes = await stClient.callTool({
+      name: 'manage_lists',
+      arguments: { action: 'archive', slug: 'inbox' },
+    });
+    assert.equal(JSON.parse(archiveInboxRes.content[0].text).ok, false);
+
+    // Merge daily-ops -> ai (archives daily-ops and moves 2 items), then rollback atomically restores both!
+    const mergeRes = await stClient.callTool({
+      name: 'manage_lists',
+      arguments: { action: 'merge', slug: 'daily-ops', targetSlug: 'ai', archiveSource: true },
+    });
+    const merged = JSON.parse(mergeRes.content[0].text);
+    assert.equal(merged.ok, true);
+    assert.equal(merged.movedCount, 2);
+    assert.equal(merged.archivedSource, true);
+
+    const rbRes = await stClient.callTool({
+      name: 'rollback_run',
+      arguments: { runId: merged.runId },
+    });
+    const rb = JSON.parse(rbRes.content[0].text);
+    assert.equal(rb.ok, true);
+    assert.equal(rb.revertedCount, 3); // 2 items restored + 1 archived list restored
+
+    const afterListsRes = await stClient.callTool({ name: 'manage_lists', arguments: { action: 'list' } });
+    const afterLists = JSON.parse(afterListsRes.content[0].text);
+    assert.equal(afterLists.lists.some((l) => l.slug === 'daily-ops' && l.itemCount === 2), true);
+
+    await Promise.all([capClient.close(), agtClient.close(), stClient.close()]);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

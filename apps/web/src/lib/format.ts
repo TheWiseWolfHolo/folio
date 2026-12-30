@@ -1,5 +1,12 @@
 import { ApiError } from './api';
-import type { CaptureKind, EnergyLevel, Horizon, ItemKind, ItemStatus, ListBucket, TriageState, WriteMode } from './types';
+import type { CaptureKind, EnergyLevel, Horizon, ItemKind, ItemStatus, ListBucket, ListKind, TriageState, WriteMode } from './types';
+
+export const LIST_KIND_LABELS: Record<ListKind, string> = {
+  system: '系统',
+  area: '领域',
+  project: '项目',
+  collection: '收藏',
+};
 
 export const HORIZON_LABELS: Record<Horizon, string> = {
   now: '现在',
@@ -132,13 +139,30 @@ const DEFAULT_LIST_ZH: Record<string, string> = {
   private: '私密',
 };
 
+const DEFAULT_LEGACY_EN: Record<string, string> = {
+  inbox: 'Inbox',
+  focus: 'Focus',
+  deploy: 'Deploy',
+  ai: 'AI',
+  fixes: 'Fixes',
+  reading: 'Reading',
+  concepts: 'Concepts',
+  people: 'People',
+  health: 'Health',
+  private: 'Private Vault',
+};
+
 export function displayListName(listOrSlug: ListBucket | string, map?: Map<string, ListBucket>): string {
   if (typeof listOrSlug === 'string') {
     const found = map?.get(listOrSlug);
-    if (found) return DEFAULT_LIST_ZH[found.slug] ?? found.name;
+    if (found) return displayListName(found);
     return DEFAULT_LIST_ZH[listOrSlug] ?? listOrSlug;
   }
-  return DEFAULT_LIST_ZH[listOrSlug.slug] ?? listOrSlug.name;
+  const legacyEn = DEFAULT_LEGACY_EN[listOrSlug.slug];
+  if (legacyEn && listOrSlug.name === legacyEn) {
+    return DEFAULT_LIST_ZH[listOrSlug.slug] ?? listOrSlug.name;
+  }
+  return listOrSlug.name || DEFAULT_LIST_ZH[listOrSlug.slug] || listOrSlug.slug;
 }
 
 export function formatLocalDateTime(iso: string): string {
@@ -200,7 +224,7 @@ export function formatAuditFieldValue(field: string, value: unknown): string {
   if (field === 'horizon') return HORIZON_LABELS[str as Horizon] ?? str;
   if (field === 'status') return STATUS_LABELS[str as ItemStatus] ?? PROPOSAL_STATUS_LABELS[str] ?? str;
   if (field === 'triageState') return TRIAGE_STATE_LABELS[str as TriageState] ?? str;
-  if (field === 'kind') return KIND_LABELS[str as ItemKind] ?? CAPTURE_KIND_LABELS[str as CaptureKind] ?? str;
+  if (field === 'kind') return KIND_LABELS[str as ItemKind] ?? CAPTURE_KIND_LABELS[str as CaptureKind] ?? LIST_KIND_LABELS[str as ListKind] ?? str;
   if (field === 'energyLevel') return ENERGY_LABELS[str as EnergyLevel] ?? str;
   if (field === 'visibility') return VISIBILITY_LABELS[str] ?? str;
   if (field === 'listSlug') return displayListName(str);

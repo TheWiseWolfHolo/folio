@@ -33,6 +33,7 @@ import { ChronographDial } from './components/ChronographDial';
 import { FolioBrandRoute, FolioGlyph } from './components/FolioMark';
 import { GlassOptics, LiquidSurface, ScrollVeil } from './components/LiquidSurface';
 import { LiquidLensBar, type LiquidLensItem } from './components/LiquidLensBar';
+import { ListGlyph } from './components/ListGlyph';
 
 const CLOSED_STATUSES = new Set(['done', 'wont_do', 'archived']);
 
@@ -74,6 +75,13 @@ export function App() {
   const [eveningExpanded, setEveningExpanded] = useState(true);
   const [doneExpanded, setDoneExpanded] = useState(false);
   const [staleExpanded, setStaleExpanded] = useState(false);
+  const [todayGrouped, setTodayGrouped] = useState(() => {
+    try {
+      return localStorage.getItem('folio-today-grouped') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [cmdOpen, setCmdOpen] = useState(false);
   const [composerSheetOpen, setComposerSheetOpen] = useState(false);
   const [composerDefaultTarget, setComposerDefaultTarget] = useState<'inbox' | 'today' | 'evening'>('inbox');
@@ -1071,7 +1079,12 @@ export function App() {
                   {it.hardDeadlineAt && (
                     <span className="deadline-chip">截止 {formatDeadline(it.hardDeadlineAt)}</span>
                   )}
-                  {it.listSlug !== 'inbox' && <span>{displayListName(it.listSlug, listsMap)}</span>}
+                  {it.listSlug !== 'inbox' && (
+                    <span className="row-list-chip">
+                      <ListGlyph list={listsMap.get(it.listSlug)} size={11.5} />
+                      <span>{displayListName(it.listSlug, listsMap)}</span>
+                    </span>
+                  )}
                 </span>
               )}
             </div>
@@ -1358,7 +1371,43 @@ export function App() {
                         <span className="ledger-head-title">
                           {focusMode === 'floor' ? '精简前三项' : '今日待办'}
                         </span>
-                        <span className="ledger-head-count">{activeFocusItems.length} 项</span>
+                        <div className="ledger-head-right">
+                          {focusMode === 'standard' && (
+                            <div className="ledger-view-toggle" role="tablist" aria-label="今日排列方式">
+                              <button
+                                type="button"
+                                role="tab"
+                                className="bare-mode-btn"
+                                aria-selected={!todayGrouped}
+                                onClick={() => {
+                                  setTodayGrouped(false);
+                                  try {
+                                    localStorage.setItem('folio-today-grouped', '0');
+                                  } catch {}
+                                }}
+                              >
+                                <span className="bare-mode-dot" aria-hidden="true" />
+                                <span>按序</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                className="bare-mode-btn"
+                                aria-selected={todayGrouped}
+                                onClick={() => {
+                                  setTodayGrouped(true);
+                                  try {
+                                    localStorage.setItem('folio-today-grouped', '1');
+                                  } catch {}
+                                }}
+                              >
+                                <span className="bare-mode-dot" aria-hidden="true" />
+                                <span>分组</span>
+                              </button>
+                            </div>
+                          )}
+                          <span className="ledger-head-count">{activeFocusItems.length} 项</span>
+                        </div>
                       </div>
                     )}
 
@@ -1427,6 +1476,37 @@ export function App() {
                             </>
                           )}
                         </div>
+                      </div>
+                    ) : focusMode === 'standard' && todayGrouped ? (
+                      <div>
+                        {Array.from(
+                          activeFocusItems.reduce((acc, it) => {
+                            const key = it.listSlug || 'inbox';
+                            const arr = acc.get(key) ?? [];
+                            arr.push(it);
+                            acc.set(key, arr);
+                            return acc;
+                          }, new Map<string, FolioItem[]>())
+                        ).map(([slug, groupItems]) => {
+                          const bucket = listsMap.get(slug);
+                          return (
+                            <div key={slug} className="today-group-block">
+                              <div className="today-group-head">
+                                <span className="today-group-title">
+                                  <ListGlyph list={bucket} size={13} />
+                                  <span>{displayListName(slug, listsMap)}</span>
+                                  <span className="mono list-index-count">{groupItems.length}</span>
+                                </span>
+                                {bucket?.description && (
+                                  <span className="today-group-desc">{bucket.description}</span>
+                                )}
+                              </div>
+                              <div className="ledger-list" role="list">
+                                {groupItems.map((it) => renderLedgerRow(it, false))}
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : (
                       <div className="ledger-list" role="list">
@@ -1591,6 +1671,11 @@ export function App() {
                   pushReceipt(`已将「${it.title.slice(0, 18)}」移至${HORIZON_LABELS[horizon]}`);
                 }
               }}
+              onListsChanged={async () => {
+                await refreshSnapshot();
+              }}
+              onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
+              onError={handleApiError}
             />
           )}
 
