@@ -10,8 +10,11 @@ struct SecuritySheet: View {
     @State private var backupProblem: String?
     @State private var revokeTarget: CapabilityTokenRecord?
     @State private var editTarget: CapabilityTokenRecord?
+    @State private var revokingId: String?
     @State private var isBackingUp = false
+    @State private var isLoadingBackups = false
     @State private var isUnpairing = false
+    @State private var isLeaving = false
     @State private var unpairProblem: String?
 
     var body: some View {
@@ -87,7 +90,16 @@ struct SecuritySheet: View {
             if model.damagedCaptures > 0 {
                 Text("\(model.damagedCaptures) 个记录文件损坏，解不开。文件还留在手机里，没有删。").font(.footnote).foregroundStyle(Palette.signalText)
             }
-            if waiting != "没有" { Button("现在上传") { Task { await model.flush() } } }
+            if waiting != "没有" {
+                Button { Task { await model.flush() } } label: {
+                    HStack {
+                        Text(model.isFlushing ? "正在上传" : "现在上传")
+                        Spacer()
+                        if model.isFlushing { ProgressView() }
+                    }
+                }
+                .disabled(model.isFlushing)
+            }
             if !FolioGroup.isShared {
                 Text("安装包没带共享容器权限，分享和小组件暂时读不到工作区。重新签名时要保留 App Group。")
                     .font(.footnote).foregroundStyle(Palette.signalText)
@@ -177,13 +189,15 @@ struct SecuritySheet: View {
                     .buttonStyle(.plain)
                     .accessibilityHint("编辑名称、权限、上限和有效期")
                     if isMine {
-                        Text("这台手机").font(.caption).foregroundStyle(Palette.sage)
+                        Text("这台手机").font(.caption).foregroundStyle(Palette.sage).lineLimit(1).fixedSize()
+                    } else if revokingId == token.id {
+                        ProgressView().frame(minWidth: 44, minHeight: 44).accessibilityLabel("正在停用")
                     } else {
                         Button("停用", role: .destructive) { revokeTarget = token }
                             .buttonStyle(.borderless)
                             .foregroundStyle(Palette.danger)
                             .frame(minWidth: 44, minHeight: 44)
-                            .disabled(model.busy.contains(token.id))
+                            .disabled(revokingId != nil)
                     }
                 }
             }
@@ -209,9 +223,12 @@ struct SecuritySheet: View {
     }
 
     private func revoke(_ token: CapabilityTokenRecord) async {
-        guard let api = model.api else { return }
+        guard let api = model.api, revokingId == nil else { return }
+        revokingId = token.id
+        defer { revokingId = nil }
         do {
             try await api.revokeToken(token.id)
+            Haptics.success()
             model.say("已停用「\(token.name)」", .done)
             await loadTokens()
         } catch { model.fail(error) }
@@ -229,7 +246,17 @@ struct SecuritySheet: View {
                 }
             }
             .disabled(isBackingUp || model.credential == nil)
-            if let backupProblem { Text(backupProblem).font(.footnote).foregroundStyle(Palette.signalText) }
+            if isLoadingBackups, backups == nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在读取备份列表…").foregroundStyle(Palette.muted)
+                }
+                .accessibilityElement(children: .combine)
+            } else if let backupProblem {
+                Button { Task { await loadBackups() } } label: { Label(backupProblem, systemImage: "arrow.clockwise") }
+                    .disabled(isLoadingBackups)
+                    .accessibilityHint("轻点重试")
+            }
             ForEach(recentBackups, id: \.self) { backup in
                 LabeledContent(backup.uploadedAt.map { Labels.relative($0) } ?? backup.key,
                                value: Int64(backup.size).formatted(.byteCount(style: .file)))
@@ -244,7 +271,9 @@ struct SecuritySheet: View {
     }
 
     private func loadBackups() async {
-        guard let api = model.api else { return }
+        guard let api = model.api, !isLoadingBackups else { return }
+        isLoadingBackups = true
+        defer { isLoadingBackups = false }
         do {
             backups = try await api.backups()
             backupProblem = nil
@@ -267,10 +296,22 @@ struct SecuritySheet: View {
     // MARK: 解除配对
 
     private var unpairSection: some View {
-        Section { Button("解除配对", role: .destructive) { isUnpairing = true } }
+        Section {
+            Button(role: .destructive) { isUnpairing = true } label: {
+                HStack {
+                    Text(isLeaving ? "正在解除" : "解除配对")
+                    Spacer()
+                    if isLeaving { ProgressView() }
+                }
+            }
+            .disabled(isLeaving)
+        }
     }
 
     private func unpair(revoking: Bool) async {
+        guard !isLeaving else { return }
+        isLeaving = true
+        defer { isLeaving = false }
         do { try await model.unpair(revoking: revoking) }
         catch let failure as PairingFailure { unpairProblem = failure.message + "，重启手机后再试一次" }
         catch { unpairProblem = FolioAPIError.message(for: error) + "。令牌还没停用，可以稍后再试，或先只清除这台手机" }

@@ -38,6 +38,31 @@ final class WireModelTests: XCTestCase {
         let snoozed: Item, completed: ItemEditReply, carryover: CarryoverReceipt, merged: ListMergeReceipt, token: Token
     }
 
+    func testSnapshotIsNotResentWhenUnchanged() async throws {
+        let body = try Fixture.data("snapshot"), tag = "\"rev-7\""
+        let api = StubServer.api { request in
+            request.value(forHTTPHeaderField: "If-None-Match") == tag ? .init(status: 304) : .init(headers: ["ETag": tag], data: body)
+        }
+        guard case .fresh(let snapshot, let etag) = try await api.snapshot(ifNoneMatch: nil) else { return XCTFail("头一次要整份取回") }
+        XCTAssertEqual(snapshot.rev, try Fixture.decode(WorkspaceSnapshot.self, "snapshot").rev)
+        XCTAssertEqual(etag, tag)
+        guard case .notModified = try await api.snapshot(ifNoneMatch: etag) else { return XCTFail("没变就沿用手上那份") }
+        guard case .fresh = try await api.snapshot(ifNoneMatch: "\"rev-6\"") else { return XCTFail("旧标记要换回新内容") }
+        XCTAssertEqual(StubServer.requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }, [nil, tag, "\"rev-6\""])
+        XCTAssertTrue(StubServer.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer t" })
+    }
+
+    /// 没带标记却收到 304，手上没有可沿用的内容，要当成出错。
+    func testUnaskedNotModifiedIsAnError() async {
+        let api = StubServer.api { _ in .init(status: 304) }
+        do {
+            _ = try await api.snapshot(ifNoneMatch: nil)
+            XCTFail("不该成功")
+        } catch {
+            XCTAssertEqual(error as? FolioAPIError, .unexpectedResponse(status: 304))
+        }
+    }
+
     func testListsCarryStyleAndState() throws {
         let replies = try Fixture.decode(Replies.self, "replies")
         let trip = replies.listCreated.list

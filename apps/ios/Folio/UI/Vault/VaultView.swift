@@ -60,7 +60,8 @@ struct VaultView: View {
     var body: some View {
         List {
             ScrollView(.horizontal) {
-                GlassPills(options: Filter.allCases, selection: filter, label: \.label) {
+                // 选了清单时筛选不生效，一个都不亮，点「全部」就退回来。
+                GlassPills(options: Filter.allCases, selection: list == nil ? filter : nil, label: \.label) {
                     filter = $0
                     list = nil
                     tag = nil
@@ -113,6 +114,7 @@ struct VaultView: View {
                             Text(Labels.list(bucket.slug, in: model.lists))
                                 .fontWeight(isOn ? .semibold : .regular)
                                 .foregroundStyle(isOn ? Palette.ink : Palette.ink2)
+                                .lineLimit(1)
                             if let count = bucket.itemCount, count > 0 {
                                 Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
                             }

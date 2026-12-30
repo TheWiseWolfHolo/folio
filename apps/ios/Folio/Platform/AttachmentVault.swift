@@ -4,79 +4,170 @@ import ImageIO
 import Observation
 import UIKit
 
-/// 下载来看的附件。解密后的内容只放在受保护的缓存目录和内存里，上锁、退到后台、换工作区时全部清掉。
-/// 能不能看由 `AppModel` 判断，这里只管存取。
+/// 下载来看的附件，公开和私密分开放。公开的跨前后台留着，换工作区才清；
+/// 私密的解密后只放在受保护的缓存目录和内存里，上锁、退到后台时全部清掉。
+/// 能不能看、算哪一类由 `AppModel` 判断，这里只管存取。
 @MainActor
 @Observable
 final class AttachmentVault {
-    private(set) var thumbnails: [String: UIImage] = [:]
-    /// 每清一次加一。正在看的界面据此收起，晚到的下载据此作废。
-    private(set) var generation = 0
+    /// 私密内容每清一次加一。正在看的界面据此收起，晚到的下载据此作废。
+    private(set) var privateGeneration = 0
 
-    @ObservationIgnored private var downloads: [String: Task<URL, Error>] = [:]
-    @ObservationIgnored private var decodings: [UUID: Task<UIImage?, Never>] = [:]
-    @ObservationIgnored private let folder = URL.cachesDirectory.appending(path: "Attachments", directoryHint: .isDirectory)
-
-    /// 上次被系统直接结束时可能没来得及清。
-    init() { try? FileManager.default.removeItem(at: folder) }
-
-    func file(for record: AttachmentRecord, using api: FolioAPI) async throws -> URL {
-        if let running = downloads[record.id] { return try await running.value }
-        let target = location(of: record), started = generation
-        if FileManager.default.fileExists(atPath: target.path(percentEncoded: false)) { return target }
-        let task = Task { () async throws -> URL in
-            let data = try await api.attachmentData(record.id)
-            // 写文件和清空都在主线程上，清空之后不会再有旧内容落盘。
-            guard !Task.isCancelled, started == generation else { throw CancellationError() }
-            try FolioGroup.prepare(folder)
-            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: target, options: [.atomic, .completeFileProtection])
-            return target
-        }
-        downloads[record.id] = task
-        defer { if started == generation { downloads[record.id] = nil } }
-        return try await task.value
+    private struct Download {
+        let ticket: UUID
+        let isPrivate: Bool
+        let task: Task<URL, Error>
     }
 
-    func loadThumbnail(for record: AttachmentRecord, using api: FolioAPI) async throws {
-        guard record.kind == .image, thumbnails[record.id] == nil else { return }
-        let image = try await self.image(for: record, longestSide: 480, using: api)
-        thumbnails[record.id] = image
+    private struct Decoding {
+        let isPrivate: Bool
+        let task: Task<UIImage?, Never>
+    }
+
+    private static let maxDownloads = 4
+
+    /// 换工作区时加一，作用同上，管的是公开附件。
+    @ObservationIgnored private var publicGeneration = 0
+    @ObservationIgnored private var downloads: [String: Download] = [:]
+    @ObservationIgnored private var decodings: [UUID: Decoding] = [:]
+    /// 上次核对过、可以留着的公开附件。
+    @ObservationIgnored private var kept: Set<String>?
+    @ObservationIgnored private var running = 0
+    @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private let publicThumbnails = AttachmentVault.thumbnailCache()
+    @ObservationIgnored private let privateThumbnails = AttachmentVault.thumbnailCache()
+    @ObservationIgnored private let disk: AttachmentDisk
+
+    /// 上次被系统直接结束时，私密的可能没来得及清。
+    init(folder: URL = URL.cachesDirectory.appending(path: "Attachments", directoryHint: .isDirectory)) {
+        disk = AttachmentDisk(root: folder)
+        disk.clearAllButPublic()
+    }
+
+    private static func thumbnailCache() -> NSCache<NSString, UIImage> {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }
+
+    private func generation(_ isPrivate: Bool) -> Int { isPrivate ? privateGeneration : publicGeneration }
+    private func thumbnails(_ isPrivate: Bool) -> NSCache<NSString, UIImage> { isPrivate ? privateThumbnails : publicThumbnails }
+
+    // MARK: 读取
+
+    func file(for record: AttachmentRecord, isPrivate: Bool, using api: FolioAPI) async throws -> URL {
+        let started = generation(isPrivate)
+        let download: Download
+        if let current = downloads[record.id], current.isPrivate == isPrivate {
+            download = current
+        } else {
+            // 刚从公开转成私密，原来那次下载不能再往公开目录里写。
+            downloads[record.id]?.task.cancel()
+            let task = Task { () async throws -> URL in
+                if let known = try await disk.find(record, isPrivate: isPrivate) { return known }
+                await takeSlot()
+                defer { freeSlot() }
+                guard !Task.isCancelled, started == generation(isPrivate) else { throw CancellationError() }
+                let data = try await api.attachmentData(record.id)
+                // 磁盘操作按主线程交代的顺序排队做。这里核对过再写，清空排在后面也会把它删掉。
+                guard !Task.isCancelled, started == generation(isPrivate) else { throw CancellationError() }
+                return try await disk.save(data, for: record, isPrivate: isPrivate)
+            }
+            download = Download(ticket: UUID(), isPrivate: isPrivate, task: task)
+            downloads[record.id] = download
+        }
+        defer { if downloads[record.id]?.ticket == download.ticket { downloads[record.id] = nil } }
+        let file = try await download.task.value
+        guard !download.task.isCancelled, started == generation(isPrivate) else { throw CancellationError() }
+        return file
+    }
+
+    func thumbnail(of id: String, isPrivate: Bool) -> UIImage? { thumbnails(isPrivate).object(forKey: id as NSString) }
+
+    func loadThumbnail(for record: AttachmentRecord, isPrivate: Bool, using api: FolioAPI) async throws -> UIImage {
+        if let known = thumbnail(of: record.id, isPrivate: isPrivate) { return known }
+        let image = try await self.image(for: record, longestSide: 480, isPrivate: isPrivate, using: api)
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+        thumbnails(isPrivate).setObject(image, forKey: record.id as NSString, cost: cost)
+        return image
     }
 
     /// 返回前再核对一次，解码期间上了锁就不交出去。
-    func image(for record: AttachmentRecord, longestSide: Int, using api: FolioAPI) async throws -> UIImage {
-        let started = generation
-        let source = try await file(for: record, using: api)
-        guard started == generation else { throw CancellationError() }
+    func image(for record: AttachmentRecord, longestSide: Int, isPrivate: Bool, using api: FolioAPI) async throws -> UIImage {
+        let started = generation(isPrivate)
+        let source = try await file(for: record, isPrivate: isPrivate, using: api)
+        guard started == generation(isPrivate) else { throw CancellationError() }
         let id = UUID(), task = Task(priority: .userInitiated) { await Self.decode(source, longestSide: longestSide) }
-        decodings[id] = task
+        decodings[id] = Decoding(isPrivate: isPrivate, task: task)
         let image = await task.value
         decodings[id] = nil
-        guard started == generation else { throw CancellationError() }
+        guard started == generation(isPrivate) else { throw CancellationError() }
         guard let image else { throw CocoaError(.fileReadCorruptFile) }
         return image
     }
 
+    /// 同时最多下四个，一屏缩略图不会把连接占满。
+    private func takeSlot() async {
+        guard running >= Self.maxDownloads else { return running += 1 }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    /// 有人在等就把名额直接交过去。
+    private func freeSlot() {
+        if waiting.isEmpty { running -= 1 } else { waiting.removeFirst().resume() }
+    }
+
+    // MARK: 清理
+
     func forget(_ id: String) {
-        thumbnails[id] = nil
-        try? FileManager.default.removeItem(at: folder.appending(path: id, directoryHint: .isDirectory))
+        downloads.removeValue(forKey: id)?.task.cancel()
+        publicThumbnails.removeObject(forKey: id as NSString)
+        privateThumbnails.removeObject(forKey: id as NSString)
+        disk.remove(id)
     }
 
-    func purge() {
-        generation += 1
-        downloads.values.forEach { $0.cancel() }
-        downloads = [:]
-        decodings.values.forEach { $0.cancel() }
-        decodings = [:]
-        thumbnails = [:]
-        try? FileManager.default.removeItem(at: folder)
+    /// 只留下名单里的公开附件。转成私密、被删掉、名单里找不到的，公开目录里的那份当场清掉。
+    func keepPublic(_ ids: Set<String>) {
+        guard ids != kept else { return }
+        if kept.map({ !$0.isSubset(of: ids) }) ?? true { publicThumbnails.removeAllObjects() }
+        kept = ids
+        for (id, download) in downloads where !download.isPrivate && !ids.contains(id) {
+            download.task.cancel()
+            downloads[id] = nil
+        }
+        disk.keepPublic(ids)
     }
 
-    private func location(of record: AttachmentRecord) -> URL {
-        let name = record.filename.components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.controlCharacters)).joined(separator: "_")
-        return folder.appending(path: record.id, directoryHint: .isDirectory)
-            .appending(path: name.isEmpty || name.hasPrefix(".") ? "附件" + name : String(name.suffix(80)), directoryHint: .notDirectory)
+    /// 上锁或退到后台。只清私密的，公开的留着。
+    func purgePrivate() {
+        privateGeneration += 1
+        cancel { $0 }
+        privateThumbnails.removeAllObjects()
+        disk.clearAllButPublic()
+    }
+
+    /// 换工作区或解除配对，一份不留。
+    func purgeAll() {
+        purgePrivate()
+        publicGeneration += 1
+        cancel { _ in true }
+        kept = nil
+        publicThumbnails.removeAllObjects()
+        disk.clear()
+    }
+
+    /// 等交代过的清理都做完。退到后台时用它撑住后台时间。
+    func settle() async { try? await disk.settle() }
+
+    private func cancel(where matches: (_ isPrivate: Bool) -> Bool) {
+        for (id, download) in downloads where matches(download.isPrivate) {
+            download.task.cancel()
+            downloads[id] = nil
+        }
+        for (id, decoding) in decodings where matches(decoding.isPrivate) {
+            decoding.task.cancel()
+            decodings[id] = nil
+        }
     }
 
     /// 在主线程之外解码。清空时会被取消，还没开始的不再读文件，已经解出来的直接丢掉。
@@ -89,5 +180,106 @@ final class AttachmentVault {
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return Task.isCancelled ? nil : UIImage(cgImage: image)
+    }
+}
+
+/// 附件缓存的磁盘部分，都在一条串行队列上做，先交代的先做完。
+private struct AttachmentDisk: Sendable {
+    private static let publicLimit = 100 * 1024 * 1024
+
+    private let root: URL
+    private let publicFolder: URL
+    private let privateFolder: URL
+    private let queue = DispatchQueue(label: "dev.holo.folio.attachments", qos: .userInitiated)
+
+    init(root: URL) {
+        self.root = root
+        publicFolder = root.appending(path: "Public", directoryHint: .isDirectory)
+        privateFolder = root.appending(path: "Private", directoryHint: .isDirectory)
+    }
+
+    private func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result { try work() }) }
+        }
+    }
+
+    func find(_ record: AttachmentRecord, isPrivate: Bool) async throws -> URL? {
+        let file = location(of: record, isPrivate: isPrivate)
+        return try await perform {
+            guard FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) else { return nil }
+            // 看过一次就算新的，清理时先删最久没看的。
+            if !isPrivate { touch(file.deletingLastPathComponent()) }
+            return file
+        }
+    }
+
+    func save(_ data: Data, for record: AttachmentRecord, isPrivate: Bool) async throws -> URL {
+        let file = location(of: record, isPrivate: isPrivate)
+        return try await perform {
+            try FolioGroup.prepare(root)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file, options: isPrivate ? [.atomic, .completeFileProtection] : FolioGroup.protection)
+            if !isPrivate {
+                touch(file.deletingLastPathComponent())
+                trim()
+            }
+            return file
+        }
+    }
+
+    func remove(_ id: String) {
+        queue.async {
+            for folder in [publicFolder, privateFolder] {
+                try? FileManager.default.removeItem(at: folder.appending(path: id, directoryHint: .isDirectory))
+            }
+        }
+    }
+
+    func keepPublic(_ ids: Set<String>) {
+        queue.async {
+            for folder in children(of: publicFolder) where !ids.contains(folder.lastPathComponent) { try? FileManager.default.removeItem(at: folder) }
+        }
+    }
+
+    /// 以前的版本把附件直接放在根目录下，也在这里一起清掉。
+    func clearAllButPublic() {
+        queue.async {
+            for folder in children(of: root) where folder.lastPathComponent != publicFolder.lastPathComponent { try? FileManager.default.removeItem(at: folder) }
+        }
+    }
+
+    func clear() { queue.async { try? FileManager.default.removeItem(at: root) } }
+
+    func settle() async throws { try await perform {} }
+
+    private func location(of record: AttachmentRecord, isPrivate: Bool) -> URL {
+        let name = record.filename.components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.controlCharacters)).joined(separator: "_")
+        return (isPrivate ? privateFolder : publicFolder).appending(path: record.id, directoryHint: .isDirectory)
+            .appending(path: name.isEmpty || name.hasPrefix(".") ? "附件" + name : String(name.suffix(80)), directoryHint: .notDirectory)
+    }
+
+    private func children(of folder: URL, keys: [URLResourceKey] = []) -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)) ?? []
+    }
+
+    private func touch(_ folder: URL) {
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: folder.path(percentEncoded: false))
+    }
+
+    /// 超过上限时从最久没看的删起。
+    private func trim() {
+        let entries = children(of: publicFolder, keys: [.contentModificationDateKey]).map { folder in
+            let size = children(of: folder, keys: [.fileSizeKey]).reduce(0) {
+                $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
+            let seen = (try? folder.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            return (folder: folder, size: size, seen: seen)
+        }
+        var total = entries.reduce(0) { $0 + $1.size }
+        for entry in entries.sorted(by: { $0.seen < $1.seen }) where total > Self.publicLimit {
+            try? FileManager.default.removeItem(at: entry.folder)
+            total -= entry.size
+        }
     }
 }

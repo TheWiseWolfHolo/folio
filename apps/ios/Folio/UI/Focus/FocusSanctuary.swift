@@ -1,9 +1,11 @@
 import SwiftUI
+import UIKit
 
 struct FocusSanctuary: View {
     @Environment(AppModel.self) private var model
     @Environment(FocusController.self) private var focus
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     @State private var isCapturing = false
     @State private var isEnding = false
 
@@ -14,22 +16,31 @@ struct FocusSanctuary: View {
         }
         .safeAreaInset(edge: .top) { topBar }
         .onChange(of: focus.session == nil) { _, ended in if ended { dismiss() } }
+        // 计时走着、这一页开着时不自动熄屏。离开或切到后台就还给系统。
+        .onChange(of: focus.isRunning && phase == .active, initial: true) { _, keepsAwake in
+            UIApplication.shared.isIdleTimerDisabled = keepsAwake
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .sheet(isPresented: $isCapturing) {
             CaptureSheet(seed: CaptureSeed()).folioOverlays()
         }
         .confirmationDialog("结束这次专注？", isPresented: $isEnding, titleVisibility: .visible) {
-            Button("做完了") { Task { await model.completeFocusedItem() } }
-            Button("先到这里，事情还没完") { focus.end() }
+            if focus.session?.itemId != nil { Button("做完了") { Task { await model.completeFocusedItem() } } }
+            Button(focus.session?.itemId == nil ? "结束专注" : "先到这里，事情还没完") { focus.end() }
             Button("继续专注", role: .cancel) {}
         }
     }
 
     private var topBar: some View {
-        HStack {
-            Button { dismiss() } label: { Image(systemName: "chevron.down").frame(width: 28, height: 28) }
-                .accessibilityLabel("收起，计时继续")
-            Spacer()
-            Button { isCapturing = true } label: { Label("记下杂念", systemImage: "square.and.pencil").frame(minHeight: 28) }
+        GlassEffectContainer {
+            HStack {
+                Button { dismiss() } label: { Image(systemName: "chevron.down").frame(width: 28, height: 28) }
+                    .accessibilityLabel("收起，计时继续")
+                Spacer()
+                Button { isCapturing = true } label: {
+                    Label("记下杂念", systemImage: "square.and.pencil").lineLimit(1).frame(minHeight: 28)
+                }
+            }
         }
         .buttonStyle(.glass)
         .padding(.horizontal, 20)
@@ -55,11 +66,13 @@ struct FocusSanctuary: View {
                     VernierRuler(minutes: session.clock.minutes, scrub: { focus.scrub(to: $0) }, commit: { focus.commit() })
                         .transition(.opacity)
                 }
-                GlassPills(options: FocusClock.presets, selection: session.clock.minutes, label: { "\($0) 分" }) { minutes in
-                    let wasRunning = session.clock.isRunning
-                    focus.scrub(to: minutes)
-                    if wasRunning { focus.toggle() } else { focus.commit() }
+                ViewThatFits(in: .horizontal) {
+                    presets(session.clock)
+                    ScrollView(.horizontal) { presets(session.clock) }.scrollIndicators(.hidden).scrollClipDisabled()
                 }
+                // 走着的时候点到会打断计时，先暂停才能换。
+                .disabled(session.clock.isRunning)
+                .opacity(session.clock.isRunning ? 0.45 : 1)
                 controls(session.clock)
             }
             .frame(maxWidth: .infinity)
@@ -68,6 +81,14 @@ struct FocusSanctuary: View {
             .animation(.snappy, value: session.clock.isRunning)
         }
         .scrollBounceBehavior(.basedOnSize)
+        .scrollEdgeEffectStyle(.soft, for: .top)
+    }
+
+    private func presets(_ clock: FocusClock) -> some View {
+        GlassPills(options: FocusClock.presets, selection: clock.minutes, label: { "\($0) 分" }) { minutes in
+            focus.scrub(to: minutes)
+            focus.commit()
+        }
     }
 
     private func controls(_ clock: FocusClock) -> some View {
@@ -132,14 +153,15 @@ private struct FocusDialView: View {
                 .gesture(drag(in: box.size), isEnabled: !clock.isRunning)
             }
             .aspectRatio(1, contentMode: .fit)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("剩余时间")
-        .accessibilityValue(FocusClock.text(clock.remaining()))
-        .accessibilityAdjustableAction { direction in
-            guard !clock.isRunning else { return }
-            scrub(FocusClock.clamp(clock.minutes + (direction == .increment ? 5 : -5)))
-            commit()
+            // 放在时间线里面，旁白读到的才是此刻的剩余时间。
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("剩余时间")
+            .accessibilityValue(FocusClock.text(remaining))
+            .accessibilityAdjustableAction { direction in
+                guard !clock.isRunning else { return }
+                scrub(FocusClock.clamp(clock.minutes + (direction == .increment ? 5 : -5)))
+                commit()
+            }
         }
     }
 

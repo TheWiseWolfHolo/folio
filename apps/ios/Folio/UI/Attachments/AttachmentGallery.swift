@@ -11,11 +11,13 @@ struct AttachmentGallery: View {
     @State private var viewing: AttachmentRecord?
     @State private var previewing: Preview?
     @State private var deleting: AttachmentRecord?
+    /// 正在下载、下完就打开预览的文件。
+    @State private var opening: String?
 
     private struct Preview: Identifiable {
-        let id: String
-        let name: String
+        let record: AttachmentRecord
         let file: URL
+        var id: String { record.id }
     }
 
     private var visible: [AttachmentRecord] { records.filter { !model.isMasked($0) } }
@@ -46,19 +48,21 @@ struct AttachmentGallery: View {
             }
             ForEach(visible.filter { $0.kind == .file }) { file in
                 Button { Task { await preview(file) } } label: { fileRow(file) }
+                    .disabled(opening != nil)
                     .contextMenu { if canDelete { deleteButton(file) } }
             }
         }
         .buttonStyle(.plain)
-        .onChange(of: model.vault.generation) {
-            viewing = nil
-            previewing = nil
-            deleting = nil
+        // 公开的接着看，私密的收起来。
+        .onChange(of: model.vault.privateGeneration) {
+            if !records.allSatisfy({ $0.kind != .image || model.survivesLock($0) }) { viewing = nil }
+            if let previewing, !model.survivesLock(previewing.record) { self.previewing = nil }
+            if let deleting, !model.survivesLock(deleting) { self.deleting = nil }
         }
         .fullScreenCover(item: $viewing) { first in
             ImageViewer(images: images, first: first).folioOverlays()
         }
-        .fullScreenCover(item: $previewing) { FileViewer(name: $0.name, file: $0.file).folioOverlays() }
+        .fullScreenCover(item: $previewing) { FileViewer(record: $0.record, file: $0.file).folioOverlays() }
         .confirmationDialog("删除「\(deleting?.filename ?? "")」？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                             titleVisibility: .visible, presenting: deleting) { record in
             Button("删除附件", role: .destructive) { Task { _ = await model.delete(record) } }
@@ -75,19 +79,27 @@ struct AttachmentGallery: View {
             Image(systemName: AttachmentText.symbol(.file)).foregroundStyle(Palette.muted)
             Text(record.filename).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
-            Text(AttachmentText.size(record.sizeBytes)).font(.caption).foregroundStyle(Palette.muted)
+            if opening == record.id {
+                ProgressView()
+            } else {
+                Text(AttachmentText.size(record.sizeBytes)).font(.caption).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+            }
         }
         .font(.subheadline)
         .frame(minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityHint("打开预览")
+        .accessibilityValue(opening == record.id ? "正在下载" : "")
     }
 
     private func preview(_ record: AttachmentRecord) async {
+        guard opening == nil else { return }
+        opening = record.id
+        defer { opening = nil }
         do {
             let file = try await model.file(for: record)
-            previewing = Preview(id: record.id, name: record.filename, file: file)
+            previewing = Preview(record: record, file: file)
         } catch is CancellationError {
         } catch { model.fail(error) }
     }
@@ -104,6 +116,7 @@ private struct AttachmentThumbnail: View {
     let record: AttachmentRecord
     let open: () -> Void
     @Environment(AppModel.self) private var model
+    @State private var image: UIImage?
     @State private var hasFailed = false
 
     var body: some View {
@@ -111,7 +124,7 @@ private struct AttachmentThumbnail: View {
             Rectangle().fill(Palette.well)
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
-                    if let image = model.thumbnail(for: record) {
+                    if !model.isMasked(record), let image = image ?? model.thumbnail(for: record) {
                         Image(uiImage: image).resizable().scaledToFill()
                     } else if hasFailed {
                         Image(systemName: "photo.badge.exclamationmark").foregroundStyle(Palette.muted)
@@ -123,10 +136,11 @@ private struct AttachmentThumbnail: View {
                 .contentShape(RoundedRectangle(cornerRadius: 10))
         }
         .accessibilityLabel("图片 \(record.filename)")
-        .task(id: LoadKey(id: record.id, generation: model.vault.generation, isActive: model.isActive)) {
-            guard model.isActive else { return }
+        .onChange(of: model.vault.privateGeneration) { if !model.survivesLock(record) { image = nil } }
+        .task(id: LoadKey(id: record.id, generation: model.vault.privateGeneration, isActive: model.isActive)) {
+            guard model.isActive, image == nil || !model.survivesLock(record) else { return }
             do {
-                try await model.loadThumbnail(for: record)
+                image = try await model.loadThumbnail(for: record)
                 hasFailed = false
             } catch is CancellationError {
             } catch { hasFailed = true }
@@ -157,23 +171,21 @@ private struct AudioClipRow: View {
                 }
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放 \(record.filename)")
                 if player.isLoaded {
-                    Slider(value: Binding(get: { player.position }, set: { player.seek(to: $0) }), in: 0...max(0.1, player.duration))
-                        .tint(Palette.signal)
-                        .accessibilityLabel("播放进度")
+                    ClipSlider(player: player)
                 } else {
                     Text(record.filename).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                 }
                 Text(AttachmentText.clock(player.isLoaded ? player.position : length) + (player.isLoaded ? " / " + AttachmentText.clock(length) : ""))
-                    .font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
+                    .font(.caption.monospacedDigit()).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
             }
             if let transcript = record.transcript, !transcript.isEmpty {
                 Text(transcript).font(.footnote).foregroundStyle(Palette.ink2).textSelection(.enabled)
             }
         }
         .font(.subheadline)
-        // 上锁或退到后台时立刻停下，内存里的声音也放掉。
-        .onChange(of: model.vault.generation) { player.unload() }
+        // 上锁或退到后台时立刻停下，私密的连内存里的声音也放掉。
+        .onChange(of: model.vault.privateGeneration) { if model.survivesLock(record) { player.pause() } else { player.unload() } }
         .onDisappear { player.unload() }
     }
 
@@ -183,7 +195,7 @@ private struct AudioClipRow: View {
             if !player.isLoaded {
                 isLoading = true
                 defer { isLoading = false }
-                try player.load(await model.file(for: record))
+                try await player.load(try await model.file(for: record))
             }
             try player.toggle()
         } catch is CancellationError {
@@ -228,7 +240,7 @@ private struct ImageViewer: View {
             guard let record = images.first(where: { $0.id == current }) else { return }
             shared = try? await model.file(for: record)
         }
-        .onChange(of: model.vault.generation) { dismiss() }
+        .onChange(of: model.vault.privateGeneration) { if !images.allSatisfy({ model.survivesLock($0) }) { dismiss() } }
     }
 }
 
@@ -237,23 +249,33 @@ private struct ImagePage: View {
     @Environment(AppModel.self) private var model
     @State private var image: UIImage?
     @State private var problem: String?
+    @State private var attempt = 0
 
     var body: some View {
         ZStack {
             if let image {
                 ZoomableImage(image: image).accessibilityLabel(record.filename)
             } else if let problem {
-                Text(problem).font(.subheadline).foregroundStyle(.white)
+                VStack(spacing: 12) {
+                    Text(problem).font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
+                    Button("重试", systemImage: "arrow.clockwise") {
+                        self.problem = nil
+                        attempt += 1
+                    }
+                    .buttonStyle(.glass)
+                }
+                .padding(24)
             } else {
                 ProgressView().tint(.white)
             }
         }
-        .task {
+        .task(id: attempt) {
+            guard image == nil else { return }
             do { image = try await model.image(for: record) }
             catch is CancellationError {}
             catch { problem = (error as? FolioAPIError)?.message ?? "这张图打不开" }
         }
-        .onChange(of: model.vault.generation) { image = nil }
+        .onChange(of: model.vault.privateGeneration) { if !model.survivesLock(record) { image = nil } }
     }
 }
 
@@ -305,7 +327,7 @@ private struct ZoomableImage: UIViewRepresentable {
 
 /// 文件预览套在自己的页面里，切走时和别处一样会被遮住。
 private struct FileViewer: View {
-    let name: String
+    let record: AttachmentRecord
     let file: URL
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -314,14 +336,14 @@ private struct FileViewer: View {
         NavigationStack {
             QuickLookPage(file: file)
                 .ignoresSafeArea(edges: .bottom)
-                .navigationTitle(name)
+                .navigationTitle(record.filename)
                 .toolbarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("关闭", systemImage: "xmark") { dismiss() } }
                     ToolbarItem(placement: .topBarTrailing) { ShareLink(item: file) }
                 }
         }
-        .onChange(of: model.vault.generation) { dismiss() }
+        .onChange(of: model.vault.privateGeneration) { if !model.survivesLock(record) { dismiss() } }
     }
 }
 
@@ -363,17 +385,24 @@ struct QueuedAttachmentRow: View {
                 Text(attachment.isPrivate && !gate.isOpen ? "私密附件" : attachment.filename)
                     .foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
-                Text(AttachmentText.size(attachment.sizeBytes)).font(.caption).foregroundStyle(Palette.muted)
+                Text(AttachmentText.size(attachment.sizeBytes)).font(.caption).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
             }
-            Text(attachment.rejection ?? model.attachmentProblem ?? "存在手机里，联网后自动上传")
-                .font(.caption).foregroundStyle(attachment.rejection == nil ? Palette.muted : Palette.signalText)
+            if attachment.rejection == nil, let sent = model.uploads[attachment.id] {
+                UploadProgress(sent: sent)
+            } else {
+                Text(attachment.rejection ?? model.attachmentProblem ?? (model.isFlushing ? "排队等上传" : "存在手机里，联网后自动上传"))
+                    .font(.caption).foregroundStyle(attachment.rejection == nil ? Palette.muted : Palette.signalText)
+            }
             if attachment.rejection != nil {
-                HStack(spacing: 8) {
-                    Button("再试一次") { model.retryRejected(attachment) }
-                    Spacer(minLength: 0)
-                    Button("丢弃", role: .destructive) { isDiscarding = true }
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button("再试一次") { model.retryRejected(attachment) }
+                        Spacer(minLength: 0)
+                        Button("丢弃", role: .destructive) { isDiscarding = true }
+                    }
+                    .lineLimit(1)
+                    .buttonStyle(.glass)
                 }
-                .buttonStyle(.glass)
             }
         }
         .font(.subheadline)
@@ -382,5 +411,29 @@ struct QueuedAttachmentRow: View {
             Button("丢弃这个附件", role: .destructive) { model.discard(attachment) }
             Button("留着", role: .cancel) {}
         }
+    }
+}
+
+/// 刚开始和已经送完、等服务器收下的这两头没有确切进度，用不确定的样式。
+private struct UploadProgress: View {
+    let sent: Double
+
+    private var isMoving: Bool { sent > 0 && sent < 1 }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if isMoving {
+                ProgressView(value: sent).tint(Palette.signal).animation(.linear(duration: 0.15), value: sent)
+                Text(sent, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+            } else {
+                ProgressView().controlSize(.small)
+                Text(sent >= 1 ? "已送出，等服务器收下" : "正在上传")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(Palette.muted)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在上传")
+        .accessibilityValue(Text(sent, format: .percent.precision(.fractionLength(0))))
     }
 }

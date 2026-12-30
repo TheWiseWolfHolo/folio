@@ -55,7 +55,9 @@ struct GlanceProvider: TimelineProvider {
 struct TodayWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: FolioWidgetKind.today, provider: GlanceProvider()) { entry in
-            TodayWidgetView(entry: entry).containerBackground(for: .widget) { Palette.canvas }
+            TodayWidgetView(entry: entry)
+                .widgetURL(URL(string: "folio://today"))
+                .containerBackground(for: .widget) { Palette.canvas }
         }
         .configurationDisplayName("今日三件")
         .description("今天最要紧的三件事，做完直接勾掉。")
@@ -180,14 +182,17 @@ private struct InboxWidgetView: View {
         } else {
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(count)").font(.system(size: 46, design: .serif).monospacedDigit()).foregroundStyle(Palette.ink)
+                    .lineLimit(1).minimumScaleFactor(0.6).widgetAccentable()
                 Text(entry.glance == nil ? "打开 Folio 完成配对" : count == 0 ? "收件箱已清空" : "条等着整理")
-                    .font(.footnote).foregroundStyle(Palette.muted)
+                    .font(.footnote).foregroundStyle(Palette.muted).lineLimit(2).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button(intent: OpenCaptureIntent(dictate: false)) {
-                        Label("记一条", systemImage: "square.and.pencil").font(.footnote.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 28)
+                        Text("记一条").font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .widgetAccentable()
                     }
-                    Button(intent: OpenCaptureIntent(dictate: true)) { Image(systemName: "mic.fill").frame(minHeight: 28) }
+                    Button(intent: OpenCaptureIntent(dictate: true)) { Image(systemName: "mic.fill").frame(minHeight: 28).widgetAccentable() }
                         .accessibilityLabel("说一条")
                 }
                 .tint(Palette.signal)

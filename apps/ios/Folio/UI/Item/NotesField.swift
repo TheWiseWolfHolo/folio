@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 备注。平时是排好版的只读内容，链接能点；点其他地方进入编辑，离开时自动存。
+/// 备注。平时是排好版的只读内容，链接能点、文字能选；点「编辑」才能改，离开时自动存。
 struct NotesField: View {
     @Binding var text: String
     let commit: () -> Void
@@ -19,16 +19,23 @@ struct NotesField: View {
                 }
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(SafeMarkdown.blocks(text).enumerated()), id: \.offset) { block($1) }
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(SafeMarkdown.blocks(text).enumerated()), id: \.offset) { block($1) }
+                }
+                .textSelection(.enabled)
+                Button("编辑", systemImage: "pencil") { isEditing = true }
+                    .font(.subheadline)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Palette.signalText)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("编辑备注")
             }
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
-            .contentShape(Rectangle())
-            .onTapGesture { isEditing = true }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .tint(Palette.signalText)
             .environment(\.openURL, OpenURLAction { url in
                 SafeMarkdown.link(url.absoluteString) == nil ? .discarded : .systemAction
             })
-            .accessibilityAction(named: "编辑备注") { isEditing = true }
         }
     }
 

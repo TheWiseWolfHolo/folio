@@ -19,9 +19,14 @@ struct TodayView: View {
             DayHeader(open: open, done: TodayPlan.done(model.items).count, capacity: model.settings?.todayCapacityLimit ?? 5)
                 .paperRow(top: 4, bottom: 18)
                 .listRowSeparator(.hidden)
-            GlassPills(options: FocusMode.allCases, selection: model.mode, label: \.label) { mode in
-                Task { await model.setMode(mode) }
+            ScrollView(.horizontal) {
+                GlassPills(options: FocusMode.allCases, selection: model.mode, label: \.label) { mode in
+                    Task { await model.setMode(mode) }
+                }
             }
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .scrollClipDisabled()
             .paperRow(bottom: 12)
             .listRowSeparator(.hidden)
             SyncNotice().paperRow().listRowSeparator(.hidden)
@@ -231,6 +236,8 @@ private struct ArrangeBar: View {
             Text(label)
                 .font(.footnote.weight(isOn ? .semibold : .regular))
                 .foregroundStyle(isOn ? Palette.ink : Palette.muted)
+                .lineLimit(1)
+                .fixedSize()
                 .padding(.bottom, 3)
                 .overlay(alignment: .bottom) { if isOn { Palette.signal.frame(height: 1.5) } }
                 .frame(minHeight: 44)
@@ -249,18 +256,19 @@ private struct CarryoverStrip: View {
     var body: some View {
         if let brief = model.snapshot?.resurface, brief.carryoverTotal > 0 {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 14) {
-                    Button { withAnimation(.snappy) { isExpanded.toggle() } } label: {
-                        HStack(spacing: 6) {
-                            Text("昨天留下 \(brief.carryoverTotal) 件").foregroundStyle(Palette.ink2)
-                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Palette.muted)
-                                .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                Button { withAnimation(.snappy) { isExpanded.toggle() } } label: {
+                    HStack(spacing: 6) {
+                        Text("昨天留下 \(brief.carryoverTotal) 件").foregroundStyle(Palette.ink2)
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Palette.muted)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        Spacer(minLength: 0)
+                        if model.busy.contains("carryover") { ProgressView().controlSize(.small) }
                     }
-                    .accessibilityValue(isExpanded ? "已展开" : "已收起")
-                    Spacer(minLength: 0)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityValue(isExpanded ? "已展开" : "已收起")
+                FlowLayout(spacing: 20) {
                     choice("全留今日") { await model.carryOver(.keepToday) }
                     choice("放进近期") { await model.carryOver(.deferSoon) }
                 }
@@ -281,13 +289,15 @@ private struct CarryoverStrip: View {
     }
 
     private func row(_ item: FolioItem) -> some View {
-        HStack(spacing: 14) {
-            Text(model.title(of: item)).font(.subheadline).foregroundStyle(Palette.ink).lineLimit(2)
-            Spacer(minLength: 0)
-            choice("留今日") { await model.carryOver(.keepToday, ids: [item.id]) }
-            choice("近期") { await model.carryOver(.deferSoon, ids: [item.id]) }
-            choice("以后") { await model.carryOver(.deferSomeday, ids: [item.id]) }
+        VStack(alignment: .leading, spacing: 0) {
+            Text(model.title(of: item)).font(.subheadline).foregroundStyle(Palette.ink).lineLimit(2).padding(.top, 12)
+            FlowLayout(spacing: 20) {
+                choice("留今日") { await model.carryOver(.keepToday, ids: [item.id]) }
+                choice("近期") { await model.carryOver(.deferSoon, ids: [item.id]) }
+                choice("以后") { await model.carryOver(.deferSomeday, ids: [item.id]) }
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .top) { Palette.line.frame(height: 1) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(model.title(of: item))
@@ -295,7 +305,8 @@ private struct CarryoverStrip: View {
 
     private func choice(_ label: String, _ work: @escaping () async -> Void) -> some View {
         Button { Task { await work() } } label: {
-            Text(label).foregroundStyle(Palette.signalText).frame(minHeight: 44).contentShape(Rectangle())
+            Text(label).foregroundStyle(Palette.signalText).lineLimit(1).fixedSize()
+                .frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle())
         }
     }
 }
@@ -338,6 +349,7 @@ private struct NudgeStrip: View {
 /// 专注模式只留一件事。
 private struct OneThing: View {
     @Environment(AppModel.self) private var model
+    @Environment(BiometricGate.self) private var gate
     let item: FolioItem
 
     var body: some View {
@@ -350,8 +362,13 @@ private struct OneThing: View {
                     Text(step).font(.title3).foregroundStyle(Palette.ink2)
                 }
             }
+            if model.isMasked(item) {
+                Button { Task { await gate.unlock() } } label: { Label("验证后查看", systemImage: "lock").frame(minHeight: 32) }
+                    .buttonStyle(.glass)
+                if let problem = gate.problem { Text(problem).font(.footnote).foregroundStyle(Palette.signalText) }
+            }
             GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
+                FlowLayout(spacing: 10) {
                     Button { model.startFocus(item) } label: {
                         Label("专注 \(FocusClock.clamp(item.effortMin ?? 25)) 分", systemImage: "timer").frame(minHeight: 32)
                     }
@@ -360,6 +377,7 @@ private struct OneThing: View {
                         Label("完成", systemImage: "checkmark").frame(minHeight: 32)
                     }
                     .buttonStyle(.glass)
+                    .disabled(model.busy.contains(item.id))
                     Button { model.present(.item(item.id)) } label: {
                         Image(systemName: "ellipsis").frame(minWidth: 24, minHeight: 32)
                     }
@@ -367,6 +385,7 @@ private struct OneThing: View {
                     .disabled(model.isMasked(item))
                     .accessibilityLabel("查看详情")
                 }
+                .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -139,6 +139,15 @@ struct CaptureOutbox: Sendable {
         var stoppedBy: FolioAPIError?
     }
 
+    /// 一次读出来的队列全貌。
+    struct Listing: Sendable {
+        var pending: [QueuedCapture] = []
+        var rejected: [QueuedCapture] = []
+        /// 属于其他工作区的，按地址统计。
+        var foreign: [String: Int] = [:]
+        var damagedCount = 0
+    }
+
     /// 原文送达后得到的编号。附件要靠它才知道挂到哪条记录上。
     struct Binding: Codable, Equatable, Identifiable, Sendable {
         let id: String
@@ -177,10 +186,19 @@ struct CaptureOutbox: Sendable {
     func rejected(for workspace: String?) -> [QueuedCapture] { read(rejectedFolder).filter { $0.belongs(to: workspace) } }
 
     /// 留在手机里、属于其他工作区的条数，按地址统计。
-    func foreign(to workspace: String?) -> [String: Int] {
-        (read(pendingFolder) + read(rejectedFolder)).reduce(into: [:]) { counts, capture in
+    func foreign(to workspace: String?) -> [String: Int] { Self.foreign(read(pendingFolder) + read(rejectedFolder), to: workspace) }
+
+    private static func foreign(_ captures: [QueuedCapture], to workspace: String?) -> [String: Int] {
+        captures.reduce(into: [:]) { counts, capture in
             if let owner = capture.workspace, owner != workspace { counts[owner, default: 0] += 1 }
         }
+    }
+
+    /// 每个目录只读一遍。
+    func listing(for workspace: String?) -> Listing {
+        let waiting = read(pendingFolder), refused = read(rejectedFolder)
+        return Listing(pending: waiting.filter { $0.belongs(to: workspace) }, rejected: refused.filter { $0.belongs(to: workspace) },
+                       foreign: Self.foreign(waiting + refused, to: workspace), damagedCount: damagedCount)
     }
 
     /// 内容损坏、解不开的文件数。文件原样留在 Damaged 目录。

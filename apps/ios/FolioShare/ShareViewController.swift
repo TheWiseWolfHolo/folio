@@ -70,13 +70,18 @@ final class ShareViewController: UIViewController {
             guard provider.canLoadObject(ofClass: UIImage.self) else { return continuation.resume(returning: nil) }
             _ = provider.loadObject(ofClass: UIImage.self) { image, _ in
                 continuation.resume(returning: autoreleasepool {
-                    (image as? UIImage).flatMap(Self.shrunk).flatMap { AttachmentDraft.image($0, name: name) }
+                    (image as? UIImage).flatMap(Self.shrunk).map { AttachmentDraft(filename: Self.jpegName(name), mimeType: "image/jpeg", data: $0) }
                 })
             }
         }
     }
 
-    /// 先画成小图再编码，不给原尺寸的图另编一份。
+    private nonisolated static func jpegName(_ name: String) -> String {
+        let stem = (name as NSString).deletingPathExtension
+        return (stem.isEmpty ? "图片" : stem) + ".jpg"
+    }
+
+    /// 先画成小图，直接编成 JPEG，不经过 PNG 再压一遍。透明处垫白。
     private nonisolated static func shrunk(_ image: UIImage) -> Data? {
         let width = image.size.width * image.scale, height = image.size.height * image.scale
         guard width >= 1, height >= 1 else { return nil }
@@ -84,7 +89,12 @@ final class ShareViewController: UIViewController {
         let size = CGSize(width: max(1, (width * ratio).rounded()), height: max(1, (height * ratio).rounded()))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        return UIGraphicsImageRenderer(size: size, format: format).pngData { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.82) { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
     }
 
     private nonisolated static func loadText(_ provider: NSItemProvider) async -> String? {

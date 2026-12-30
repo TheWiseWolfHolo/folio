@@ -115,7 +115,7 @@ struct PairingView: View {
                     .textSelection(.enabled)
             }
             Text("之后记下的内容都会发到这里，先确认地址是你自己的。").font(.subheadline).foregroundStyle(Palette.ink2)
-            HStack(spacing: 10) {
+            ActionRow {
                 Button { Task { await pair(link) } } label: { Text("连接").frame(minWidth: 64, minHeight: 32) }
                     .buttonStyle(.glassProminent)
                 Button { model.pairRequest = nil } label: { Text("不是我的").frame(minHeight: 32) }

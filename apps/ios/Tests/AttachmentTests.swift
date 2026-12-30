@@ -141,6 +141,9 @@ final class AttachmentTests: XCTestCase {
         XCTAssertTrue(outbox.pending(for: home).isEmpty)
         XCTAssertEqual(outbox.pending(for: elsewhere).count, 1)
         XCTAssertEqual(outbox.foreign(to: home), [elsewhere: 1])
+        XCTAssertEqual(outbox.listing(for: home).foreign, [elsewhere: 1])
+        XCTAssertTrue(outbox.listing(for: home).pending.isEmpty)
+        XCTAssertEqual(outbox.listing(for: elsewhere).pending, outbox.pending(for: elsewhere))
     }
 
     func testTransientFailuresKeepTheFile() async throws {
@@ -163,6 +166,7 @@ final class AttachmentTests: XCTestCase {
         let report = await outbox.flush(using: server, workspace: home, captures: captures)
         XCTAssertNotNil(report.rejected[saved.id])
         XCTAssertEqual(outbox.rejected(for: home).map(\.id), [saved.id])
+        XCTAssertEqual(outbox.listing(for: home).rejected.map(\.id), [saved.id])
         XCTAssertNotNil(outbox.data(of: saved.id))
 
         await server.fail(nil)
@@ -333,5 +337,82 @@ final class AttachmentTests: XCTestCase {
         let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         return CGSize(width: image.width, height: image.height)
+    }
+
+    // MARK: 下载缓存
+
+    private func record(_ id: String) -> AttachmentRecord {
+        AttachmentRecord(id: id, captureId: nil, itemId: "itm_1", filename: id + ".txt", mimeType: "text/plain", kind: .file, sizeBytes: 6,
+                         sha256: "", storageKey: "", visibility: .standard, encrypted: false, durationMs: nil, transcript: nil,
+                         actorId: "act_1", createdAt: "2026-12-30T07:00:00Z")
+    }
+
+    private func exists(_ file: URL) -> Bool { FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) }
+
+    @MainActor
+    func testLockingClearsPrivateCopiesAndKeepsPublicOnes() async throws {
+        let api = StubServer.api { _ in .init(data: Data("内容".utf8)) }
+        let root = folder.appending(path: "Vault", directoryHint: .isDirectory)
+        let vault = AttachmentVault(folder: root)
+        let open = try await vault.file(for: record("att_open"), isPrivate: false, using: api)
+        let secret = try await vault.file(for: record("att_secret"), isPrivate: true, using: api)
+        XCTAssertTrue(exists(open) && exists(secret))
+
+        let before = vault.privateGeneration
+        vault.purgePrivate()
+        await vault.settle()
+        XCTAssertGreaterThan(vault.privateGeneration, before)
+        XCTAssertTrue(exists(open), "公开的切后台不删")
+        XCTAssertFalse(exists(secret))
+
+        let again = try await vault.file(for: record("att_open"), isPrivate: false, using: api)
+        XCTAssertEqual(again, open)
+        XCTAssertEqual(StubServer.requests.count, 2, "公开的回来直接用，不重新下")
+        _ = try await vault.file(for: record("att_secret"), isPrivate: true, using: api)
+        XCTAssertEqual(StubServer.requests.count, 3, "私密的要重新取")
+
+        // 上次没来得及清就被系统结束，下次启动补清私密的。
+        let restarted = AttachmentVault(folder: root)
+        await restarted.settle()
+        XCTAssertTrue(exists(open))
+        XCTAssertFalse(exists(secret))
+    }
+
+    @MainActor
+    func testPublicCopyGoesOnceItTurnsPrivateOrTheWorkspaceChanges() async throws {
+        let api = StubServer.api { _ in .init(data: Data("内容".utf8)) }
+        let vault = AttachmentVault(folder: folder.appending(path: "Vault", directoryHint: .isDirectory))
+        let first = try await vault.file(for: record("att_1"), isPrivate: false, using: api)
+        let second = try await vault.file(for: record("att_2"), isPrivate: false, using: api)
+        vault.keepPublic(["att_2"])
+        await vault.settle()
+        XCTAssertFalse(exists(first), "不在公开名单里的当场清掉")
+        XCTAssertTrue(exists(second))
+
+        vault.purgeAll()
+        await vault.settle()
+        XCTAssertFalse(exists(second))
+    }
+
+    @MainActor
+    func testDownloadFinishingAfterLockIsDiscarded() async throws {
+        let arrived = expectation(description: "请求已发出"), gate = DispatchSemaphore(value: 0)
+        let api = StubServer.api { _ in
+            arrived.fulfill()
+            _ = gate.wait(timeout: .now() + 5)
+            return .init(data: Data("内容".utf8))
+        }
+        let root = folder.appending(path: "Vault", directoryHint: .isDirectory)
+        let vault = AttachmentVault(folder: root), secret = record("att_secret")
+        let download = Task { try await vault.file(for: secret, isPrivate: true, using: api) }
+        await fulfillment(of: [arrived], timeout: 5)
+        vault.purgePrivate()
+        gate.signal()
+        do {
+            _ = try await download.value
+            XCTFail("上锁之后不该再交出文件")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        await vault.settle()
+        XCTAssertFalse(exists(root.appending(path: "Private/att_secret", directoryHint: .isDirectory)))
     }
 }

@@ -10,6 +10,7 @@ extension View {
             .scrollContentBackground(.hidden)
             .background { PaperBackground() }
             .scrollEdgeEffectStyle(.soft, for: .all)
+            .scrollDismissesKeyboard(.interactively)
     }
 
     func paperRow(top: CGFloat = 0, bottom: CGFloat = 0) -> some View {
@@ -21,16 +22,37 @@ extension View {
     func folioToolbar() -> some View { modifier(FolioToolbar()) }
 }
 
+/// 页面和弹出层按出现的先后叠着，回执只在最上面那层显示。
+@MainActor
+@Observable
+private final class LayerStack {
+    static let shared = LayerStack()
+
+    private var layers: [UUID] = []
+    /// 念过的回执，换到另一层显示时不再念一遍。
+    @ObservationIgnored var announced: UUID?
+
+    var top: UUID? { layers.last }
+
+    func push(_ id: UUID) { if !layers.contains(id) { layers.append(id) } }
+    func pop(_ id: UUID) { layers.removeAll { $0 == id } }
+}
+
 private struct FolioOverlays: ViewModifier {
     @Environment(AppModel.self) private var model
     @Environment(BiometricGate.self) private var gate
     @Environment(\.scenePhase) private var phase
+    @State private var layer = UUID()
 
     func body(content: Content) -> some View {
         content
+            .onAppear { LayerStack.shared.push(layer) }
+            .onDisappear { LayerStack.shared.pop(layer) }
             .overlay(alignment: .top) {
-                if let receipt = model.receipt {
+                if let receipt = model.receipt, LayerStack.shared.top == layer {
                     ReceiptCapsule(receipt: receipt)
+                        // 让开导航栏上的按钮。
+                        .padding(.top, 54)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
@@ -84,10 +106,13 @@ private struct ReceiptCapsule: View {
         .frame(minHeight: 44)
         .glassEffect(.regular.interactive(), in: Capsule())
         .padding(.horizontal, 20)
-        .padding(.top, 6)
         .onTapGesture { model.receipt = nil }
-        .accessibilityElement(children: .combine)
-        .onAppear { AccessibilityNotification.Announcement(receipt.text).post() }
+        .accessibilityElement(children: .contain)
+        .onAppear {
+            guard LayerStack.shared.announced != receipt.id else { return }
+            LayerStack.shared.announced = receipt.id
+            AccessibilityNotification.Announcement(receipt.text).post()
+        }
     }
 }
 

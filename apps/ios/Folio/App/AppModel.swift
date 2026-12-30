@@ -56,6 +56,11 @@ final class AppModel {
     private(set) var rejectedAttachments: [QueuedAttachment] = []
     /// 附件传不上去的原因，成功一次就清掉。
     private(set) var attachmentProblem: String?
+    /// 正在上传的附件和已送出的比例。
+    private(set) var uploads: [String: Double] = [:]
+    /// 队列正在往外发。
+    var isFlushing: Bool { flushing > 0 }
+    private var flushing = 0
     /// 附件有增减就加一，打开着的详情页据此重取。
     private(set) var attachmentChanges = 0
     /// 每次配对或解除配对加一。请求回来时号码变了，结果就作废。
@@ -81,12 +86,21 @@ final class AppModel {
         options: [.atomic, .completeFileProtection])
     @ObservationIgnored private let socket = RealtimeClient()
     @ObservationIgnored private var polling: Task<Void, Never>?
-    @ObservationIgnored private var connecting: Task<Void, Never>?
+    /// 断开过，再连上时要补取一次。
+    @ObservationIgnored private var hasGap = false
     @ObservationIgnored private let network = NWPathMonitor()
-    @ObservationIgnored private var isOnline = true
+    @ObservationIgnored private var link: NetworkLink?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var wantsRefresh = false
     @ObservationIgnored private var syncDelay: Task<Void, Never>?
+    /// 内存里这份快照的 ETag。
+    @ObservationIgnored private var snapshotTag: String?
+    /// 内存里的快照遮掉了附件名，解锁后要整份重取才拿得回来。
+    @ObservationIgnored private var isSnapshotConcealed = false
+    /// 回到前台时最后统一核对一次提醒，中间取到快照先不核对。
+    @ObservationIgnored private var holdsReminderSync = false
+    @ObservationIgnored private var outboxReads = 0
+    @ObservationIgnored private var outboxShown = 0
     @ObservationIgnored private var changes = 0
     @ObservationIgnored private var changesInFlight = 0
     @ObservationIgnored private var awaiting: Set<String> = []
@@ -104,14 +118,14 @@ final class AppModel {
         credential = KeychainVault.load()
         gate.onLock = { [weak self] in self?.concealAttachments() }
         gate.onUnlock = { [weak self] in
-            self?.reloadOutbox()
-            self?.scheduleRefresh()
+            guard let self else { return }
+            Task { await self.reloadOutbox() }
+            self.scheduleRefresh()
         }
         if let credential, CredentialMirror.shared.load() != credential { try? CredentialMirror.shared.save(credential) }
-        reloadOutbox()
         network.pathUpdateHandler = { path in
-            let online = path.status == .satisfied
-            Task { @MainActor in AppModel.shared.networkChanged(online) }
+            let link = NetworkLink(path)
+            Task { @MainActor in AppModel.shared.networkChanged(link) }
         }
         network.start(queue: DispatchQueue(label: "dev.holo.folio.network"))
     }
@@ -131,10 +145,16 @@ final class AppModel {
     func isMasked(_ item: FolioItem) -> Bool { item.isPrivate && !gate.isOpen }
     func isMasked(_ capture: RawCapture) -> Bool { capture.isPrivate && !gate.isOpen }
     /// 附件自己、所在条目、来源记录，有一处是私密就遮住。
-    func isMasked(_ attachment: AttachmentRecord) -> Bool {
-        guard !gate.isOpen else { return false }
-        return attachment.isPrivate || item(attachment.itemId)?.isPrivate == true
+    func isMasked(_ attachment: AttachmentRecord) -> Bool { !gate.isOpen && isSensitive(attachment) }
+
+    private func isSensitive(_ attachment: AttachmentRecord) -> Bool {
+        attachment.isPrivate || item(attachment.itemId)?.isPrivate == true
             || captures.contains { $0.id == attachment.captureId && $0.isPrivate }
+    }
+
+    /// 上锁和切到后台时能不能留着。快照里没有的附件，以后转成私密也发现不了，按私密处理。
+    func survivesLock(_ attachment: AttachmentRecord) -> Bool {
+        !isSensitive(attachment) && snapshot?.attachments?.contains { $0.id == attachment.id && !$0.isPrivate } == true
     }
     /// 当前看得见的条目上的标签。
     var visibleTags: [String] { Privacy.tags(in: items, includesPrivate: gate.isOpen, lists: gate.isOpen ? [] : lists) }
@@ -147,27 +167,38 @@ final class AppModel {
         // 冷启动时如果设备还没解锁过，钥匙串读不到，前台时补读一次。
         if credential == nil { credential = KeychainVault.load() }
         if let session = FocusController.shared.session, session.workspace != credential?.workspace { FocusController.shared.end() }
-        guard let credential else { return }
+        guard let credential else { return await reloadOutbox() }
         if unverifiedLoadedWorkspace != credential.workspace {
             let savedUnverified = loadUnverifiedReminders(for: credential.workspace)
             unverifiedReminderIds = savedUnverified
             persistedUnverifiedReminderIds = Dictionary(uniqueKeysWithValues: savedUnverified.map { ($0, 0) })
             unverifiedLoadedWorkspace = credential.workspace
         }
-        reloadOutbox()
-        if snapshot == nil {
-            let cache = self.cache, started = epoch
-            let saved = await Task.detached { cache.load() }.value
-            guard started == epoch else { return }
-            if snapshot == nil, let saved, saved.server == credential.server { show(saved) }
-        }
+        let started = epoch
+        holdsReminderSync = true
+        FocusController.shared.resume()
         connect()
         if let api { Task { await updates.checkQuietly(api) } }
-        FocusController.shared.resume()
-        await flushReminderActions()
-        await flush()
+        // 缓存、队列、最新快照各走各的，谁先到先用谁。附件传多久都不挡后面。
+        let restoring = Task { await restoreCache(for: credential) }
+        Task { await flush() }
+        await deliverReminderActions()
         await refresh()
+        await restoring.value
+        guard started == epoch else { return }
+        holdsReminderSync = false
         await syncReminders(force: true)
+    }
+
+    /// 网络先回来就不用缓存了。
+    private func restoreCache(for credential: DeviceCredential) async {
+        guard snapshot == nil else { return }
+        let cache = self.cache, started = epoch
+        let saved = await Task.detached(priority: .userInitiated) { cache.load() }.value
+        guard started == epoch, snapshot == nil, let saved, saved.server == credential.server else { return }
+        show(saved)
+        snapshotTag = nil
+        isSnapshotConcealed = true
     }
 
     func deactivate() {
@@ -177,35 +208,35 @@ final class AppModel {
         if !pendingCaptures.isEmpty || !pendingAttachments.isEmpty { Task { await flush() } }
     }
 
-    private func networkChanged(_ online: Bool) {
-        defer { isOnline = online }
-        guard online, !isOnline, isActive, credential != nil else { return }
-        connect()
+    /// 从 Wi-Fi 换到蜂窝时旧连接已经不通，不等心跳超时，当场重连。
+    private func networkChanged(_ next: NetworkLink) {
+        let previous = link
+        link = next
+        guard let previous, next.isOnline, next != previous, isActive, credential != nil else { return }
+        if polling == nil {
+            socket.stop()
+            hasGap = true
+            connect()
+        }
+        Task { await flush() }
         Task {
-            await flushReminderActions()
-            await flush()
+            let settled = await deliverReminderActions()
             await refresh()
+            if settled { await syncReminders(force: true) }
         }
     }
 
-    /// 先问服务端支持哪种方式。没有 WebSocket 的部署改成定时同步，不反复重连。
+    /// 直接连 WebSocket。服务端不提供时会回 404、426 或 501，那时改成定时同步，不反复重连。
     private func connect() {
-        guard isActive, connecting == nil, polling == nil, let api else { return }
-        connecting = Task {
-            let mode = (try? await api.authStatus())?.realtimeMode ?? .ws
-            guard !Task.isCancelled else { return }
-            connecting = nil
-            guard isActive else { return }
-            if mode == .ws { openSocket() } else { startPolling() }
-        }
+        guard isActive, polling == nil else { return }
+        openSocket()
     }
 
     private func disconnect() {
-        connecting?.cancel()
-        connecting = nil
         polling?.cancel()
         polling = nil
         socket.stop()
+        hasGap = false
         realtime = .off
     }
 
@@ -226,13 +257,22 @@ final class AppModel {
         socket.start(request, onState: { [weak self] state in
             guard let self else { return }
             self.realtime = state
-            // 断线期间的变更不会补推，连上后主动取一次。
-            if state == .live { self.scheduleRefresh() }
+            if state == .waiting { self.hasGap = true }
+            // 断线期间的变更不会补推，重新连上后主动取一次。刚同步过又没断过的不用再取。
+            if state == .live, self.hasGap || self.isStale {
+                self.hasGap = false
+                self.scheduleRefresh()
+            }
             if state == .polling { self.startPolling() }
         }, onSync: { [weak self] payload in
             guard let self, payload.rev != self.snapshot?.rev else { return }
             self.scheduleRefresh()
         })
+    }
+
+    private var isStale: Bool {
+        guard refreshTask == nil else { return false }
+        return syncedAt.map { Date().timeIntervalSince($0) > 5 } ?? true
     }
 
     private func scheduleRefresh() {
@@ -268,7 +308,6 @@ final class AppModel {
         }
         credential = next
         await leaveWorkspace()
-        reloadOutbox()
         await activate()
     }
 
@@ -302,7 +341,7 @@ final class AppModel {
         }
         credential = nil
         await leaveWorkspace()
-        reloadOutbox()
+        await reloadOutbox()
     }
 
     private func restore(_ previous: DeviceCredential?) {
@@ -323,6 +362,7 @@ final class AppModel {
         FocusController.shared.end()
         disconnect()
         updates.reset()
+        vault.purgeAll()
         refreshTask?.cancel()
         refreshTask = nil
         syncDelay?.cancel()
@@ -335,6 +375,9 @@ final class AppModel {
         isFocusPresented = false
         tab = .today
         attachmentProblem = nil
+        uploads = [:]
+        holdsReminderSync = false
+        hasGap = false
         unverifiedReminderIds = []
         persistedUnverifiedReminderIds = [:]
         unverifiedLoadedWorkspace = nil
@@ -350,6 +393,13 @@ final class AppModel {
         captures = []
         syncedAt = nil
         problem = nil
+        snapshotTag = nil
+        isSnapshotConcealed = false
+        pendingCaptures = []
+        rejectedCaptures = []
+        pendingAttachments = []
+        rejectedAttachments = []
+        foreignCaptures = [:]
         writeFiles { [cache = self.cache] in
             cache.clear()
             SharedFiles.glance.clear()
@@ -391,7 +441,17 @@ final class AppModel {
         guard let credential, let api else { return }
         let before = changes, started = epoch
         do {
-            let fresh = try await api.snapshot()
+            let fresh: WorkspaceSnapshot, tag: String?
+            switch try await api.snapshot(ifNoneMatch: reusableTag) {
+            case .fresh(let snapshot, let etag): (fresh, tag) = (snapshot, etag)
+            case .notModified:
+                guard started == epoch else { return }
+                problem = nil
+                guard changes == before, changesInFlight == 0 else { return }
+                syncedAt = Date()
+                if !holdsReminderSync { Task { await syncReminders() } }
+                return
+            }
             let extra = try await (fresh.allItems.count >= 200 ? api.activeItems() : [])
             guard started == epoch else { return }
             problem = nil
@@ -401,8 +461,9 @@ final class AppModel {
             let verifiedNow = persistedUnverifiedReminderIds
             unverifiedReminderIds = []
             show(saved)
+            snapshotTag = tag
             persist(saved, clearingPersistedUnverified: verifiedNow, workspace: credential.workspace, epoch: started)
-            Task { await syncReminders() }
+            if !holdsReminderSync { Task { await syncReminders() } }
         } catch let error as FolioAPIError {
             guard started == epoch else { return }
             problem = error
@@ -410,15 +471,38 @@ final class AppModel {
         } catch {}
     }
 
+    /// 手上这份能不能拿去问「变了没有」。下面几种情况必须整份重取：
+    /// 名字遮掉了而现在已经解锁；有提醒等着新快照核实；条目超过 200 条，另有一部分是单独取的。
+    private var reusableTag: String? {
+        guard let snapshot, !(isSnapshotConcealed && gate.isOpen), unverifiedReminderIds.isEmpty, persistedUnverifiedReminderIds.isEmpty,
+              snapshot.allItems.count < 200 else { return nil }
+        return snapshotTag
+    }
+
     /// 上锁或退到后台：解密过的附件、文件名和转写都从内存里拿掉。解锁后重新取。
     private func concealAttachments() {
-        vault.purge()
+        vault.purgePrivate()
         snapshot = snapshot?.concealingAttachments(extraItems: items)
-        reloadOutbox()
+        isSnapshotConcealed = true
+        pendingAttachments = pendingAttachments.map(\.concealed)
+        rejectedAttachments = rejectedAttachments.map(\.concealed)
+        // 磁盘上的清理在后台队列里做，撑到它做完再让系统挂起。
+        Task { await inBackgroundTime { await vault.settle() } }
+    }
+
+    /// 公开附件的缓存只留快照里还在、仍然公开的。条目一转私密，之前缓存的那份当场清掉。
+    private func trimVault(excluding itemId: String? = nil) {
+        guard let records = snapshot?.attachments else { return }
+        let sealed = Set(items.filter(\.isPrivate).map(\.id)).union(captures.filter(\.isPrivate).map(\.id)).union([itemId].compactMap { $0 })
+        vault.keepPublic(Set(records.filter { record in
+            !record.isPrivate && ![record.itemId, record.captureId].contains { $0.map(sealed.contains) == true }
+        }.map(\.id)))
     }
 
     private func show(_ saved: CachedWorkspace) {
-        snapshot = gate.isOpen && isActive ? saved.snapshot : saved.snapshot.concealingAttachments(extraItems: saved.extraItems)
+        let showsNames = gate.isOpen && isActive
+        snapshot = showsNames ? saved.snapshot : saved.snapshot.concealingAttachments(extraItems: saved.extraItems)
+        isSnapshotConcealed = !showsNames
         let before = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         items = saved.snapshot.mergedItems(extra: saved.extraItems)
         for item in items { if let old = before[item.id] { noticeChange(from: old, to: item) } }
@@ -429,6 +513,7 @@ final class AppModel {
         }
         captures = saved.snapshot.mergedCaptures().sorted { $0.receiptNo > $1.receiptNo }
         syncedAt = saved.savedAt
+        trimVault()
         verifyFocus()
     }
 
@@ -461,26 +546,38 @@ final class AppModel {
 
     /// 落盘成功就返回，网络上的事在后台做。写不进磁盘或已切工作区时抛错，输入留在界面上。
     func capture(_ capture: QueuedCapture, attachments: [AttachmentDraft] = [],
-                 expectedWorkspace: String? = nil, expectedEpoch: Int? = nil) throws {
+                 expectedWorkspace: String? = nil, expectedEpoch: Int? = nil) async throws {
         if let expectedEpoch, epoch != expectedEpoch || credential?.workspace != expectedWorkspace {
             throw HeadlessActions.WorkspaceChanged()
         }
-        try HeadlessActions.stage(capture, attachments: attachments, workspace: credential?.workspace)
+        let workspace = credential?.workspace, started = epoch
+        try await Task.detached(priority: .userInitiated) {
+            try HeadlessActions.stage(capture, attachments: attachments, workspace: workspace)
+        }.value
+        // 写盘期间换了工作区，这条已经记在原来那个名下，等配回去再发。
+        guard started == epoch else { return }
         awaiting.insert(capture.idempotencyKey)
-        reloadOutbox()
         Task { await flush() }
     }
 
     func flush() async {
-        guard let api, let workspace = credential?.workspace else { return }
-        AttachmentOutbox.shared.adoptOrphans(into: .shared)
-        reloadOutbox()
-        guard !pendingCaptures.isEmpty || !pendingAttachments.isEmpty else { return }
+        guard var sender = api, let workspace = credential?.workspace else { return }
         let started = epoch
+        flushing += 1
+        defer {
+            flushing -= 1
+            if flushing == 0 { uploads = [:] }
+        }
+        sender.onUpload = { id, fraction in Task { @MainActor in AppModel.shared.noteUpload(id, fraction, epoch: started) } }
+        let uploader = sender
+        await Task.detached(priority: .userInitiated) { AttachmentOutbox.shared.adoptOrphans(into: .shared) }.value
+        await reloadOutbox()
+        guard started == epoch, !pendingCaptures.isEmpty || !pendingAttachments.isEmpty else { return }
         if !pendingCaptures.isEmpty {
-            let report = await inBackgroundTime { await OutboxCourier.shared.flush(using: api, workspace: workspace) }
+            let report = await inBackgroundTime { await OutboxCourier.shared.flush(using: uploader, workspace: workspace) }
             guard started == epoch else { return }
-            reloadOutbox()
+            await reloadOutbox()
+            guard started == epoch else { return }
             announce(report)
             // 附件可能要传很久，文字先出现在收件箱里。
             if !report.delivered.isEmpty { await refresh() }
@@ -488,13 +585,20 @@ final class AppModel {
         }
         if !pendingAttachments.isEmpty {
             let report = await inBackgroundTime {
-                await OutboxCourier.attachments.run { await AttachmentOutbox.shared.flush(using: api, workspace: workspace) }
+                await OutboxCourier.attachments.run { await AttachmentOutbox.shared.flush(using: uploader, workspace: workspace) }
             }
             guard started == epoch else { return }
-            reloadOutbox()
+            await reloadOutbox()
+            guard started == epoch else { return }
             announce(report)
             if !report.delivered.isEmpty { await refresh() }
         }
+    }
+
+    /// 回报可能乱序到达，只往前走。
+    private func noteUpload(_ id: String, _ fraction: Double, epoch started: Int) {
+        guard started == epoch, flushing > 0 else { return }
+        uploads[id] = fraction == 0 ? uploads[id] ?? 0 : max(uploads[id] ?? 0, fraction)
     }
 
     private func announce(_ report: AttachmentOutbox.Report) {
@@ -535,7 +639,7 @@ final class AppModel {
     func retryRejected(_ capture: QueuedCapture) {
         do { try CaptureOutbox.shared.retryRejected(capture.idempotencyKey) } catch { return say("手机存储写不进去，没能重试", .problem) }
         awaiting.insert(capture.idempotencyKey)
-        reloadOutbox()
+        rejectedCaptures.removeAll { $0.id == capture.id }
         Task { await flush() }
     }
 
@@ -543,7 +647,8 @@ final class AppModel {
         CaptureOutbox.shared.discardRejected(capture.idempotencyKey)
         // 原文已经在服务端时，附件还有处可挂，照样上传。
         if capture.captureId == nil { AttachmentOutbox.shared.discard(captureKey: capture.idempotencyKey) }
-        reloadOutbox()
+        rejectedCaptures.removeAll { $0.id == capture.id }
+        Task { await reloadOutbox() }
     }
 
     // MARK: 附件
@@ -551,36 +656,46 @@ final class AppModel {
     /// 先写进磁盘再上传。写不进去或已经换了工作区时返回假。
     /// `isPrivate` 看编辑稿此刻的状态，刚打开私密、还没存下的也算。
     func attach(_ drafts: [AttachmentDraft], to item: FolioItem, isPrivate: Bool,
-                expectedWorkspace: String, expectedEpoch: Int) -> Bool {
+                expectedWorkspace: String, expectedEpoch: Int) async -> Bool {
         guard epoch == expectedEpoch, let workspace = credential?.workspace, workspace == expectedWorkspace else { return false }
+        let restricted = isPrivate || item.isPrivate
         do {
-            for draft in drafts {
-                try AttachmentOutbox.shared.enqueue(draft, owner: .item(item.id), isPrivate: isPrivate || item.isPrivate, workspace: workspace)
-            }
+            try await Task.detached(priority: .userInitiated) {
+                for draft in drafts {
+                    try AttachmentOutbox.shared.enqueue(draft, owner: .item(item.id), isPrivate: restricted, workspace: workspace)
+                }
+            }.value
         } catch {
+            guard epoch == expectedEpoch else { return false }
             say("手机存储写不进去，附件没有存下", .problem)
             return false
         }
-        reloadOutbox()
+        guard epoch == expectedEpoch else { return true }
+        await reloadOutbox()
+        // 写盘期间条目转成了私密，刚入队的跟着转。
+        protectQueuedAttachments()
         Task { await flush() }
         return true
     }
 
-    /// 条目要转成私密时，排着队的附件一起转。
-    func makeAttachmentsPrivate(of itemId: String) {
-        AttachmentOutbox.shared.makePrivate(itemId: itemId)
-        reloadOutbox()
+    /// 条目要转成私密时，排着队的附件一起转，已经缓存的公开附件也清掉。
+    func makeAttachmentsPrivate(of itemId: String) async {
+        trimVault(excluding: itemId)
+        await Task.detached(priority: .userInitiated) { AttachmentOutbox.shared.makePrivate(itemId: itemId) }.value
+        await reloadOutbox()
     }
 
     func retryRejected(_ attachment: QueuedAttachment) {
         do { try AttachmentOutbox.shared.retryRejected(attachment.id) } catch { return say("手机存储写不进去，没能重试", .problem) }
-        reloadOutbox()
+        rejectedAttachments.removeAll { $0.id == attachment.id }
         Task { await flush() }
     }
 
     func discard(_ attachment: QueuedAttachment) {
         AttachmentOutbox.shared.discard(attachment.id)
-        reloadOutbox()
+        pendingAttachments.removeAll { $0.id == attachment.id }
+        rejectedAttachments.removeAll { $0.id == attachment.id }
+        Task { await reloadOutbox() }
     }
 
     func attachments(itemId: String?, captureId: String?) -> [AttachmentRecord] {
@@ -592,9 +707,9 @@ final class AppModel {
     func fetchAttachments(itemId: String?, captureId: String?) async throws -> [AttachmentRecord] {
         guard let api else { throw FolioAPIError.notPaired }
         let started = epoch
-        var found: [AttachmentRecord] = []
-        if let itemId { found += try await api.attachments(itemId: itemId) }
-        if let captureId { found += try await api.attachments(captureId: captureId) }
+        async let ofItem = itemId == nil ? [] : api.attachments(itemId: itemId, captureId: nil)
+        async let ofCapture = captureId == nil ? [] : api.attachments(itemId: nil, captureId: captureId)
+        let found = try await ofItem + ofCapture
         guard started == epoch else { throw CancellationError() }
         var seen = Set<String>()
         return found.filter { seen.insert($0.id).inserted }.map { isMasked($0) ? $0.concealed : $0 }
@@ -603,21 +718,22 @@ final class AppModel {
     /// 读附件的唯一入口，上着锁时私密附件连下载都不会开始。
     func file(for attachment: AttachmentRecord) async throws -> URL {
         guard let api, isActive, !isMasked(attachment) else { throw CancellationError() }
-        return try await vault.file(for: attachment, using: api)
+        return try await vault.file(for: attachment, isPrivate: !survivesLock(attachment), using: api)
     }
 
     func image(for attachment: AttachmentRecord) async throws -> UIImage {
         guard let api, isActive, !isMasked(attachment) else { throw CancellationError() }
-        return try await vault.image(for: attachment, longestSide: 2400, using: api)
+        return try await vault.image(for: attachment, longestSide: 2400, isPrivate: !survivesLock(attachment), using: api)
     }
 
-    func loadThumbnail(for attachment: AttachmentRecord) async throws {
+    func loadThumbnail(for attachment: AttachmentRecord) async throws -> UIImage {
         guard let api, isActive, !isMasked(attachment) else { throw CancellationError() }
-        try await vault.loadThumbnail(for: attachment, using: api)
+        return try await vault.loadThumbnail(for: attachment, isPrivate: !survivesLock(attachment), using: api)
     }
 
+    /// 已经在内存里的缩略图，没有就返回空。
     func thumbnail(for attachment: AttachmentRecord) -> UIImage? {
-        isMasked(attachment) ? nil : vault.thumbnails[attachment.id]
+        isMasked(attachment) ? nil : vault.thumbnail(of: attachment.id, isPrivate: !survivesLock(attachment))
     }
 
     func delete(_ attachment: AttachmentRecord) async -> Bool {
@@ -684,21 +800,24 @@ final class AppModel {
         // 条目刚转成私密的不排，通知上的标题是转之前的。
         if item(action.itemId)?.isPrivate != true, let entry = tap.entry(for: action) { await reminders.place(entry, zone: tap.shown.zone) }
         guard started == epoch else { return }
-        await inBackgroundTime { await flushReminderActions() }
+        await inBackgroundTime {
+            guard await deliverReminderActions() else { return }
+            await refresh()
+            await syncReminders(force: true)
+        }
         guard started == epoch else { return }
         if ReminderActionOutbox.shared.pending(for: action.workspace).contains(where: { $0.id == action.id }) {
             await ReminderCenter.notify("刚才点的「\(tap.action.label)」还没送到服务器，联网后自动补上")
         }
     }
 
-    /// 系统只给通知按钮留很短的时间，这里的超时要比平常短。
-    private static let promptSession = FolioAPI.makeSession(requestTimeout: 8, resourceTimeout: 12)
-
-    func flushReminderActions() async {
-        guard let credential, !ReminderActionOutbox.shared.pending(for: credential.workspace).isEmpty else { return }
-        let api = FolioAPI(credential, session: Self.promptSession), workspace = credential.workspace, started = epoch
+    /// 把通知上点的操作发出去。真有送到的返回真，调用方接着取最新、核对提醒。
+    @discardableResult
+    private func deliverReminderActions() async -> Bool {
+        guard let credential, !ReminderActionOutbox.shared.pending(for: credential.workspace).isEmpty else { return false }
+        let api = FolioAPI(credential, limit: .prompt), workspace = credential.workspace, started = epoch
         let report = await OutboxCourier.shared.run { await ReminderActionOutbox.shared.flush(using: api, workspace: workspace) }
-        guard started == epoch, !report.settled.isEmpty else { return }
+        guard started == epoch, !report.settled.isEmpty else { return false }
         if ReminderActionOutbox.shared.pending(for: workspace).isEmpty { ReminderCenter.dismissNotice() }
         let dropped = report.settled.values.compactMap { outcome -> String? in
             if case .dropped(let reason) = outcome { reason } else { nil }
@@ -706,23 +825,30 @@ final class AppModel {
         if let reason = dropped.first {
             let text = "通知上点的操作没有执行：" + reason
             if isActive { say(text, .problem) } else { await ReminderCenter.notify(text) }
-            guard started == epoch else { return }
-        } else if isActive {
-            say("通知上点的操作已经生效", .done)
+            return started == epoch
         }
-        await refresh()
-        await syncReminders(force: true)
+        if isActive { say("通知上点的操作已经生效", .done) }
+        return true
     }
 
-    private func reloadOutbox() {
-        let outbox = CaptureOutbox.shared, workspace = credential?.workspace
-        pendingCaptures = outbox.pending(for: workspace)
-        rejectedCaptures = outbox.rejected(for: workspace)
-        foreignCaptures = outbox.foreign(to: workspace).merging(AttachmentOutbox.shared.foreign(to: workspace), uniquingKeysWith: +)
+    /// 目录在后台读，读完再换上。晚开始的先读完时，早开始的那份就不用了。
+    private func reloadOutbox() async {
+        outboxReads += 1
+        let mine = outboxReads, workspace = credential?.workspace
+        let (records, files) = await Task.detached(priority: .userInitiated) {
+            (CaptureOutbox.shared.listing(for: workspace), AttachmentOutbox.shared.listing(for: workspace))
+        }.value
+        guard mine > outboxShown, workspace == credential?.workspace else { return }
+        outboxShown = mine
+        pendingCaptures = records.pending
+        rejectedCaptures = records.rejected
+        foreignCaptures = records.foreign.merging(files.foreign, uniquingKeysWith: +)
+        damagedCaptures = records.damagedCount
+        // 读盘期间可能刚上锁，名字能不能露以现在为准。
         let showsNames = gate.isOpen && isActive
-        pendingAttachments = AttachmentOutbox.shared.pending(for: workspace).map { showsNames ? $0 : $0.concealed }
-        rejectedAttachments = AttachmentOutbox.shared.rejected(for: workspace).map { showsNames ? $0 : $0.concealed }
-        damagedCaptures = outbox.damagedCount
+        pendingAttachments = files.pending.map { showsNames ? $0 : $0.concealed }
+        rejectedAttachments = files.rejected.map { showsNames ? $0 : $0.concealed }
+        uploads = uploads.filter { id, _ in files.pending.contains { $0.id == id } }
     }
 
     private func announce(_ report: CaptureOutbox.Report) {
@@ -1025,6 +1151,7 @@ final class AppModel {
             let old = items[index]
             items[index] = item
             noticeChange(from: old, to: item)
+            if old.isPrivate != item.isPrivate { trimVault() }
         } else {
             items.insert(item, at: 0)
         }
@@ -1053,7 +1180,7 @@ final class AppModel {
     /// 条目已经是私密的，还在排队的附件跟着转。别处改的、上次没来得及转的都在这里补上。
     private func protectQueuedAttachments() {
         let exposed = Set((pendingAttachments + rejectedAttachments).filter { !$0.isPrivate }.compactMap(\.itemId))
-        for id in exposed where item(id)?.isPrivate == true { makeAttachmentsPrivate(of: id) }
+        for id in exposed where item(id)?.isPrivate == true { Task { await makeAttachmentsPrivate(of: id) } }
     }
 
     // MARK: Agent 与设置
@@ -1144,6 +1271,10 @@ final class AppModel {
             guard credential != nil else { return }
             if FocusController.shared.session != nil { return showFocus() }
             sheet = nil
+            tab = .today
+        case .today:
+            sheet = nil
+            isFocusPresented = false
             tab = .today
         case .inbox:
             sheet = nil
@@ -1243,6 +1374,20 @@ final class AppModel {
             persistedUnverifiedReminderIds.removeValue(forKey: id)
         }
         savePersistedUnverifiedReminders(for: workspace)
+    }
+}
+
+/// 手机此刻走的网络。接口换了或计费方式变了，旧连接多半已经不通。
+struct NetworkLink: Equatable, Sendable {
+    let isOnline: Bool
+    let interfaces: [String]
+    let isExpensive: Bool
+}
+
+extension NetworkLink {
+    init(_ path: NWPath) {
+        self.init(isOnline: path.status == .satisfied, interfaces: path.availableInterfaces.map { "\($0.type)" },
+                  isExpensive: path.isExpensive)
     }
 }
 

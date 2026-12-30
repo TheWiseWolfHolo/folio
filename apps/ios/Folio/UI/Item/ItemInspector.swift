@@ -13,6 +13,8 @@ struct ItemInspector: View {
     @State private var newStep = ""
     @State private var newTag = ""
 
+    private var hasPendingTag: Bool { !newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     /// 打开之后别处把它改成私密，或者本地仍有未解决的私密编辑草稿时，都要锁上。
     private var isLocked: Bool {
         !gate.isOpen && (draft?.isPrivate == true || model.item(itemId)?.isPrivate == true)
@@ -40,13 +42,17 @@ struct ItemInspector: View {
                     Button("关闭", systemImage: "xmark") { Task { await close() } }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("存") { Task { await save() } }
-                        .disabled(isSaving || isLocked || !conflicts.isEmpty || draft?.isDirty != true || draft?.isValid != true)
+                    if isSaving {
+                        ProgressView().accessibilityLabel("正在存")
+                    } else {
+                        Button("存") { Task { await save() } }
+                            .disabled(isLocked || !conflicts.isEmpty || !(draft?.isDirty == true || hasPendingTag) || draft?.isValid != true)
+                    }
                 }
             }
         }
         .presentationDetents([.large])
-        .interactiveDismissDisabled(draft?.isDirty == true)
+        .interactiveDismissDisabled(draft?.isDirty == true || hasPendingTag)
         .task { await load() }
         .onChange(of: draft?.isTurningPrivate) { _, isTurning in if isTurning == true, conflicts.isEmpty { Task { await goPrivate() } } }
         .confirmationDialog("改动还没存", isPresented: $isLeaving, titleVisibility: .visible) {
@@ -107,7 +113,7 @@ struct ItemInspector: View {
             Text("这一条刚在别处改过").font(.subheadline.weight(.semibold)).foregroundStyle(Palette.ink)
             Text("和你改的有冲突：" + conflicts.map { Labels.field($0.rawValue) }.joined(separator: "、") + "。你写的还在下面。")
                 .font(.footnote).foregroundStyle(Palette.ink2)
-            HStack(spacing: 10) {
+            ActionRow {
                 Button("用我的") {
                     conflicts = []
                     Task { await save() }
@@ -126,27 +132,25 @@ struct ItemInspector: View {
 
     private func statusActions(_ draft: ItemDraft) -> some View {
         let status = draft.base.status
-        return GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                if status.isClosed {
-                    action("重新打开", "arrow.uturn.backward") { await apply(.open) }
-                } else {
-                    Button { Task { await apply(.done) } } label: { Label("完成", systemImage: "checkmark").frame(minHeight: 28) }
-                        .buttonStyle(.glassProminent)
-                    action(status == .active ? "暂停" : "进行中", status == .active ? "pause" : "play") {
-                        await apply(status == .active ? .open : .active)
-                    }
-                    action("专注", "timer") {
-                        if self.draft?.isDirty == true { guard await save() else { return } }
-                        model.startFocus(self.draft?.base ?? draft.base)
-                    }
-                    Menu {
-                        Button { Task { await apply(.wontDo) } } label: { Label("这件不做了", systemImage: "nosign") }
-                        Button { Task { await apply(.archived) } } label: { Label("归档", systemImage: "archivebox") }
-                    } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
-                        .buttonStyle(.glass)
-                        .accessibilityLabel("不做或归档")
+        return ActionRow {
+            if status.isClosed {
+                action("重新打开", "arrow.uturn.backward") { await apply(.open) }
+            } else {
+                Button { Task { await apply(.done) } } label: { Label("完成", systemImage: "checkmark").frame(minHeight: 28) }
+                    .buttonStyle(.glassProminent)
+                action(status == .active ? "暂停" : "进行中", status == .active ? "pause" : "play") {
+                    await apply(status == .active ? .open : .active)
                 }
+                action("专注", "timer") {
+                    if self.draft?.isDirty == true || hasPendingTag { guard await save() else { return } }
+                    model.startFocus(self.draft?.base ?? draft.base)
+                }
+                Menu {
+                    Button { Task { await apply(.wontDo) } } label: { Label("这件不做了", systemImage: "nosign") }
+                    Button { Task { await apply(.archived) } } label: { Label("归档", systemImage: "archivebox") }
+                } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
+                    .buttonStyle(.glass)
+                    .accessibilityLabel("不做或归档")
             }
         }
         .disabled(isSaving || !conflicts.isEmpty || !draft.isValid)
@@ -256,12 +260,14 @@ struct ItemInspector: View {
     }
 
     private func proposedStep(_ step: MicroStep) -> some View {
-        HStack(spacing: 8) {
-            Text(step.title).foregroundStyle(Palette.ink2)
-            Spacer(minLength: 0)
-            Button("采纳") { Task { rebase(await model.setStep(step, acceptance: .accepted)) } }
-            Button { Task { rebase(await model.setStep(step, acceptance: .dismissed)) } } label: { Image(systemName: "xmark") }
-                .accessibilityLabel("不要这一步")
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Text(step.title).foregroundStyle(Palette.ink2)
+                Spacer(minLength: 0)
+                Button("采纳") { Task { rebase(await model.setStep(step, acceptance: .accepted)) } }.lineLimit(1).fixedSize()
+                Button { Task { rebase(await model.setStep(step, acceptance: .dismissed)) } } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("不要这一步")
+            }
         }
         .buttonStyle(.glass)
         .padding(.leading, 12)
@@ -295,7 +301,7 @@ struct ItemInspector: View {
     private func tags(_ draft: Binding<ItemDraft>) -> some View {
         labeled("标签") {
             VStack(alignment: .leading, spacing: 8) {
-                FlowLayout(spacing: 8) {
+                ActionRow {
                     ForEach(draft.wrappedValue.tags, id: \.self) { tag in
                         Button { draft.wrappedValue.tags.removeAll { $0 == tag } } label: {
                             Label("#" + tag, systemImage: "xmark").labelStyle(TagLabel())
@@ -312,15 +318,27 @@ struct ItemInspector: View {
                             .accessibilityLabel("采纳 Agent 标签 \(tag)")
                     }
                 }
-                TextField("加标签", text: $newTag)
-                    .submitLabel(.done)
-                    .onSubmit {
-                        draft.wrappedValue.addTag(newTag)
-                        newTag = ""
-                    }
-                    .frame(minHeight: 44)
+                HStack {
+                    TextField("加标签", text: $newTag).submitLabel(.done).onSubmit { commitTag() }
+                    if hasPendingTag { Button("添加") { commitTag() }.buttonStyle(.glass) }
+                }
+                .frame(minHeight: 48)
             }
         }
+    }
+
+    /// 加不进去时原样留在输入框里，返回假。
+    @discardableResult
+    private func commitTag() -> Bool {
+        let name = newTag.trimmingCharacters(in: CharacterSet(charactersIn: "#").union(.whitespacesAndNewlines))
+        draft?.addTag(newTag)
+        guard name.isEmpty || draft?.tags.contains(name) == true else {
+            problem = "标签最长 48 个字，一条最多 20 个，「\(name.prefix(20))」没有加上"
+            Haptics.warning()
+            return false
+        }
+        newTag = ""
+        return true
     }
 
     @ViewBuilder
@@ -380,7 +398,7 @@ struct ItemInspector: View {
 
     /// 一打开私密就先存这一项，不等点「存」。没存成时编辑稿仍是私密，之后存的备注和附件都会带上它。
     private func goPrivate() async {
-        model.makeAttachmentsPrivate(of: itemId)
+        await model.makeAttachmentsPrivate(of: itemId)
         if await savePrivacy(), isLocked { await gate.unlock() }
     }
 
@@ -388,8 +406,8 @@ struct ItemInspector: View {
 
     /// 只剩备注没存时顺手存掉再关，存不成就留在这里。
     private func close() async {
-        guard !isLocked, conflicts.isEmpty, draft?.touched == [.bodyMd] else {
-            if draft?.isDirty == true { isLeaving = true } else { dismiss() }
+        guard !isLocked, conflicts.isEmpty, !hasPendingTag, draft?.touched == [.bodyMd] else {
+            if draft?.isDirty == true || hasPendingTag { isLeaving = true } else { dismiss() }
             return
         }
         if await save(only: [.bodyMd]) { dismiss() }
@@ -401,6 +419,8 @@ struct ItemInspector: View {
         func scoped(_ draft: ItemDraft) -> ItemDraft { fields.map { draft.keeping(only: $0) } ?? draft }
         // 备注正在自动存的时候点了「存」，等它存完再继续，不把这一下丢掉。
         while isSaving { try? await Task.sleep(for: .milliseconds(50)) }
+        // 标签写了没点「添加」就点存，一并算上。
+        if fields == nil, conflicts.isEmpty, !commitTag() { return false }
         guard conflicts.isEmpty, var current = draft.map({ scoped($0) }), current.isValid else { return false }
         isSaving = true
         problem = nil
@@ -470,6 +490,7 @@ private struct DeadlineControl: View {
                 DatePicker("截止日期", selection: Binding(get: { WireDate.parse(raw) ?? Date() }, set: { value = WireDate.dayString(from: $0) }),
                            displayedComponents: .date)
                     .labelsHidden()
+                    .fixedSize()
                 Button { value = nil } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.muted).frame(width: 44, height: 44)
                 }

@@ -119,4 +119,91 @@ final class UpdaterTests: XCTestCase {
             XCTAssertEqual($0 as? UpdateFailure, .packageHash)
         }
     }
+
+    // MARK: 检查
+
+    private func interpret(_ status: Int, _ data: Data = Data(), etag: String? = nil, asked: String? = nil) throws -> UpdateReply {
+        try AppUpdater.interpret(HTTPReply(data: data, status: status, etag: etag), asked: asked,
+                                 installed: InstalledRelease(versionName: "1.1.0", build: 3, commit: nil), publicKey: publicKey)
+    }
+
+    func testCheckReadsEachKindOfReply() throws {
+        let newer = try manifest(version: "1.2.0", build: 4), current = try manifest(version: "1.1.0", build: 3)
+        XCTAssertEqual(try interpret(200, JSONEncoder().encode(newer), etag: "\"a\""), UpdateReply(check: .updateAvailable(newer), etag: "\"a\""))
+        XCTAssertEqual(try interpret(200, JSONEncoder().encode(current), etag: "\"b\""), UpdateReply(check: .upToDate, etag: "\"b\""))
+        XCTAssertEqual(try interpret(404), UpdateReply(check: .notPublished, etag: nil))
+        XCTAssertEqual(try interpret(304, asked: "\"a\""), UpdateReply(check: .notModified, etag: "\"a\""))
+        XCTAssertThrowsError(try interpret(304), "没带标记就没有可沿用的结论")
+        XCTAssertThrowsError(try interpret(302), "跳转不跟，也不算成功")
+        XCTAssertThrowsError(try interpret(200, Data(count: AppUpdater.maxManifestBytes + 1))) {
+            XCTAssertEqual($0 as? UpdateFailure, .manifestSize)
+        }
+        let forged = try manifest(version: "1.2.0", build: 4) { $0["sizeBytes"] = 1 }
+        XCTAssertThrowsError(try interpret(200, JSONEncoder().encode(forged), etag: "\"c\"")) {
+            XCTAssertEqual($0 as? UpdateFailure, .signature)
+        }
+    }
+
+    func testCheckSendsTheETag() async throws {
+        let api = StubServer.api { _ in .init(status: 304) }
+        let installed = InstalledRelease(versionName: "1.1.0", build: 3, commit: nil)
+        let reply = try await AppUpdater.checkForUpdate(using: api, installed: installed, ifNoneMatch: "\"a\"")
+        XCTAssertEqual(reply.check, .notModified)
+        XCTAssertEqual(StubServer.requests.first?.value(forHTTPHeaderField: "If-None-Match"), "\"a\"")
+        XCTAssertEqual(StubServer.requests.first?.url?.path, "/api/v1/updates/ios/latest.json")
+    }
+
+    // MARK: 下载
+
+    @MainActor
+    func testProgressCaption() {
+        var progress = DownloadProgress(receivedBytes: 0, totalBytes: 4_400_000)
+        XCTAssertEqual(progress.fraction, 0)
+        XCTAssertEqual(UpdateSection.caption(progress), "正在准备下载…")
+        progress.receivedBytes = 1_800_000
+        XCTAssertEqual(UpdateSection.caption(progress), "1.8 / 4.4 MB")
+        progress.bytesPerSecond = 3_200_000
+        XCTAssertEqual(UpdateSection.caption(progress), "1.8 / 4.4 MB · 3.2 MB/s")
+        progress.receivedBytes = 2_200_000
+        XCTAssertEqual(progress.fraction, 0.5, accuracy: 0.0001)
+        progress.receivedBytes = 9_000_000
+        XCTAssertEqual(progress.fraction, 1, "不会超过一")
+        progress.isVerifying = true
+        XCTAssertEqual(UpdateSection.caption(progress), "正在校验 SHA-256…")
+        XCTAssertEqual(DownloadProgress(receivedBytes: 5, totalBytes: 0).fraction, 0)
+    }
+
+    func testSpeedIsSmoothed() {
+        var meter = SpeedMeter()
+        meter.record(500_000, at: 10)
+        XCTAssertEqual(meter.bytesPerSecond, 0, "续传时先记下起点，不算进速度")
+        meter.record(900_000, at: 10.1)
+        XCTAssertEqual(meter.bytesPerSecond, 0, "间隔太短先不算")
+        meter.record(1_500_000, at: 10.5)
+        XCTAssertEqual(meter.bytesPerSecond, 2_000_000, accuracy: 1)
+        meter.record(1_500_000, at: 11)
+        XCTAssertEqual(meter.bytesPerSecond, 1_400_000, accuracy: 1, "停一下不会直接掉到零")
+    }
+
+    func testResumeOnlyContinuesTheSamePackage() {
+        let point = ResumePoint(), partial = Data("续传".utf8)
+        let mine = ResumePoint.Key(token: "t", sha256: "aa")
+        let first = point.begin(mine)
+        XCTAssertNil(first.data)
+        point.keep(partial, ticket: first.ticket)
+        let second = point.begin(mine)
+        XCTAssertEqual(second.data, partial)
+        XCTAssertNil(point.begin(mine).data, "取走就没了，不会拿旧数据续两次")
+
+        for other in [ResumePoint.Key(token: "t", sha256: "bb"), ResumePoint.Key(token: "别的令牌", sha256: "aa")] {
+            let started = point.begin(mine)
+            point.keep(partial, ticket: started.ticket)
+            XCTAssertNil(point.begin(other).data, "换了版本或重新配对就从头下")
+        }
+
+        let last = point.begin(mine)
+        point.clear()
+        point.keep(partial, ticket: last.ticket)
+        XCTAssertNil(point.begin(mine).data, "清掉之后，晚到的数据不收")
+    }
 }

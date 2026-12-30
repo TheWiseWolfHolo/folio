@@ -116,7 +116,7 @@ private struct AccessoryBar: View {
             Button { model.present(.capture(CaptureSeed())) } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "square.and.pencil").foregroundStyle(Palette.signal)
-                    Text(placement == .inline ? "记一条" : "想到什么，先记下来").foregroundStyle(Palette.ink2)
+                    Text(placement == .inline ? "记一条" : "想到什么，先记下来").foregroundStyle(Palette.ink2).lineLimit(1)
                     Spacer(minLength: 0)
                 }
                 .font(.subheadline)

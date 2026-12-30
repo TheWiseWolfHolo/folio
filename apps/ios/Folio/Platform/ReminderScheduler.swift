@@ -512,10 +512,11 @@ final class NotificationResponder: NSObject, UNUserNotificationCenterDelegate, S
         }
     }
 
-    /// 前台时只有提醒照常弹出，专注到点沿用原来的做法，由界面自己表现。
+    /// 前台时提醒照常弹出。专注到点由界面自己表现，这里只让它响一声。
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        let isReminder = notification.request.identifier.hasPrefix(ReminderPlan.prefix)
-        completionHandler(isReminder ? [.banner, .list, .sound] : [])
+        let id = notification.request.identifier
+        if id.hasPrefix(ReminderPlan.prefix) { return completionHandler([.banner, .list, .sound]) }
+        completionHandler(id == FocusController.notificationID ? [.sound] : [])
     }
 }

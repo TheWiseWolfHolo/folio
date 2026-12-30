@@ -183,43 +183,99 @@ private struct ErrorReply: Decodable {
 }
 
 /// 令牌接口不该发生跳转。遇到 3xx 原样返回，避免跟到 Access 登录页后把 HTML 当成功响应。
-final class RedirectRefuser: NSObject, URLSessionTaskDelegate {
+final class RedirectRefuser: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = RedirectRefuser()
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? {
         nil
     }
 }
 
+/// 上传时报告送出去的比例，同样不跟跳转。
+private final class UploadWatcher: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var reported = 0.0
+
+    init(_ onProgress: @escaping @Sendable (Double) -> Void) { self.onProgress = onProgress }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
+                    totalBytesExpectedToSend: Int64) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        let fraction = min(1, Double(totalBytesSent) / Double(totalBytesExpectedToSend))
+        let isDue = lock.withLock { () -> Bool in
+            guard fraction - reported >= 0.02 || (fraction >= 1 && reported < 1) else { return false }
+            reported = fraction
+            return true
+        }
+        if isDue { onProgress(fraction) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        nil
+    }
+}
+
+/// 多久没动静算断、总共最多等多久。所有请求共用一个会话，所以时限跟着请求走。
+struct RequestLimit: Equatable, Sendable {
+    let idle: TimeInterval
+    let total: TimeInterval
+
+    /// 单次请求的总时长要短于离线队列的租约。
+    static let regular = RequestLimit(idle: 20, total: 40)
+    /// 附件最大 15 MB，慢网下要多给些时间，同样短于附件队列的租约。
+    static let transfer = RequestLimit(idle: 60, total: 300)
+    /// 系统只给通知按钮留很短的时间。
+    static let prompt = RequestLimit(idle: 8, total: 12)
+}
+
+struct HTTPReply: Sendable {
+    let data: Data
+    let status: Int
+    let etag: String?
+}
+
+enum SnapshotFetch: Sendable {
+    case fresh(WorkspaceSnapshot, etag: String?)
+    /// 和手上那份一样，没有重新传。
+    case notModified
+}
+
 struct FolioAPI: Sendable {
     let server: URL
     let token: String
+    /// 附件上传的进度：队列里的编号和已送出的比例。
+    var onUpload: (@Sendable (String, Double) -> Void)?
     private let session: URLSession
+    private let limit: RequestLimit
 
-    /// 单次请求的总时长要短于离线队列的租约。
-    static let sharedSession = makeSession(requestTimeout: 20, resourceTimeout: 40)
-    /// 附件最大 15 MB，慢网下要多给些时间，同样短于附件队列的租约。
-    static let transferSession = makeSession(requestTimeout: 60, resourceTimeout: 300)
+    /// 全 App 只用这一个会话，连接和 TLS 会话都能复用。
+    static let sharedSession = makeSession(delegate: RedirectRefuser.shared, limit: .transfer)
 
-    /// 不存 Cookie，也不落缓存。
-    static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = requestTimeout
-        config.timeoutIntervalForResource = resourceTimeout
+    /// 不存 Cookie 和凭证，也不落缓存。
+    static func makeSession(delegate: any URLSessionDelegate, limit: RequestLimit) -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = limit.idle
+        config.timeoutIntervalForResource = limit.total
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
-    init(server: URL, token: String, session: URLSession = FolioAPI.sharedSession) {
+    init(server: URL, token: String, session: URLSession = FolioAPI.sharedSession, limit: RequestLimit = .regular) {
         self.server = server
         self.token = token
         self.session = session
+        self.limit = limit
     }
 
-    init(_ credential: DeviceCredential, session: URLSession = FolioAPI.sharedSession) {
-        self.init(server: credential.server, token: credential.token, session: session)
+    init(_ credential: DeviceCredential, session: URLSession = FolioAPI.sharedSession, limit: RequestLimit = .regular) {
+        self.init(server: credential.server, token: credential.token, session: session, limit: limit)
     }
 
     // MARK: 请求
@@ -261,18 +317,48 @@ struct FolioAPI: Sendable {
     private func send<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: JSONValue? = nil,
                                     headers: [String: String] = [:]) async throws -> T {
         let request = try self.request(method, path, query: query, body: body, headers: headers)
-        let (data, status) = try await exchange(request, over: session)
-        return try Self.decode(T.self, status: status, data: data)
+        let reply = try await exchange(request)
+        return try Self.decode(T.self, status: reply.status, data: reply.data)
     }
 
-    private func exchange(_ request: URLRequest, over session: URLSession) async throws -> (Data, Int) {
-        let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(for: request, delegate: RedirectRefuser()) }
-        catch let error as URLError where error.code == .cancelled { throw CancellationError() }
-        catch is CancellationError { throw CancellationError() }
-        catch { throw FolioAPIError.offline }
-        guard let http = response as? HTTPURLResponse else { throw FolioAPIError.unexpectedResponse(status: 0) }
-        return (data, http.statusCode)
+    /// 会话共用之后总时长没法按会话设，这里自己掐表。租约按这个时长算，不能拖过去。
+    func exchange(_ request: URLRequest, limit: RequestLimit? = nil, uploading body: Data? = nil,
+                  onSent: (@Sendable (Double) -> Void)? = nil) async throws -> HTTPReply {
+        let limit = limit ?? self.limit, session = self.session
+        var timed = request
+        timed.timeoutInterval = limit.idle
+        let prepared = timed
+        let delegate: any URLSessionTaskDelegate & Sendable
+        if let onSent { delegate = UploadWatcher(onSent) } else { delegate = RedirectRefuser.shared }
+        do {
+            return try await withThrowingTaskGroup(of: HTTPReply.self) { group in
+                group.addTask {
+                    let data: Data, response: URLResponse
+                    if let body {
+                        (data, response) = try await session.upload(for: prepared, from: body, delegate: delegate)
+                    } else {
+                        (data, response) = try await session.data(for: prepared, delegate: delegate)
+                    }
+                    guard let http = response as? HTTPURLResponse else { throw FolioAPIError.unexpectedResponse(status: 0) }
+                    return HTTPReply(data: data, status: http.statusCode, etag: http.value(forHTTPHeaderField: "ETag"))
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(limit.total))
+                    throw URLError(.timedOut)
+                }
+                defer { group.cancelAll() }
+                guard let first = try await group.next() else { throw URLError(.unknown) }
+                return first
+            }
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as FolioAPIError {
+            throw error
+        } catch {
+            throw FolioAPIError.offline
+        }
     }
 
     private static func segment(_ id: String) -> String {
@@ -284,6 +370,14 @@ struct FolioAPI: Sendable {
     func authStatus() async throws -> AuthStatus { try await send("GET", "/auth/status") }
 
     func snapshot() async throws -> WorkspaceSnapshot { try await send("GET", "/snapshot") }
+
+    /// 带上手上那份的 ETag 去问，没变就不用重新传一遍。
+    func snapshot(ifNoneMatch etag: String?) async throws -> SnapshotFetch {
+        let request = try self.request("GET", "/snapshot", headers: etag.map { ["If-None-Match": $0] } ?? [:])
+        let reply = try await exchange(request)
+        if reply.status == 304, etag != nil { return .notModified }
+        return .fresh(try Self.decode(WorkspaceSnapshot.self, status: reply.status, data: reply.data), etag: reply.etag)
+    }
 
     func activeItems() async throws -> [FolioItem] {
         struct Reply: Decodable { let items: [FolioItem] }
@@ -404,24 +498,23 @@ struct FolioAPI: Sendable {
         return reply.attachments
     }
 
-    func uploadAttachment(_ form: MultipartForm) async throws -> AttachmentRecord {
+    func uploadAttachment(_ form: MultipartForm, onSent: (@Sendable (Double) -> Void)? = nil) async throws -> AttachmentRecord {
         struct Reply: Decodable { let attachment: AttachmentRecord }
-        var request = try self.request("POST", "/attachments", headers: ["Content-Type": form.contentType])
-        request.httpBody = form.body
-        let (data, status) = try await exchange(request, over: Self.transferSession)
-        return try Self.decode(Reply.self, status: status, data: data).attachment
+        let request = try self.request("POST", "/attachments", headers: ["Content-Type": form.contentType])
+        let reply = try await exchange(request, limit: .transfer, uploading: form.body, onSent: onSent)
+        return try Self.decode(Reply.self, status: reply.status, data: reply.data).attachment
     }
 
     /// 附件原文。失败时服务端回的是 JSON 错误，走同一套解析。
     func attachmentData(_ id: String) async throws -> Data {
         struct Nothing: Decodable {}
         let request = try self.request("GET", "/attachments/" + Self.segment(id) + "/blob", headers: ["Accept": "*/*"])
-        let (data, status) = try await exchange(request, over: Self.transferSession)
-        guard (200..<300).contains(status) else {
-            _ = try Self.decode(Nothing.self, status: status, data: data)
-            throw FolioAPIError.unexpectedResponse(status: status)
+        let reply = try await exchange(request, limit: .transfer)
+        guard (200..<300).contains(reply.status) else {
+            _ = try Self.decode(Nothing.self, status: reply.status, data: reply.data)
+            throw FolioAPIError.unexpectedResponse(status: reply.status)
         }
-        return data
+        return reply.data
     }
 
     func deleteAttachment(_ id: String) async throws {

@@ -112,7 +112,10 @@ protocol AttachmentSending: Sendable {
 
 extension FolioAPI: AttachmentSending {
     func upload(_ attachment: QueuedAttachment, data: Data, captureId: String?) async throws -> AttachmentRecord {
-        try await uploadAttachment(MultipartForm(attachment, data: data, captureId: captureId))
+        let form = MultipartForm(attachment, data: data, captureId: captureId), id = attachment.id
+        guard let onUpload else { return try await uploadAttachment(form) }
+        onUpload(id, 0)
+        return try await uploadAttachment(form) { fraction in onUpload(id, fraction) }
     }
 }
 
@@ -123,7 +126,8 @@ struct MultipartForm: Sendable {
 
     init(_ attachment: QueuedAttachment, data: Data, captureId: String?, boundary: String = "folio-" + UUID().uuidString) {
         contentType = "multipart/form-data; boundary=" + boundary
-        var body = Data()
+        // 各字段加上分隔行一般不到 2 KB，一次留够，附件内容不用反复搬动。
+        var body = Data(capacity: data.count + 4096 + (attachment.transcript?.utf8.count ?? 0))
         func add(_ text: String) { body.append(contentsOf: text.utf8) }
         let fields: [(String, String?)] = [
             ("filename", attachment.filename), ("itemId", attachment.itemId), ("captureId", captureId),
@@ -151,6 +155,14 @@ struct AttachmentOutbox: Sendable {
         var rejected: [String: String] = [:]
         /// 让本轮停下的错误，队列里剩下的都还在。
         var stoppedBy: FolioAPIError?
+    }
+
+    /// 一次读出来的队列全貌。
+    struct Listing: Sendable {
+        var pending: [QueuedAttachment] = []
+        var rejected: [QueuedAttachment] = []
+        /// 属于其他工作区的，按地址统计。
+        var foreign: [String: Int] = [:]
     }
 
     private let directory: URL
@@ -205,8 +217,17 @@ struct AttachmentOutbox: Sendable {
     func pending(for workspace: String?) -> [QueuedAttachment] { sorted(pendingFolder).filter { $0.belongs(to: workspace) } }
     func rejected(for workspace: String?) -> [QueuedAttachment] { sorted(rejectedFolder).filter { $0.belongs(to: workspace) } }
 
-    func foreign(to workspace: String?) -> [String: Int] {
-        (pendingFolder.all() + rejectedFolder.all()).reduce(into: [:]) { counts, attachment in
+    func foreign(to workspace: String?) -> [String: Int] { Self.foreign(pendingFolder.all() + rejectedFolder.all(), to: workspace) }
+
+    /// 两个目录各读一遍，三份结果一起出。
+    func listing(for workspace: String?) -> Listing {
+        let waiting = sorted(pendingFolder), refused = sorted(rejectedFolder)
+        return Listing(pending: waiting.filter { $0.belongs(to: workspace) }, rejected: refused.filter { $0.belongs(to: workspace) },
+                       foreign: Self.foreign(waiting + refused, to: workspace))
+    }
+
+    private static func foreign(_ attachments: [QueuedAttachment], to workspace: String?) -> [String: Int] {
+        attachments.reduce(into: [:]) { counts, attachment in
             if let owner = attachment.workspace, owner != workspace { counts[owner, default: 0] += 1 }
         }
     }

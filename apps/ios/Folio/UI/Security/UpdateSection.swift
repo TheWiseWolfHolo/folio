@@ -47,7 +47,7 @@ struct UpdateSection: View {
             if !release.notes.isEmpty { Text(release.notes).font(.subheadline).foregroundStyle(Palette.ink2) }
         }
         .accessibilityElement(children: .combine)
-        LabeledContent("大小", value: Int64(release.sizeBytes).formatted(.byteCount(style: .memory)))
+        LabeledContent("大小", value: Int64(release.sizeBytes).formatted(.byteCount(style: .file)))
         LabeledContent("提交") { digest(release.commit.prefix(7)) }
         LabeledContent("SHA-256") { digest(release.sha256.prefix(12)) }
         packageRows
@@ -58,13 +58,10 @@ struct UpdateSection: View {
         switch updates.download {
         case .idle:
             Button("下载未签名 IPA", systemImage: "arrow.down.circle") { download() }
-        case .running(let fraction):
+        case .running(let progress):
             HStack(spacing: 14) {
-                ProgressView(value: fraction).tint(Palette.signal).animation(.linear(duration: 0.1), value: fraction)
-                Text(fraction, format: .percent.precision(.fractionLength(0)))
-                    .font(.footnote.monospacedDigit()).foregroundStyle(Palette.muted)
-                    .frame(minWidth: 40, alignment: .trailing)
-                Button("取消") { updates.discardPackage() }.buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44)
+                progressRow(progress)
+                Button("取消") { updates.cancelDownload() }.buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44)
             }
             .accessibilityElement(children: .contain)
         case .ready(let file):
@@ -74,6 +71,48 @@ struct UpdateSection: View {
             Text(message).font(.footnote).foregroundStyle(Palette.signalText)
             Button("重新下载", systemImage: "arrow.clockwise") { download() }
         }
+    }
+
+    private func progressRow(_ progress: DownloadProgress) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if progress.isVerifying || progress.receivedBytes == 0 {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(Self.caption(progress))
+                }
+            } else {
+                ProgressView(value: progress.fraction).tint(Palette.signal).animation(.linear(duration: 0.1), value: progress.fraction)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Text(Self.caption(progress))
+                        Spacer(minLength: 0)
+                        percent(progress)
+                    }
+                    .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(Self.caption(progress))
+                        percent(progress)
+                    }
+                }
+            }
+        }
+        .font(.footnote.monospacedDigit())
+        .foregroundStyle(Palette.muted)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func percent(_ progress: DownloadProgress) -> some View {
+        Text(progress.fraction, format: .percent.precision(.fractionLength(0)))
+    }
+
+    /// 例如「1.8 / 4.4 MB · 3.2 MB/s」。
+    static func caption(_ progress: DownloadProgress) -> String {
+        if progress.isVerifying { return "正在校验 SHA-256…" }
+        if progress.receivedBytes == 0 { return "正在准备下载…" }
+        func megabytes(_ bytes: Double) -> String { String(format: "%.1f", bytes / 1_000_000) }
+        let size = "\(megabytes(Double(progress.receivedBytes))) / \(megabytes(Double(progress.totalBytes))) MB"
+        return progress.bytesPerSecond > 0 ? size + " · \(megabytes(progress.bytesPerSecond)) MB/s" : size
     }
 
     private func digest(_ text: Substring) -> some View {

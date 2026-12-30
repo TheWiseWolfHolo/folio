@@ -41,7 +41,7 @@ final class FocusController {
         file: URL.applicationSupportDirectory.appending(path: "Workspace/focus.json"), options: FolioGroup.protection)
     @ObservationIgnored private var updates: Task<Void, Never>?
     @ObservationIgnored private var alarm: Task<Void, Never>?
-    private static let notificationID = "focus-end"
+    nonisolated static let notificationID = "focus-end"
 
     private init() {
         // 上次写下的标题可能已经不该露出来了，对过当前条目之前先遮住。

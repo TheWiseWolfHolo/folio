@@ -6,7 +6,11 @@ import Speech
 @MainActor
 @Observable
 final class SpeechDictation {
-    private(set) var isRecording = false
+    enum Phase: Equatable { case idle, starting, listening, finishing }
+
+    private(set) var phase = Phase.idle
+    /// 话筒还占着，包括停下后等最后一小段识别完。
+    var isRecording: Bool { phase == .listening || phase == .finishing }
     private(set) var level: Float = 0
     private(set) var problem: String?
     private var committed = ""
@@ -23,15 +27,14 @@ final class SpeechDictation {
     @ObservationIgnored private var round = 0
     @ObservationIgnored private var emptyFailures = 0
     @ObservationIgnored private var utteranceEnded = false
-    @ObservationIgnored private var isStarting = false
     @ObservationIgnored private var isCancelled = false
     @ObservationIgnored private var ending: Task<Void, Never>?
 
     func start(vocabulary: [String]) async {
-        guard !isRecording, !isStarting else { return }
-        isStarting = true
+        guard phase == .idle else { return }
+        phase = .starting
         isCancelled = false
-        defer { isStarting = false }
+        defer { if phase == .starting { phase = .idle } }
         committed = ""
         partial = ""
         problem = nil
@@ -47,6 +50,7 @@ final class SpeechDictation {
             problem = "语音识别现在用不了，先用键盘记"
             return
         }
+        ClipPlayer.pauseCurrent()
         do {
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.record, mode: .measurement, options: .duckOthers)
@@ -60,7 +64,7 @@ final class SpeechDictation {
             }
             input.removeTap(onBus: 0)
             input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.tap(feed) { [weak self] level in
-                Task { @MainActor in if self?.isRecording == true { self?.level = level } }
+                Task { @MainActor in if self?.phase == .listening { self?.level = level } }
             })
             engine.prepare()
             try engine.start()
@@ -70,7 +74,7 @@ final class SpeechDictation {
             problem = "话筒打不开，先用键盘记"
             return
         }
-        isRecording = true
+        phase = .listening
         listen()
         watch()
     }
@@ -87,6 +91,7 @@ final class SpeechDictation {
     }
 
     private func finish() async {
+        phase = .finishing
         level = 0
         watchers.forEach { $0.cancel() }
         watchers = []
@@ -101,7 +106,7 @@ final class SpeechDictation {
         task?.cancel()
         task = nil
         deactivateAudio()
-        isRecording = false
+        phase = .idle
     }
 
     // MARK: 识别

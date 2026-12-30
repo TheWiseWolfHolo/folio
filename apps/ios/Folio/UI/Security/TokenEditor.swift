@@ -113,6 +113,7 @@ struct TokenEditor: View {
     @State private var draft: TokenDraft
     @State private var isSaving = false
     @State private var problem: String?
+    @FocusState private var isLimitFocused: Bool
 
     init(token: CapabilityTokenRecord, onSaved: @escaping () async -> Void) {
         self.token = token
@@ -133,14 +134,26 @@ struct TokenEditor: View {
                 .listRowBackground(Palette.surface.opacity(0.7))
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background { PaperBackground() }
             .navigationTitle("编辑令牌")
             .toolbarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消", systemImage: "xmark") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("存") { Task { await save() } }
-                        .disabled(isSaving || !draft.isValid || draft.changes(from: token).isEmpty)
+                    if isSaving {
+                        ProgressView().accessibilityLabel("正在存")
+                    } else {
+                        Button("存") { Task { await save() } }
+                            .disabled(!draft.isValid || draft.changes(from: token).isEmpty)
+                    }
+                }
+                // 数字键盘没有收起键。
+                ToolbarItemGroup(placement: .keyboard) {
+                    if isLimitFocused {
+                        Spacer()
+                        Button("完成") { isLimitFocused = false }
+                    }
                 }
             }
         }
@@ -194,6 +207,7 @@ struct TokenEditor: View {
             LabeledContent("每日写入上限") {
                 TextField("次数", value: $draft.dailyLimit, format: .number.grouping(.never))
                     .keyboardType(.numberPad)
+                    .focused($isLimitFocused)
                     .multilineTextAlignment(.trailing)
             }
             Picker("有效期", selection: $draft.expiry) {
@@ -211,6 +225,7 @@ struct TokenEditor: View {
 
     private func save() async {
         guard let api = model.api, !isSaving else { return }
+        isLimitFocused = false
         isSaving = true
         problem = nil
         defer { isSaving = false }

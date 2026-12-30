@@ -130,31 +130,29 @@ struct CaptureRow: View {
     }
 
     private var actions: some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                ForEach([Horizon.today, .evening, .vault], id: \.self) { horizon in
-                    Button { Task { await model.triage(capture, to: horizon) } } label: {
-                        Label(horizon.label, systemImage: horizon.symbol).font(.subheadline).frame(minHeight: 28)
-                    }
-                    .buttonStyle(.glass)
-                }
-                Spacer(minLength: 0)
-                Menu {
-                    Button { Task { await model.triage(capture, to: .soon) } } label: { Label("近期", systemImage: Horizon.soon.symbol) }
-                    Button { Task { await model.triage(capture, to: .someday) } } label: { Label("以后", systemImage: Horizon.someday.symbol) }
-                    Button { Task { await model.park(capture) } } label: { Label("只留原文，归档", systemImage: "tray.and.arrow.down") }
-                } label: {
-                    Image(systemName: "ellipsis").frame(width: 28, height: 28)
+        ActionRow {
+            ForEach([Horizon.today, .evening, .vault], id: \.self) { horizon in
+                Button { Task { await model.triage(capture, to: horizon) } } label: {
+                    Label(horizon.label, systemImage: horizon.symbol).font(.subheadline).frame(minHeight: 28)
                 }
                 .buttonStyle(.glass)
-                .accessibilityLabel("更多去处")
             }
+            Menu {
+                Button { Task { await model.triage(capture, to: .soon) } } label: { Label("近期", systemImage: Horizon.soon.symbol) }
+                Button { Task { await model.triage(capture, to: .someday) } } label: { Label("以后", systemImage: Horizon.someday.symbol) }
+                Button { Task { await model.park(capture) } } label: { Label("只留原文，归档", systemImage: "tray.and.arrow.down") }
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 28, height: 28)
+            }
+            .buttonStyle(.glass)
+            .accessibilityLabel("更多去处")
         }
         .disabled(model.busy.contains(capture.id))
     }
 }
 
 private struct PendingRow: View {
+    @Environment(AppModel.self) private var model
     @Environment(BiometricGate.self) private var gate
     let capture: QueuedCapture
 
@@ -162,7 +160,7 @@ private struct PendingRow: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(capture.visibility == .restricted && !gate.isOpen ? "私密记录" : capture.rawText)
                 .foregroundStyle(Palette.ink).lineLimit(4)
-            Text("存在手机里，联网后自动上传").font(.caption).foregroundStyle(Palette.muted)
+            Text(model.isFlushing ? "正在上传" : "存在手机里，联网后自动上传").font(.caption).foregroundStyle(Palette.muted)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -186,7 +184,7 @@ private struct RejectedRow: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(isMasked ? "私密记录" : capture.rawText).foregroundStyle(Palette.ink).lineLimit(6)
             Text(reason).font(.caption).foregroundStyle(Palette.signalText)
-            HStack(spacing: 8) {
+            ActionRow {
                 Button("再试一次") { model.retryRejected(capture) }
                 Button("拷贝") {
                     Task {
@@ -195,7 +193,6 @@ private struct RejectedRow: View {
                         model.say("已拷贝原文", .done)
                     }
                 }
-                Spacer(minLength: 0)
                 Button("丢弃", role: .destructive) { isDiscarding = true }
             }
             .buttonStyle(.glass)

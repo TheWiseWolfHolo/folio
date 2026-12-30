@@ -12,27 +12,20 @@ struct ReminderControl: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("提醒").font(.subheadline).foregroundStyle(Palette.muted)
-                Spacer(minLength: 12)
-                if let raw = value {
-                    let date = WireDate.parse(raw) ?? Date()
-                    DatePicker("提醒时间", selection: Binding(get: { date }, set: { choose($0) }), in: min(date, Date())...,
-                               displayedComponents: [.date, .hourAndMinute])
-                        .labelsHidden()
-                    Button { value = nil } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.muted).frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除提醒")
-                } else {
-                    Button("自选时间") { choose(Date().addingTimeInterval(3600)) }
-                        .foregroundStyle(Palette.ink)
-                        .frame(minHeight: 44)
+            // 中文日期加时间很长，一行放不下就整个挪到下一行，不挤成两截。
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    title
+                    Spacer(minLength: 12)
+                    picker
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    title
+                    picker
                 }
             }
             .frame(minHeight: 48)
-            FlowLayout(spacing: 8) {
+            ActionRow {
                 ForEach(ReminderPreset.allCases, id: \.self) { preset in
                     Button(preset.label) {
                         Haptics.tap()
@@ -47,6 +40,34 @@ struct ReminderControl: View {
         .padding(.bottom, 10)
         .overlay(alignment: .bottom) { Palette.line.frame(height: 1) }
         .task { await model.reminders.refreshPermission() }
+    }
+
+    private var title: some View {
+        Text("提醒").font(.subheadline).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+    }
+
+    @ViewBuilder
+    private var picker: some View {
+        if let raw = value {
+            let date = WireDate.parse(raw) ?? Date()
+            HStack(spacing: 4) {
+                DatePicker("提醒时间", selection: Binding(get: { date }, set: { choose($0) }), in: min(date, Date())...,
+                           displayedComponents: [.date, .hourAndMinute])
+                    .labelsHidden()
+                    .fixedSize()
+                Button { value = nil } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.muted).frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除提醒")
+            }
+        } else {
+            Button("自选时间") { choose(Date().addingTimeInterval(3600)) }
+                .foregroundStyle(Palette.ink)
+                .lineLimit(1)
+                .fixedSize()
+                .frame(minHeight: 44)
+        }
     }
 
     /// 秒数归零，通知和界面上显示的时间对得上。
@@ -83,7 +104,7 @@ struct ReminderControl: View {
     }
 
     private func permissionButton(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(label, action: action).buttonStyle(.plain).foregroundStyle(Palette.signalText).frame(minHeight: 32)
+        Button(label, action: action).buttonStyle(.plain).foregroundStyle(Palette.signalText).frame(minHeight: 44).contentShape(Rectangle())
     }
 }
 

@@ -8,10 +8,13 @@ import Observation
 final class VoiceRecorder {
     /// 64 kbps 单声道录半小时约 14 MB，刚好在单个附件的上限以内。
     private static let longest: TimeInterval = 30 * 60
+    /// 波形条数。每 65 毫秒采一次，约两秒走完一屏。
+    static let waveLength = 28
 
     private(set) var isRecording = false
     private(set) var elapsed: TimeInterval = 0
-    private(set) var level: Float = 0
+    /// 最近几次的音量，新的在最后。
+    private(set) var levels = [Float](repeating: 0, count: VoiceRecorder.waveLength)
     private(set) var problem: String?
 
     @ObservationIgnored private var recorder: AVAudioRecorder?
@@ -33,6 +36,9 @@ final class VoiceRecorder {
         }
         // 等权限弹窗的时候面板可能已经关了。
         guard !isCancelled else { return }
+        ClipPlayer.pauseCurrent()
+        // 话筒一开系统就不让震动了，先震再录。
+        Haptics.tap()
         let file = FileManager.default.temporaryDirectory.appending(path: "voice-\(UUID().uuidString).m4a", directoryHint: .notDirectory)
         do {
             let audio = AVAudioSession.sharedInstance()
@@ -50,10 +56,11 @@ final class VoiceRecorder {
             return
         }
         self.onFinish = onFinish
+        levels = Array(repeating: 0, count: Self.waveLength)
         isRecording = true
         ticker = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: .milliseconds(65))
                 guard !Task.isCancelled else { return }
                 self?.tick()
             }
@@ -66,7 +73,8 @@ final class VoiceRecorder {
         guard recorder.isRecording else { return stop() }
         elapsed = recorder.currentTime
         recorder.updateMeters()
-        level = max(0, min(1, (recorder.averagePower(forChannel: 0) + 50) / 50))
+        levels.removeFirst()
+        levels.append(max(0, min(1, (recorder.averagePower(forChannel: 0) + 50) / 50)))
     }
 
     func stop() {
@@ -103,41 +111,54 @@ final class VoiceRecorder {
         recorder?.stop()
         recorder = nil
         isRecording = false
-        level = 0
         deactivate()
+        Haptics.tap()
     }
 
     private func deactivate() { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
 }
 
-/// 播放一个音频附件。
+/// 播放一个音频附件。全 App 同时只响一个，开始新的就暂停原来的。
 @MainActor
 @Observable
 final class ClipPlayer {
+    private static weak var current: ClipPlayer?
+
     private(set) var isPlaying = false
     private(set) var position: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
+    private(set) var isLoaded = false
 
+    /// 手指按着进度条时，播放进度先不往上写，免得滑块弹回去。
+    @ObservationIgnored private var isScrubbing = false
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var ticker: Task<Void, Never>?
+    /// 每放掉一次加一，读盘晚回来的不再装进来。
+    @ObservationIgnored private var generation = 0
 
-    var isLoaded: Bool { player != nil }
+    static func pauseCurrent() { current?.pause() }
 
-    func load(_ file: URL) throws {
-        // 整段读进内存，缓存文件被清掉后也不会读到一半。
-        let player = try AVAudioPlayer(data: Data(contentsOf: file))
+    /// 整段读进内存，缓存文件被清掉后也不会读到一半。
+    func load(_ file: URL) async throws {
+        let started = generation
+        let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
+        guard started == generation else { throw CancellationError() }
+        try load(data)
+    }
+
+    func load(_ data: Data) throws {
+        let player = try AVAudioPlayer(data: data)
         self.player = player
         duration = player.duration
         position = 0
+        isLoaded = true
     }
 
     func toggle() throws {
         guard let player else { return }
-        if player.isPlaying {
-            player.pause()
-            settle()
-            return
-        }
+        guard !player.isPlaying else { return pause() }
+        if Self.current !== self { Self.current?.pause() }
+        Self.current = self
         try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
         try AVAudioSession.sharedInstance().setActive(true)
         guard player.play() else { throw CocoaError(.fileReadCorruptFile) }
@@ -146,21 +167,35 @@ final class ClipPlayer {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled, let self, let player = self.player else { return }
-                self.position = player.currentTime
+                if !self.isScrubbing { self.position = player.currentTime }
                 if !player.isPlaying { return self.settle() }
             }
         }
     }
 
-    func seek(to time: TimeInterval) {
-        player?.currentTime = max(0, min(time, duration))
-        position = player?.currentTime ?? 0
+    func pause() {
+        player?.pause()
+        settle()
+    }
+
+    /// 拖动时只挪滑块，松手才真的跳过去。旁白调节没有按下和松手，直接跳。
+    func scrub(to time: TimeInterval) {
+        position = max(0, min(time, duration))
+        if !isScrubbing { player?.currentTime = position }
+    }
+
+    func setScrubbing(_ scrubbing: Bool) {
+        isScrubbing = scrubbing
+        if !scrubbing { player?.currentTime = position }
     }
 
     /// 停下并放掉内容。
     func unload() {
+        generation += 1
         player?.stop()
         player = nil
+        isLoaded = false
+        isScrubbing = false
         settle()
         position = 0
     }
@@ -170,7 +205,7 @@ final class ClipPlayer {
         ticker = nil
         guard isPlaying else { return }
         isPlaying = false
-        position = player?.currentTime ?? 0
+        if !isScrubbing { position = player?.currentTime ?? 0 }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }

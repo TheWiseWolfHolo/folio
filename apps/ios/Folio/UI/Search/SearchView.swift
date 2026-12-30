@@ -5,6 +5,7 @@ struct SearchView: View {
     @State private var query = ""
     @State private var remote: SearchResult?
     @State private var problem: String?
+    @State private var isSearching = false
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -33,6 +34,14 @@ struct SearchView: View {
                 if let problem {
                     Text(problem + "，先显示手机里的结果").font(.footnote).foregroundStyle(Palette.signalText)
                         .paperRow(top: 8, bottom: 8).listRowSeparator(.hidden)
+                }
+                if isSearching {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在搜索…").font(.footnote).foregroundStyle(Palette.muted)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .paperRow(top: 8, bottom: 8).listRowSeparator(.hidden)
                 }
                 results(items, captures)
             }
@@ -69,7 +78,7 @@ struct SearchView: View {
         if !tags.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 SectionTitle(text: "常用标签")
-                FlowLayout(spacing: 8) {
+                ActionRow {
                     ForEach(tags, id: \.self) { tag in
                         Button("#" + tag) { query = tag }.buttonStyle(.glass)
                     }
@@ -87,7 +96,10 @@ struct SearchView: View {
         remote = nil
         problem = nil
         let text = String(term.prefix(200))
-        guard !text.isEmpty, let api = model.api else { return }
+        guard !text.isEmpty, let api = model.api else { return isSearching = false }
+        isSearching = true
+        // 被新的关键词顶掉时，转圈交给接手的那次收。
+        defer { if !Task.isCancelled { isSearching = false } }
         try? await Task.sleep(for: .milliseconds(280))
         guard !Task.isCancelled else { return }
         do {

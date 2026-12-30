@@ -71,6 +71,7 @@ enum DeepLink: Equatable, Sendable {
     case badPair(PairingLink.Failure)
     case capture
     case focus
+    case today
     case inbox
     case item(String)
 
@@ -84,6 +85,7 @@ enum DeepLink: Equatable, Sendable {
         // 链接谁都能发，只打开面板，不能借它打开话筒。
         case "capture": self = .capture
         case "focus": self = .focus
+        case "today": self = .today
         case "inbox": self = .inbox
         case "item":
             let id = url.lastPathComponent

@@ -32,7 +32,7 @@ struct SectionTitle: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(text).font(.footnote.weight(.semibold)).foregroundStyle(Palette.ink2)
+            Text(text).font(.footnote.weight(.semibold)).foregroundStyle(Palette.ink2).lineLimit(1)
             if let count, count > 0 {
                 Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
             }
@@ -55,7 +55,7 @@ struct ListHeader: View {
             HStack(spacing: 7) {
                 Circle().fill(tone).frame(width: 6, height: 6)
                 Image(systemName: (group.list?.icon ?? .folder).symbol).font(.footnote).foregroundStyle(tone)
-                Text(Labels.list(group.slug, in: model.lists)).font(.footnote.weight(.semibold)).foregroundStyle(Palette.ink2)
+                Text(Labels.list(group.slug, in: model.lists)).font(.footnote.weight(.semibold)).foregroundStyle(Palette.ink2).lineLimit(1)
                 Text("\(group.items.count)").font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
                 Spacer(minLength: 0)
             }
@@ -69,10 +69,10 @@ struct ListHeader: View {
     }
 }
 
-/// 玻璃分段选择，用于模式、去处和筛选。
+/// 玻璃分段选择，用于模式、去处和筛选。`selection` 为空表示一个都没选中。
 struct GlassPills<Value: Hashable & Sendable>: View {
     let options: [Value]
-    let selection: Value
+    let selection: Value?
     let label: (Value) -> String
     let select: (Value) -> Void
     @Namespace private var glass
@@ -90,6 +90,8 @@ struct GlassPills<Value: Hashable & Sendable>: View {
                         Text(label(option))
                             .font(.subheadline.weight(isOn ? .semibold : .regular))
                             .foregroundStyle(isOn ? Palette.ink : Palette.muted)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 16)
                             .frame(minHeight: 44)
                             .contentShape(Capsule())
@@ -101,6 +103,17 @@ struct GlassPills<Value: Hashable & Sendable>: View {
                     .accessibilityAddTraits(isOn ? .isSelected : [])
                 }
             }
+        }
+    }
+}
+
+/// 一排玻璃按钮，窄屏或大字号放不下时自动换行。
+struct ActionRow<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        GlassEffectContainer(spacing: 8) {
+            FlowLayout(spacing: 8) { content }.lineLimit(1)
         }
     }
 }

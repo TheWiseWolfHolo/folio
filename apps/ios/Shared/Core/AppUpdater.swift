@@ -42,6 +42,80 @@ enum UpdateCheck: Equatable, Sendable {
     case updateAvailable(FolioReleaseManifest)
     case upToDate
     case notPublished
+    /// 清单和上次那份一样，沿用上次的结论。
+    case notModified
+}
+
+struct UpdateReply: Equatable, Sendable {
+    let check: UpdateCheck
+    let etag: String?
+}
+
+struct DownloadProgress: Equatable, Sendable {
+    var receivedBytes: Int64
+    let totalBytes: Int64
+    var bytesPerSecond = 0.0
+    /// 已经下完，正在算摘要。
+    var isVerifying = false
+
+    var fraction: Double { totalBytes > 0 ? min(1, max(0, Double(receivedBytes) / Double(totalBytes))) : 0 }
+}
+
+/// 平滑后的下载速度。每次回调大小不一，直接相除会乱跳。
+struct SpeedMeter {
+    private var last: (time: TimeInterval, bytes: Int64)?
+    private(set) var bytesPerSecond = 0.0
+
+    mutating func record(_ bytes: Int64, at time: TimeInterval) {
+        guard let last else {
+            self.last = (time, bytes)
+            return
+        }
+        let elapsed = time - last.time
+        guard elapsed >= 0.25 else { return }
+        let instant = Double(max(0, bytes - last.bytes)) / elapsed
+        bytesPerSecond = bytesPerSecond == 0 ? instant : bytesPerSecond * 0.7 + instant * 0.3
+        self.last = (time, bytes)
+    }
+}
+
+/// 断掉的下载能从哪里接着下。系统给的续传数据里带着请求头，也就带着令牌，所以只放内存。
+final class ResumePoint: @unchecked Sendable {
+    /// 同一枚令牌、同一个安装包才能续。
+    struct Key: Equatable {
+        let token: String
+        let sha256: String
+    }
+
+    private let lock = NSLock()
+    private var key: Key?
+    private var data: Data?
+    /// 每次开始或清掉时加一，旧下载晚到的数据不再收。
+    private var ticket = 0
+
+    /// 取走能用的续传数据，同时登记这次下载。
+    func begin(_ key: Key) -> (ticket: Int, data: Data?) {
+        lock.withLock {
+            let usable = self.key == key ? data : nil
+            self.key = key
+            data = nil
+            ticket += 1
+            return (ticket, usable)
+        }
+    }
+
+    func keep(_ data: Data?, ticket: Int) {
+        guard let data else { return }
+        lock.withLock { if ticket == self.ticket { self.data = data } }
+    }
+
+    func clear() {
+        lock.withLock {
+            key = nil
+            data = nil
+            ticket += 1
+        }
+    }
 }
 
 enum UpdateFailure: Error, Equatable {
@@ -56,7 +130,7 @@ enum UpdateFailure: Error, Equatable {
         case .packagePath: "安装包地址和版本号对不上，没有采用"
         case .publicKey: "App 内置的更新公钥读不出来"
         case .signature: "更新清单签名不对，没有采用"
-        case .interrupted: "下载断了，重新下载一次"
+        case .interrupted: "下载断了，再试一次"
         case .packageSize: "安装包大小和清单不符，已删掉"
         case .packageHash: "安装包校验没通过，已删掉"
         case .storage: "安装包写不进手机，看看空间够不够"
@@ -68,16 +142,15 @@ enum UpdateFailure: Error, Equatable {
     }
 }
 
-/// 从已配对的服务器取更新清单和安装包。清单先验签，安装包边下边算摘要，对不上就删掉。
+/// 从已配对的服务器取更新清单和安装包。清单先验签，安装包下完再算摘要，对不上就删掉。
 enum AppUpdater {
     static let bundleId = "dev.holo.folio"
     static let maxManifestBytes = 128 * 1024
     static let maxPackageBytes = 128 * 1024 * 1024
     static let pinnedPublicKey = "REPLACE_WITH_ED25519_SPKI_PUBKEY"
-    static let downloads = FileManager.default.temporaryDirectory.appending(path: "FolioUpdates", directoryHint: .isDirectory)
-
-    /// 安装包比普通请求大得多，总时长单独放宽。
-    private static let session = FolioAPI.makeSession(requestTimeout: 30, resourceTimeout: 30 * 60)
+    /// 放缓存目录，临时目录随时会被系统清掉。不进备份。
+    static let downloads = URL.cachesDirectory.appending(path: "FolioUpdates", directoryHint: .isDirectory)
+    static let resumePoint = ResumePoint()
 
     // MARK: 清单
 
@@ -125,25 +198,34 @@ enum AppUpdater {
         text.utf8.count == count && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    static func checkForUpdate(using api: FolioAPI, installed: InstalledRelease? = InstalledRelease.current) async throws -> UpdateCheck {
+    static func checkForUpdate(using api: FolioAPI, installed: InstalledRelease? = InstalledRelease.current,
+                               ifNoneMatch etag: String? = nil) async throws -> UpdateReply {
         guard let installed else { throw UpdateFailure.installedBuild }
-        let request = try api.request("GET", "/updates/ios/latest.json", headers: ["Cache-Control": "no-cache"])
-        let (bytes, status) = try await open(request)
-        defer { bytes.task.cancel() }
+        var headers = ["Cache-Control": "no-cache"]
+        headers["If-None-Match"] = etag
+        let reply = try await api.exchange(try api.request("GET", "/updates/ios/latest.json", headers: headers))
+        return try interpret(reply, asked: etag, installed: installed)
+    }
+
+    static func interpret(_ reply: HTTPReply, asked etag: String?, installed: InstalledRelease,
+                          publicKey: String = pinnedPublicKey) throws -> UpdateReply {
+        if reply.status == 304, etag != nil { return UpdateReply(check: .notModified, etag: etag) }
         // 还没发布过任何版本，不算出错。
-        if status == 404 { return .notPublished }
-        let manifest = try FolioAPI.decode(FolioReleaseManifest.self, status: status, data: try await readManifest(bytes))
-        try verifyManifest(manifest)
-        return isNewer(manifest, than: installed) ? .updateAvailable(manifest) : .upToDate
+        if reply.status == 404 { return UpdateReply(check: .notPublished, etag: nil) }
+        guard reply.data.count <= maxManifestBytes else { throw UpdateFailure.manifestSize }
+        let manifest = try FolioAPI.decode(FolioReleaseManifest.self, status: reply.status, data: reply.data)
+        try verifyManifest(manifest, publicKey: publicKey)
+        return UpdateReply(check: isNewer(manifest, than: installed) ? .updateAvailable(manifest) : .upToDate, etag: reply.etag)
     }
 
     // MARK: 安装包
 
-    /// 下到 `download.part`，大小和摘要都对上才改成正式文件名。中途出错或取消时不留半个文件。
+    /// 下到 `download.part`，大小和摘要都对上才改成正式文件名。中断或取消后，同一个安装包再下会接着上次的进度。
     static func downloadVerifiedIpa(_ manifest: FolioReleaseManifest, using api: FolioAPI,
-                                    onProgress: @escaping @MainActor @Sendable (Double) -> Void) async throws -> URL {
+                                    onProgress: @escaping @MainActor @Sendable (DownloadProgress) -> Void) async throws -> URL {
         try verifyManifest(manifest)
-        removeDownloads()
+        await removeDownloads()
+        do { try FolioGroup.prepare(downloads) } catch { throw UpdateFailure.storage }
         let part = downloads.appending(path: "download.part", directoryHint: .notDirectory)
         defer { try? FileManager.default.removeItem(at: part) }
 
@@ -151,47 +233,34 @@ enum AppUpdater {
         let name = packageName(versionName: manifest.versionName, build: manifest.build)
         let request = try api.request("GET", "/updates/ios/packages/" + name,
                                       headers: ["Accept": "application/octet-stream", "Accept-Encoding": "identity"])
-        let (bytes, status) = try await open(request)
-        defer { bytes.task.cancel() }
-        guard status == 200 else { throw await refusal(bytes, status: status) }
-
-        do {
-            try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
-            try Data().write(to: part)
-            var writer = PackageWriter(file: try FileHandle(forWritingTo: part), limit: manifest.sizeBytes)
-            defer { try? writer.file.close() }
-            var buffer = Data(capacity: PackageWriter.chunk)
-            var reported = ContinuousClock.now
-            for try await byte in bytes {
-                buffer.append(byte)
-                guard buffer.count == PackageWriter.chunk else { continue }
-                try Task.checkCancellation()
-                try writer.append(buffer)
-                buffer.removeAll(keepingCapacity: true)
-                if reported.duration(to: .now) >= .milliseconds(80) {
-                    reported = .now
-                    await onProgress(Double(writer.size) / Double(manifest.sizeBytes))
-                }
-            }
-            try writer.append(buffer)
-            try Task.checkCancellation()
-            guard writer.size == manifest.sizeBytes else { throw UpdateFailure.packageSize }
-            guard hex(writer.digest.finalize()) == manifest.sha256.lowercased() else { throw UpdateFailure.packageHash }
-            try writer.file.close()
-            let file = packageFile(manifest)
-            try FileManager.default.moveItem(at: part, to: file)
-            await onProgress(1)
-            return file
-        } catch let error as UpdateFailure {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError {
-            if error.code == .cancelled { throw CancellationError() }
-            throw UpdateFailure.interrupted
-        } catch {
-            throw UpdateFailure.storage
+        let (ticket, saved) = resumePoint.begin(ResumePoint.Key(token: api.token, sha256: manifest.sha256))
+        func transfer(resuming data: Data?) async throws {
+            try await PackageTransfer(size: Int64(manifest.sizeBytes), part: part, resuming: data, onProgress: onProgress,
+                                      onInterrupted: { AppUpdater.resumePoint.keep($0, ticket: ticket) }).run(request)
         }
+        do {
+            try await transfer(resuming: saved)
+        } catch let error where saved != nil && PackageTransfer.isRefusal(error) {
+            // 服务器不认这份续传数据，从头再下一遍。
+            try await transfer(resuming: nil)
+        }
+
+        try Task.checkCancellation()
+        await onProgress(DownloadProgress(receivedBytes: Int64(manifest.sizeBytes), totalBytes: Int64(manifest.sizeBytes),
+                                          isVerifying: true))
+        let file = packageFile(manifest)
+        try await Task.detached(priority: .userInitiated) {
+            do {
+                try AppUpdater.verifyPackage(at: part, expectedSize: manifest.sizeBytes, expectedSha256: manifest.sha256)
+                try FileManager.default.moveItem(at: part, to: file)
+            } catch let error as UpdateFailure {
+                throw error
+            } catch {
+                throw UpdateFailure.storage
+            }
+        }.value
+        try Task.checkCancellation()
+        return file
     }
 
     static func verifyPackage(at file: URL, expectedSize: Int, expectedSha256: String) throws {
@@ -214,70 +283,175 @@ enum AppUpdater {
             let file = packageFile(manifest)
             if (try? verifyPackage(at: file, expectedSize: manifest.sizeBytes, expectedSha256: manifest.sha256)) != nil { return file }
         }
-        removeDownloads()
+        await removeDownloads()
         return nil
     }
 
-    static func removeDownloads() { try? FileManager.default.removeItem(at: downloads) }
+    static func removeDownloads() async {
+        try? FileManager.default.removeItem(at: downloads)
+        // 1.1.0 以前放在临时目录。
+        try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appending(path: "FolioUpdates"))
+    }
 
     private static func packageFile(_ manifest: FolioReleaseManifest) -> URL {
         downloads.appending(path: "Folio-v\(manifest.versionName)-b\(manifest.build).ipa", directoryHint: .notDirectory)
     }
 
     private static func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
+}
 
-    private struct PackageWriter {
-        static let chunk = 64 * 1024
+/// 一次安装包下载。由系统整块写盘，这里只看进度、核对大小、把下好的文件挪走。
+private final class PackageTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    /// 安装包比普通请求大得多，总时长单独放宽。
+    private static let limit = RequestLimit(idle: 30, total: 30 * 60)
+    private static let maxErrorBytes: Int64 = 128 * 1024
+    /// 断网这类情况，原来那份续传数据还能用。
+    private static let recoverable: Set<URLError.Code> = [
+        .cancelled, .timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost,
+        .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff, .secureConnectionFailed
+    ]
 
-        let file: FileHandle
-        let limit: Int
-        var size = 0
-        var digest = SHA256()
+    private let size: Int64
+    private let part: URL
+    private let saved: Data?
+    private let onProgress: @MainActor @Sendable (DownloadProgress) -> Void
+    private let onInterrupted: @Sendable (Data?) -> Void
 
-        init(file: FileHandle, limit: Int) {
-            self.file = file
-            self.limit = limit
-        }
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var settled: Result<Void, Error>?
 
-        /// 超过清单写明的大小就停，不把多出来的写进磁盘。
-        mutating func append(_ data: Data) throws {
-            guard size + data.count <= limit else { throw UpdateFailure.packageSize }
-            try file.write(contentsOf: data)
-            digest.update(data: data)
-            size += data.count
-        }
+    /// 下面几项只在会话自己的串行队列上读写。
+    private var meter = SpeedMeter()
+    private var reportedAt: TimeInterval = 0
+    private var hasReceived = false
+    private var outcome: Result<Void, Error>?
+
+    init(size: Int64, part: URL, resuming saved: Data?, onProgress: @escaping @MainActor @Sendable (DownloadProgress) -> Void,
+         onInterrupted: @escaping @Sendable (Data?) -> Void) {
+        self.size = size
+        self.part = part
+        self.saved = saved
+        self.onProgress = onProgress
+        self.onInterrupted = onInterrupted
     }
 
-    // MARK: 网络
-
-    /// 跳转一律不跟，3xx 会原样回来，由调用方当失败处理。
-    private static func open(_ request: URLRequest) async throws -> (URLSession.AsyncBytes, Int) {
-        let bytes: URLSession.AsyncBytes, response: URLResponse
-        do { (bytes, response) = try await session.bytes(for: request, delegate: RedirectRefuser()) }
-        catch is CancellationError { throw CancellationError() }
-        catch let error as URLError where error.code == .cancelled { throw CancellationError() }
-        catch { throw FolioAPIError.offline }
-        return (bytes, (response as? HTTPURLResponse)?.statusCode ?? 0)
+    /// 服务器明确拒绝，或内容对不上。断网和取消不算。
+    static func isRefusal(_ error: Error) -> Bool {
+        if let error = error as? FolioAPIError { return error.status != nil }
+        return error as? UpdateFailure == .packageSize
     }
 
-    private static func readManifest(_ bytes: URLSession.AsyncBytes) async throws -> Data {
-        var data = Data()
-        do {
-            for try await byte in bytes {
-                guard data.count < maxManifestBytes else { throw UpdateFailure.manifestSize }
-                data.append(byte)
+    func run(_ request: URLRequest) async throws {
+        let session = FolioAPI.makeSession(delegate: self, limit: Self.limit)
+        defer { session.finishTasksAndInvalidate() }
+        let task: URLSessionDownloadTask
+        if let saved { task = session.downloadTask(withResumeData: saved) } else { task = session.downloadTask(with: request) }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let early = lock.withLock { () -> Result<Void, Error>? in
+                    if settled == nil { self.continuation = continuation }
+                    return settled
+                }
+                if let early { continuation.resume(with: early) } else { task.resume() }
             }
-        } catch let error as URLError {
-            if error.code == .cancelled { throw CancellationError() }
-            throw FolioAPIError.offline
+        } onCancel: {
+            task.cancel(byProducingResumeData: { [onInterrupted] data in onInterrupted(data) })
         }
-        return data
+    }
+
+    private func settle(_ result: Result<Void, Error>) {
+        let waiting = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+            guard settled == nil else { return nil }
+            settled = result
+            defer { continuation = nil }
+            return continuation
+        }
+        waiting?.resume(with: result)
+    }
+
+    private func isAccepted(_ task: URLSessionTask) -> Bool {
+        (200..<300).contains((task.response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    private func report(_ received: Int64) {
+        let now = ProcessInfo.processInfo.systemUptime
+        meter.record(received, at: now)
+        guard now - reportedAt >= 0.1 || received == size else { return }
+        reportedAt = now
+        let progress = DownloadProgress(receivedBytes: received, totalBytes: size, bytesPerSecond: meter.bytesPerSecond)
+        DispatchQueue.main.async { [onProgress] in MainActor.assumeIsolated { onProgress(progress) } }
+    }
+
+    // MARK: 会话回调
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didResumeAtOffset fileOffset: Int64,
+                    expectedTotalBytes: Int64) {
+        guard isAccepted(downloadTask) else { return }
+        report(fileOffset)
+    }
+
+    /// 超过清单写明的大小就停，不把多出来的下完。
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard outcome == nil else { return }
+        guard isAccepted(downloadTask) else {
+            if totalBytesWritten > Self.maxErrorBytes {
+                let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+                outcome = .failure(FolioAPIError.unexpectedResponse(status: status))
+                downloadTask.cancel()
+            }
+            return
+        }
+        guard totalBytesWritten <= size, totalBytesExpectedToWrite < 0 || totalBytesExpectedToWrite == size else {
+            outcome = .failure(UpdateFailure.packageSize)
+            return downloadTask.cancel()
+        }
+        hasReceived = true
+        report(totalBytesWritten)
+    }
+
+    /// 系统的临时文件在这个方法返回后就没了，要当场挪走。
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard outcome == nil else { return }
+        guard isAccepted(downloadTask) else {
+            outcome = .failure(Self.refusal(downloadTask, body: location))
+            return
+        }
+        do {
+            try? FileManager.default.removeItem(at: part)
+            try FileManager.default.moveItem(at: location, to: part)
+            outcome = .success(())
+        } catch {
+            outcome = .failure(UpdateFailure.storage)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let outcome { return settle(outcome) }
+        guard let error else { return settle(.failure(UpdateFailure.interrupted)) }
+        let code = (error as? URLError)?.code
+        let fresh = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        onInterrupted(fresh ?? code.flatMap { Self.recoverable.contains($0) ? saved : nil })
+        if code == .cancelled { return settle(.failure(CancellationError())) }
+        settle(.failure(hasReceived ? UpdateFailure.interrupted : FolioAPIError.offline))
+    }
+
+    /// 跳转一律不跟，3xx 会原样回来，当失败处理。
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        nil
     }
 
     /// 沿用普通接口的错误说明，例如令牌失效、安装包已移走。
-    private static func refusal(_ bytes: URLSession.AsyncBytes, status: Int) async -> Error {
+    private static func refusal(_ task: URLSessionTask, body: URL) -> Error {
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        let size = (try? body.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size <= maxErrorBytes, let data = try? Data(contentsOf: body) else {
+            return FolioAPIError.unexpectedResponse(status: status)
+        }
         do {
-            _ = try FolioAPI.decode(FolioReleaseManifest.self, status: status, data: try await readManifest(bytes))
+            _ = try FolioAPI.decode(FolioReleaseManifest.self, status: status, data: data)
             return FolioAPIError.unexpectedResponse(status: status)
         } catch { return error }
     }

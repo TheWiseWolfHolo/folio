@@ -6,10 +6,11 @@ import Observation
 @Observable
 final class UpdateCenter {
     enum Outcome: Equatable { case upToDate, notPublished, failed(String) }
-    enum Download: Equatable { case idle, running(Double), ready(URL), failed(String) }
+    enum Download: Equatable { case idle, running(DownloadProgress), ready(URL), failed(String) }
 
     private static let checkedKey = "updateCheckedAt"
     private static let manifestKey = "updateManifest"
+    private static let etagKey = "updateManifestETag"
     private static let interval: TimeInterval = 6 * 60 * 60
 
     private(set) var available: FolioReleaseManifest?
@@ -38,7 +39,7 @@ final class UpdateCenter {
 
     /// 回到前台时调用，六小时内最多问一次服务器。
     func checkQuietly(_ api: FolioAPI) async {
-        // 临时目录可能被系统清过，安装包不在了就回到可下载。
+        // 缓存目录可能被系统清过，安装包不在了就回到可下载。
         if case .ready(let file) = download, !FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) { download = .idle }
         if let last = UserDefaults.standard.object(forKey: Self.checkedKey) as? Date,
            (0..<Self.interval).contains(Date().timeIntervalSince(last)) { return }
@@ -50,16 +51,20 @@ final class UpdateCenter {
         let started = generation
         isChecking = true
         outcome = nil
-        let result: Result<UpdateCheck, Error>
-        do { result = .success(try await AppUpdater.checkForUpdate(using: api)) } catch { result = .failure(error) }
+        let result: Result<UpdateReply, Error>
+        do { result = .success(try await AppUpdater.checkForUpdate(using: api, ifNoneMatch: Self.rememberedETag())) }
+        catch { result = .failure(error) }
         guard started == generation else { return }
         isChecking = false
         switch result {
-        case .success(let check):
+        case .success(let reply):
             UserDefaults.standard.set(Date(), forKey: Self.checkedKey)
             // 检查期间开始了下载，先让它下完，这次的结果下回再看。
             guard !isDownloading else { return }
-            switch check {
+            switch reply.check {
+            case .notModified:
+                if available == nil { outcome = .upToDate }
+                return
             case .updateAvailable(let manifest): offer(manifest)
             case .upToDate:
                 offer(nil)
@@ -68,6 +73,7 @@ final class UpdateCenter {
                 offer(nil)
                 outcome = .notPublished
             }
+            Self.remember(etag: reply.etag)
         case .failure(let error):
             if error is CancellationError { return }
             // 没连上不算检查过，下次回到前台再试。
@@ -92,25 +98,42 @@ final class UpdateCenter {
         guard let data = UserDefaults.standard.data(forKey: manifestKey), let installed = InstalledRelease.current,
               let manifest = try? JSONDecoder().decode(FolioReleaseManifest.self, from: data),
               (try? AppUpdater.verifyManifest(manifest)) != nil, AppUpdater.isNewer(manifest, than: installed) else {
+            // 存着却用不上，说明结论已经变了，下次要重新取一份。
+            if UserDefaults.standard.object(forKey: manifestKey) != nil { UserDefaults.standard.removeObject(forKey: etagKey) }
             UserDefaults.standard.removeObject(forKey: manifestKey)
             return nil
         }
         return manifest
     }
 
+    /// 结论是拿清单和当时装的版本比出来的，装了别的版本就不能再沿用。
+    private static func rememberedETag() -> String? {
+        guard let saved = UserDefaults.standard.dictionary(forKey: etagKey) as? [String: String],
+              let installed = InstalledRelease.current, saved["installed"] == installed.label else { return nil }
+        return saved["etag"]
+    }
+
+    private static func remember(etag: String?) {
+        if let etag, let installed = InstalledRelease.current {
+            UserDefaults.standard.set(["etag": etag, "installed": installed.label], forKey: etagKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: etagKey)
+        }
+    }
+
     // MARK: 下载
 
     func startDownload(_ api: FolioAPI) {
         guard let manifest = available, !isDownloading else { return }
-        download = .running(0)
+        download = .running(DownloadProgress(receivedBytes: 0, totalBytes: Int64(manifest.sizeBytes)))
         perform { [self] mine in
             do {
-                let file = try await AppUpdater.downloadVerifiedIpa(manifest, using: api) { [weak self] fraction in
+                let file = try await AppUpdater.downloadVerifiedIpa(manifest, using: api) { [weak self] progress in
                     guard let self, mine == self.run else { return }
-                    self.download = .running(fraction)
+                    self.download = .running(progress)
                 }
                 // 下完那一刻正好点了取消，文件也不留。
-                guard mine == run else { return AppUpdater.removeDownloads() }
+                guard mine == run else { return await AppUpdater.removeDownloads() }
                 download = .ready(file)
                 Haptics.success()
             } catch {
@@ -120,10 +143,16 @@ final class UpdateCenter {
         }
     }
 
-    /// 停掉正在下的，删掉已经下好的。取消和清理都走这里。
-    func discardPackage() {
+    /// 停掉正在下的。已经收到的部分留着，再点下载时接着下。
+    func cancelDownload() {
         download = .idle
-        perform { _ in AppUpdater.removeDownloads() }
+        perform { _ in await AppUpdater.removeDownloads() }
+    }
+
+    /// 连同下好的安装包和续传进度一起清掉。
+    func discardPackage() {
+        AppUpdater.resumePoint.clear()
+        cancelDownload()
     }
 
     /// 解除配对或换工作区时全部归零。
@@ -134,6 +163,7 @@ final class UpdateCenter {
         available = nil
         UserDefaults.standard.removeObject(forKey: Self.manifestKey)
         UserDefaults.standard.removeObject(forKey: Self.checkedKey)
+        UserDefaults.standard.removeObject(forKey: Self.etagKey)
         discardPackage()
     }
 

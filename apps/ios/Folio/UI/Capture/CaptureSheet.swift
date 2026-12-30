@@ -21,11 +21,15 @@ struct CaptureSheet: View {
     @State private var attachments: [AttachmentDraft] = []
     @State private var isPickingPhotos = false
     @State private var isPickingFiles = false
+    @State private var isImporting = false
     @State private var isAbandoning = false
     /// 草稿的附件读不回来，只能丢掉附件接着写。
     @State private var isDraftDamaged = false
     /// 最近一次把草稿写进磁盘是否失败。解锁后如果磁盘仍然不可写，也绝不静默丢掉文字或附件。
     @State private var hasUnpersistedDraft = false
+    /// 停笔后才写盘，等着写的那一次。
+    @State private var writing: Task<Void, Never>?
+    @State private var dirtySince: Date?
     /// 打开面板时的工作区与代次，跨过听写或选图后绝不写进别的工作区。
     @State private var openedAnchor: WorkspaceAnchor?
     @State private var saveTask: Task<Void, Never>?
@@ -67,27 +71,32 @@ struct CaptureSheet: View {
             .toolbarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("收起", systemImage: "xmark") { Task { await close() } }
+                    Button("收起", systemImage: "xmark") { Task { await close() } }.disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("存下", systemImage: "checkmark") { startSave() }
-                        .disabled(isBlank && !recorder.isRecording || isSaving || isLocked)
+                    if isSaving {
+                        ProgressView().accessibilityLabel("正在存下")
+                    } else {
+                        Button("存下", systemImage: "checkmark") { startSave() }.disabled(!canSave)
+                    }
                 }
             }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         // 带着附件或草稿尚未成功落盘时先问一句，不让一划就关。
-        .interactiveDismissDisabled(!attachments.isEmpty || recorder.isRecording || hasUnpersistedDraft || hasMemoryOnlyDraft)
+        .interactiveDismissDisabled(!attachments.isEmpty || recorder.isRecording || hasUnpersistedDraft || hasMemoryOnlyDraft
+            || isImporting || isSaving || speech.phase != .idle)
         .onAppear { pinWorkspace() }
-        .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles, limit: AttachmentDraft.maxCount - attachments.count, epoch: model.epoch) { drafts, refusal in
+        .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles, importing: $isImporting, limit: AttachmentDraft.maxCount - attachments.count, epoch: model.epoch) { drafts, refusal in
             guard isSameWorkspace else { return }
             problem = refusal
             add(drafts)
         }
-        .confirmationDialog(hasUnpersistedDraft || hasMemoryOnlyDraft ? "未落盘的草稿还没存" : "附件还没存", isPresented: $isAbandoning, titleVisibility: .visible) {
+        .confirmationDialog(hasUnpersistedDraft || hasMemoryOnlyDraft ? "未落盘的草稿还没存" : isImporting ? "附件还在处理" : "附件还没存",
+                            isPresented: $isAbandoning, titleVisibility: .visible) {
             if hasMemoryOnlyDraft {
-                Button("存进收件箱") { if stashDraft() { dismiss() } }
+                Button("存进收件箱") { Task { if await stashDraft() { dismiss() } } }
                 Button("验证后接着写") { Task { await unlockDraft() } }
                 Button("放弃未存内容", role: .destructive) {
                     abandonMemoryDraft()
@@ -102,6 +111,9 @@ struct CaptureSheet: View {
                     dismiss()
                 }
                 Button("继续编辑", role: .cancel) {}
+            } else if isImporting {
+                Button("不等了，直接关", role: .destructive) { if keepDraft() { dismiss() } }
+                Button("等它处理完", role: .cancel) {}
             } else {
                 Button("存下") { startSave() }
                 Button("留作草稿") { if keepDraft() { dismiss() } }
@@ -112,7 +124,8 @@ struct CaptureSheet: View {
                 Button("继续编辑", role: .cancel) {}
             }
         } message: {
-            Text(hasUnpersistedDraft || hasMemoryOnlyDraft ? "手机存储刚才写不进去，这份内容只在内存里，直接关掉会丢失。" : "留作草稿时，文字和附件都在这台手机里，下次打开接着写。")
+            Text(hasUnpersistedDraft || hasMemoryOnlyDraft ? "手机存储刚才写不进去，这份内容只在内存里，直接关掉会丢失。"
+                 : isImporting ? "现在关掉，还没处理完的照片和文件不会加进来，已经写下的留作草稿。" : "留作草稿时，文字和附件都在这台手机里，下次打开接着写。")
         }
         .task { await begin() }
         .onChange(of: model.epoch) {
@@ -122,10 +135,10 @@ struct CaptureSheet: View {
         }
         .onChange(of: seed) { _, next in
             if let target = next.target { self.target = target }
-            if next.dictate, !isLocked, !speech.isRecording { Task { await dictate() } }
+            if next.dictate, !isLocked, speech.phase == .idle { Task { await dictate() } }
         }
         .onChange(of: speech.text) { applySpeech() }
-        .onChange(of: text) { keepText() }
+        .onChange(of: text) { keepTextSoon() }
         .onChange(of: isPrivate) { keepText() }
         .onChange(of: attachments.map(\.id)) { keepDraft() }
         .onChange(of: phase) { _, next in
@@ -140,6 +153,7 @@ struct CaptureSheet: View {
             }
         }
         .onDisappear {
+            if writing != nil { keepText() }
             saveTask?.cancel()
             saveTask = nil
             recorder.cancel()
@@ -149,21 +163,40 @@ struct CaptureSheet: View {
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField("想到什么就写什么", text: $text, axis: .vertical)
-                .font(.system(.title3, design: .serif))
-                .foregroundStyle(Palette.ink)
-                .lineLimit(3...12)
-                .focused($isTyping)
-                .disabled(speech.isRecording)
-                .frame(maxHeight: .infinity, alignment: .top)
+            if speech.isRecording { transcript } else {
+                TextField("想到什么就写什么", text: $text, axis: .vertical)
+                    .font(.system(.title3, design: .serif))
+                    .foregroundStyle(Palette.ink)
+                    .lineLimit(3...12)
+                    .focused($isTyping)
+                    // 存成后会清空，途中再写的字留不住。
+                    .disabled(isSaving)
+                    .frame(maxHeight: .infinity, alignment: .top)
+            }
             hintLine
-            if !attachments.isEmpty { AttachmentTray(drafts: $attachments) }
+            if !attachments.isEmpty { AttachmentTray(drafts: $attachments).disabled(isSaving) }
+            if isImporting { ImportingRow() }
             if recorder.isRecording { RecordingBar(recorder: recorder) }
             if let notice = problem ?? speech.problem ?? recorder.problem {
                 Text(notice).font(.footnote).foregroundStyle(Palette.signalText)
             }
-            controls
+            controls.disabled(isSaving)
         }
+    }
+
+    /// 听写时的实时正文。停下之前不能改，但要看得清、能往回翻。
+    private var transcript: some View {
+        ScrollView {
+            Text(isEmpty ? "正在听…" : text)
+                .font(.system(.title3, design: .serif))
+                .foregroundStyle(isEmpty ? Palette.muted : Palette.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.bottom, for: .sizeChanges)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .accessibilityLabel("听写内容")
+        .accessibilityValue(text)
     }
 
     private var lockedDraft: some View {
@@ -173,10 +206,15 @@ struct CaptureSheet: View {
                       actionLabel: "验证后接着写") {
                 Task { await unlockDraft() }
             }
-            Button("把它存进收件箱，另写一条") { _ = stashDraft() }.buttonStyle(.glass)
-            if isDraftDamaged {
-                Button("丢掉附件，只接着写文字", role: .destructive) { Task { await unlockDraft(droppingFiles: true) } }.buttonStyle(.glass)
+            GlassEffectContainer(spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button("把它存进收件箱，另写一条") { Task { await stashDraft() } }.buttonStyle(.glass)
+                    if isDraftDamaged {
+                        Button("丢掉附件，只接着写文字", role: .destructive) { Task { await unlockDraft(droppingFiles: true) } }.buttonStyle(.glass)
+                    }
+                }
             }
+            .disabled(isSaving)
             Spacer(minLength: 0)
         }
     }
@@ -186,7 +224,7 @@ struct CaptureSheet: View {
         let hints = self.hints
         let willBePrivate = isEffectivelyPrivate
         if target == .inbox, hints.horizon != nil || !hints.tags.isEmpty || hints.effortMin != nil || willBePrivate {
-            HStack(spacing: 10) {
+            FlowLayout(spacing: 10) {
                 if let horizon = hints.horizon { Chip(text: "排进" + horizon.label, symbol: horizon.symbol, color: Palette.ink2) }
                 if let minutes = hints.effortMin { Chip(text: "\(minutes) 分") }
                 ForEach(hints.tags, id: \.self) { Chip(text: "#" + $0) }
@@ -199,53 +237,103 @@ struct CaptureSheet: View {
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 12) {
-            GlassPills(options: CaptureTarget.allCases, selection: target, label: { $0.horizon?.label ?? "收件箱" }) { target = $0 }
+            ScrollView(.horizontal) {
+                GlassPills(options: CaptureTarget.allCases, selection: target, label: { $0.horizon?.label ?? "收件箱" }) { target = $0 }
+            }
+            .scrollIndicators(.hidden)
+            .scrollClipDisabled()
             GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    Toggle(isOn: $isPrivate) {
-                        Label("私密", systemImage: isPrivate ? "lock.fill" : "lock.open")
-                            .font(.subheadline)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 48)
+                // 窄屏或大字号一行放不下时换行。
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        privacyButton
+                        attachmentButton
+                        Spacer(minLength: 0)
+                        micButton
                     }
-                    .toggleStyle(.button)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(isPrivate ? Palette.sage : Palette.muted)
-                    .glassEffect(isPrivate ? .regular.tint(Palette.sage.opacity(0.2)).interactive() : .regular.interactive(), in: Capsule())
-                    AttachmentMenu(isPickingPhotos: $isPickingPhotos, isPickingFiles: $isPickingFiles, record: record) {
-                        Image(systemName: "paperclip")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(Palette.ink)
-                            .frame(width: 48, height: 48)
-                            .contentShape(Circle())
+                    FlowLayout(spacing: 10) {
+                        privacyButton
+                        attachmentButton
+                        micButton
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: Circle())
-                    .disabled(recorder.isRecording || speech.isRecording || attachments.count >= AttachmentDraft.maxCount)
-                    Spacer(minLength: 0)
-                    Button { Task { await dictate() } } label: { micLabel }
-                        .disabled(recorder.isRecording)
-                        .buttonStyle(.plain)
-                        .glassEffect(speech.isRecording ? .regular.tint(Palette.signal).interactive() : .regular.interactive(), in: Capsule())
-                        .accessibilityLabel(speech.isRecording ? "停止听写" : "开始听写")
                 }
             }
         }
     }
 
+    private var privacyButton: some View {
+        Button {
+            isPrivate.toggle()
+            Haptics.tap()
+        } label: {
+            Label("私密", systemImage: isPrivate ? "lock.fill" : "lock.open")
+                .font(.subheadline)
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(isPrivate ? Palette.sage : Palette.muted)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 48)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(isPrivate ? .regular.tint(Palette.sage.opacity(0.2)).interactive() : .regular.interactive(), in: Capsule())
+        .accessibilityAddTraits(isPrivate ? .isSelected : [])
+    }
+
+    private var attachmentButton: some View {
+        AttachmentMenu(isPickingPhotos: $isPickingPhotos, isPickingFiles: $isPickingFiles, record: record) {
+            Image(systemName: "paperclip")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Palette.ink)
+                .frame(width: 48, height: 48)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .disabled(recorder.isRecording || speech.phase != .idle || isImporting || attachments.count >= AttachmentDraft.maxCount)
+    }
+
+    private var micButton: some View {
+        Button { Task { await dictate() } } label: { micLabel }
+            .buttonStyle(.plain)
+            .glassEffect(speech.phase == .listening ? .regular.tint(Palette.signal).interactive() : .regular.interactive(), in: Capsule())
+            .disabled(recorder.isRecording || speech.phase == .starting || speech.phase == .finishing)
+            .accessibilityLabel(speech.phase == .idle ? "开始听写" : speech.phase == .listening ? "停止听写" : micText)
+    }
+
+    private var micText: String {
+        switch speech.phase {
+        case .idle: "说"
+        case .starting: "正在准备…"
+        case .listening: "正在听，点一下结束"
+        case .finishing: "收尾中…"
+        }
+    }
+
     private var micLabel: some View {
         HStack(spacing: 8) {
-            Image(systemName: speech.isRecording ? "waveform" : "mic.fill", variableValue: Double(speech.level))
-            Text(speech.isRecording ? "正在听，点一下结束" : "说")
+            switch speech.phase {
+            case .idle: Image(systemName: "mic.fill")
+            case .listening: Image(systemName: "waveform", variableValue: Double(speech.level))
+            case .starting, .finishing: ProgressView()
+            }
+            Text(micText)
         }
+        .lineLimit(1)
+        .fixedSize()
         .font(.subheadline.weight(.medium))
-        .foregroundStyle(speech.isRecording ? .white : Palette.ink)
+        .foregroundStyle(speech.phase == .listening ? .white : Palette.ink)
         .padding(.horizontal, 18)
         .frame(minHeight: 48)
         .contentShape(Capsule())
     }
 
     // MARK: 动作
+
+    /// 听写和录音时可以直接存，会先收尾再存。
+    private var canSave: Bool {
+        !isSaving && !isLocked && !isImporting && (!isBlank || recorder.isRecording || speech.phase == .listening)
+    }
 
     private var isSameWorkspace: Bool {
         guard let openedAnchor else { return true }
@@ -264,7 +352,7 @@ struct CaptureSheet: View {
     }
 
     private func startSave() {
-        guard !isSaving else { return }
+        guard !isSaving, !isImporting else { return }
         saveTask?.cancel()
         saveTask = Task {
             await save()
@@ -337,7 +425,10 @@ struct CaptureSheet: View {
 
     /// 不看内容也能腾出面板。草稿按私密存好，写不进去就原样留着。
     @discardableResult
-    private func stashDraft() -> Bool {
+    private func stashDraft() async -> Bool {
+        guard !isSaving else { return false }
+        isSaving = true
+        defer { isSaving = false }
         pinWorkspace()
         guard let anchor = openedAnchor, isSameWorkspace else {
             problem = "工作区已经切换，这份草稿没有转存"
@@ -348,7 +439,7 @@ struct CaptureSheet: View {
             let stored = try draftAttachments?.load() ?? [], known = Set(stored.map(\.id))
             let files = Array((stored + attachments.filter { !known.contains($0.id) }).prefix(AttachmentDraft.maxCount))
             if !content.isEmpty || !files.isEmpty {
-                try model.capture(QueuedCapture(rawText: content.isEmpty ? AttachmentTray.caption(files, isPrivate: true) : content, sourceChannel: "ios",
+                try await model.capture(QueuedCapture(rawText: content.isEmpty ? AttachmentTray.caption(files, isPrivate: true) : content, sourceChannel: "ios",
                                                 isPrivate: true, hasAttachments: !files.isEmpty), attachments: files,
                                   expectedWorkspace: anchor.workspace, expectedEpoch: anchor.epoch)
             }
@@ -380,6 +471,7 @@ struct CaptureSheet: View {
             Haptics.tap()
             return await speech.stop()
         }
+        guard speech.phase == .idle else { return }
         isTyping = false
         before = text
         Haptics.tap()
@@ -390,7 +482,9 @@ struct CaptureSheet: View {
     private func close() async {
         await speech.stop()
         recorder.stop()
-        if needsCloseConfirm {
+        // 停笔还没到时间的先写下去，别把正常草稿当成没落盘。
+        if writing != nil { keepText() }
+        if needsCloseConfirm || isImporting {
             isAbandoning = true
         } else {
             dismiss()
@@ -405,7 +499,6 @@ struct CaptureSheet: View {
             await speech.stop()
             isTyping = false
             problem = nil
-            Haptics.tap()
             await recorder.start { draft in
                 guard anchor.epoch == model.epoch, anchor.workspace == model.credential?.workspace else { return }
                 add([draft])
@@ -419,14 +512,21 @@ struct CaptureSheet: View {
         guard let anchor = openedAnchor, isSameWorkspace else { return }
         isSaving = true
         defer { isSaving = false }
-        if speech.isRecording {
+        if speech.phase != .idle {
             await speech.stop()
             guard !Task.isCancelled, anchor.epoch == model.epoch, anchor.workspace == model.credential?.workspace else { return }
             applySpeech()
         }
         recorder.stop()
         guard !Task.isCancelled, anchor.epoch == model.epoch, anchor.workspace == model.credential?.workspace else { return }
-        guard !isBlank, !isLocked else { return }
+        guard !isLocked else { return }
+        guard !isBlank else {
+            problem = speech.problem ?? recorder.problem ?? "还没有内容，没有存"
+            return Haptics.warning()
+        }
+        isTyping = false
+        // 存的过程中退到后台也不丢，草稿先写好，存成了再删。
+        if writing != nil { keepText() }
         let hints = self.hints
         let content = isEmpty ? AttachmentTray.caption(attachments, isPrivate: isEffectivelyPrivate) : text
         let onlyFiles: CaptureKind = attachments.contains { $0.kind == .image } ? .image : attachments.contains { $0.kind == .audio } ? .voice : .file
@@ -436,7 +536,7 @@ struct CaptureSheet: View {
                                     sourceChannel: usedVoice ? "ios_voice" : "ios", isPrivate: isPrivate,
                                     target: target.horizon ?? hints.horizon, hints: isEmpty ? nil : hints, hasAttachments: !attachments.isEmpty)
         do {
-            try model.capture(capture, attachments: attachments, expectedWorkspace: anchor.workspace, expectedEpoch: anchor.epoch)
+            try await model.capture(capture, attachments: attachments, expectedWorkspace: anchor.workspace, expectedEpoch: anchor.epoch)
         } catch is HeadlessActions.WorkspaceChanged {
             problem = "工作区已经切换，内容没有存进新工作区"
             return Haptics.warning()
@@ -474,8 +574,29 @@ struct CaptureSheet: View {
         return keepText()
     }
 
+    /// 停笔约 0.4 秒后写盘。一直不停地写或听写时，最多隔两秒写一次。写成之前按没落盘算。
+    private func keepTextSoon() {
+        guard !isLocked, draftFile != nil else { return }
+        let since = dirtySince ?? Date()
+        guard !isBlank, Date().timeIntervalSince(since) < 2 else {
+            keepText()
+            return
+        }
+        dirtySince = since
+        hasUnpersistedDraft = true
+        writing?.cancel()
+        writing = Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            keepText()
+        }
+    }
+
     @discardableResult
     private func keepText() -> Bool {
+        writing?.cancel()
+        writing = nil
+        dirtySince = nil
         guard !isLocked, let draftFile else { return false }
         if isBlank {
             draftFile.clear()
@@ -489,6 +610,9 @@ struct CaptureSheet: View {
     }
 
     private func clearDraft() {
+        writing?.cancel()
+        writing = nil
+        dirtySince = nil
         draftFile?.clear()
         draftAttachments?.clear()
         hasUnpersistedDraft = false
@@ -523,9 +647,11 @@ struct AttachmentTray: View {
                     HStack(spacing: 6) {
                         if draft.kind == .image {
                             DraftThumbnail(data: draft.data)
+                        } else if draft.kind == .audio {
+                            DraftClip(draft: draft)
                         } else {
                             Image(systemName: AttachmentText.symbol(draft.kind)).foregroundStyle(Palette.muted)
-                            Text(draft.durationMs.map { AttachmentText.clock(Double($0) / 1000) } ?? draft.filename)
+                            Text(draft.filename)
                                 .font(.footnote).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140)
                         }
                         Button { drafts.removeAll { $0.id == draft.id } } label: {
@@ -542,6 +668,39 @@ struct AttachmentTray: View {
     }
 }
 
+/// 刚录好的一段，存之前可以先听一遍。
+private struct DraftClip: View {
+    let draft: AttachmentDraft
+    @State private var player = ClipPlayer()
+    @State private var hasFailed = false
+
+    private var time: String {
+        AttachmentText.clock(player.isPlaying ? player.position : player.isLoaded ? player.duration : Double(draft.durationMs ?? 0) / 1000)
+    }
+
+    var body: some View {
+        Button {
+            do {
+                if !player.isLoaded { try player.load(draft.data) }
+                try player.toggle()
+            } catch { hasFailed = true }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: hasFailed ? "exclamationmark.triangle" : player.isPlaying ? "pause.fill" : "play.fill")
+                    .contentTransition(.symbolEffect(.replace))
+                Text(time).font(.footnote.monospacedDigit()).lineLimit(1).fixedSize()
+            }
+            .foregroundStyle(Palette.ink)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(player.isPlaying ? "暂停试听" : "试听 \(draft.filename)")
+        .onDisappear { player.unload() }
+    }
+}
+
 private struct DraftThumbnail: View {
     let data: Data
     @State private var image: UIImage?
@@ -553,7 +712,9 @@ private struct DraftThumbnail: View {
             .frame(width: 52, height: 52)
             .task {
                 let data = self.data
-                image = await Task.detached { ImageShrinker.jpeg(from: data, longestSide: 160).flatMap { UIImage(data: $0) } }.value
+                image = await Task.detached {
+                    ImageShrinker.source(data).flatMap { ImageShrinker.thumbnail(from: $0, longestSide: 160) }.map { UIImage(cgImage: $0) }
+                }.value
             }
     }
 }

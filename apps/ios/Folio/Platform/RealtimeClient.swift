@@ -8,14 +8,11 @@ final class RealtimeClient {
 
     private enum Ending: Sendable { case dropped, unauthorized, unsupported }
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        // 连接空闲时靠 25 秒一次的心跳保活，超时要比心跳长。
-        config.timeoutIntervalForRequest = 90
-        config.httpShouldSetCookies = false
-        config.httpCookieStorage = nil
-        return URLSession(configuration: config)
-    }()
+    /// 连接要一直开着，总时长不能受共用会话的上限管，所以单独一个会话。
+    private static let session = FolioAPI.makeSession(delegate: RedirectRefuser.shared, limit: RequestLimit(idle: 60, total: 7 * 24 * 60 * 60))
+    /// 发出心跳后等多久回音，再歇多久发下一次。断了的连接最迟约 34 秒就能发现。
+    private static let replyWindow = Duration.seconds(12)
+    private static let rest = Duration.seconds(10)
 
     private var loop: Task<Void, Never>?
 
@@ -54,14 +51,12 @@ final class RealtimeClient {
         let pulse = Pulse()
         let heartbeat = Task {
             while !Task.isCancelled {
-                do {
-                    try await socket.send(.string("ping"))
-                    try await Task.sleep(for: .seconds(25))
-                } catch {
-                    break
-                }
-                // 两次心跳都没有回音，链路已经断了，主动断开让外层重连。
-                if Date().timeIntervalSince(pulse.last) > 60 { break }
+                let asked = Date()
+                // 握手没完成时也会先排着，所以连不上同样算没有回音。
+                socket.send(.string("ping")) { _ in }
+                try? await Task.sleep(for: replyWindow)
+                guard !Task.isCancelled, pulse.last >= asked else { break }
+                try? await Task.sleep(for: rest)
             }
             socket.cancel(with: .goingAway, reason: nil)
         }
@@ -105,5 +100,5 @@ final class RealtimeClient {
 
 @MainActor
 private final class Pulse {
-    var last = Date()
+    var last = Date.distantPast
 }

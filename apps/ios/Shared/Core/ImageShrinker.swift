@@ -20,14 +20,22 @@ enum ImageShrinker {
         CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
     }
 
-    static func jpeg(from source: CGImageSource, longestSide: Int = ImageShrinker.longestSide) -> Data? {
+    /// 直接出缩好的位图，只用来显示的不必先编码成 JPEG。
+    static func thumbnail(from source: CGImageSource, longestSide: Int) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: longestSide
         ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    static func jpeg(from source: CGImageSource, longestSide: Int = ImageShrinker.longestSide) -> Data? {
+        thumbnail(from: source, longestSide: longestSide).flatMap { jpeg($0) }
+    }
+
+    static func jpeg(_ image: CGImage) -> Data? {
         let output = NSMutableData()
         guard let target = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(target, flattened(image) ?? image, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)

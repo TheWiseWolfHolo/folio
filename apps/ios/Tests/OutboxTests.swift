@@ -125,6 +125,10 @@ final class OutboxTests: XCTestCase {
         try outbox.enqueue(capture("unpaired", second: 3), workspace: nil)
         XCTAssertEqual(outbox.foreign(to: home), [elsewhere: 1])
         XCTAssertEqual(outbox.foreign(to: nil), [home: 1, elsewhere: 1])
+        let listing = outbox.listing(for: home)
+        XCTAssertEqual(listing.pending, outbox.pending(for: home), "一次读出来的和分开读的一致")
+        XCTAssertEqual(listing.rejected, outbox.rejected(for: home))
+        XCTAssertEqual(listing.foreign, outbox.foreign(to: home))
         _ = await outbox.flush(using: server, workspace: home)
         var delivered = await server.delivered
         XCTAssertEqual(delivered, ["mine", "unpaired"])

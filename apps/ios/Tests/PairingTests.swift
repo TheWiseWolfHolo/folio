@@ -60,6 +60,7 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(try open("folio://capture"), .capture)
         XCTAssertEqual(try open("folio://capture?dictate=1"), .capture, "外部链接打不开话筒")
         XCTAssertEqual(try open("folio://focus"), .focus)
+        XCTAssertEqual(try open("folio://today"), .today)
         XCTAssertEqual(try open("folio://inbox"), .inbox)
         XCTAssertEqual(try open("folio://item/itm_01ABC"), .item("itm_01ABC"))
         XCTAssertNil(try open("folio://item/a%20b"))

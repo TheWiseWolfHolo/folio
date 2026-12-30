@@ -20,6 +20,8 @@ struct FocusActivityWidget: Widget {
                     Countdown(clock: context.state.clock, isOver: isOver)
                         .font(.title3.weight(.medium).monospacedDigit())
                         .multilineTextAlignment(.trailing)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                         .frame(maxWidth: 80, alignment: .trailing)
                 }
                 DynamicIslandExpandedRegion(.center) {
@@ -37,6 +39,8 @@ struct FocusActivityWidget: Widget {
                 Countdown(clock: context.state.clock, isOver: isOver)
                     .font(.caption.monospacedDigit())
                     .multilineTextAlignment(.trailing)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .frame(maxWidth: 46, alignment: .trailing)
             } minimal: {
                 Image(systemName: isOver ? "checkmark" : "timer").foregroundStyle(Palette.signal)
