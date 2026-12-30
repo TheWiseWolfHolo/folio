@@ -400,6 +400,41 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
     });
     assert.equal(updPkg.status, 200);
     assert.equal(updPkg.headers.get('content-length'), '4');
+
+    // 17. Live in-place PATCH /api/v1/tokens/:id updates scopes/writeMode/limits/TTL without recreating token, and blocks escalation
+    const patchTokRes = await app.request(`http://127.0.0.1:8787/api/v1/tokens/${tokBody.record.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({
+        name: 'Cloud Agent HTTP Updated',
+        writeMode: 'propose_only',
+        dailyWriteLimit: 2500,
+        scopes: ['capture:read', 'tasks:read', 'tasks:organize', 'proposals:create', 'proposals:read'],
+        ttlDays: null,
+      }),
+    });
+    assert.equal(patchTokRes.status, 200);
+    const patchedTok = await patchTokRes.json();
+    assert.equal(patchedTok.record.name, 'Cloud Agent HTTP Updated');
+    assert.equal(patchedTok.record.writeMode, 'propose_only');
+    assert.equal(patchedTok.record.dailyWriteLimit, 2500);
+    assert.equal(patchedTok.record.expiresAt, null);
+
+    // Non-PAT cannot be granted human-only scopes via PATCH
+    const badPatchScope = await app.request(`http://127.0.0.1:8787/api/v1/tokens/${tokBody.record.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ scopes: ['tasks:read', 'private:access'] }),
+    });
+    assert.equal(badPatchScope.status, 400);
+
+    // Narrow tokens:admin PAT cannot escalate privileges via PATCH
+    const narrowPatchEsc = await app.request(`http://127.0.0.1:8787/api/v1/tokens/${tokBody.record.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${narrowAdminPat.plaintextToken}` },
+      body: JSON.stringify({ scopes: ['tasks:read', 'tasks:complete'] }),
+    });
+    assert.equal(narrowPatchEsc.status, 403);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

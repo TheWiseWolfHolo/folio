@@ -217,6 +217,22 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  updateToken: (
+    id: string,
+    patch: {
+      name?: string;
+      scopes?: string[];
+      writeMode?: 'direct_safe' | 'propose_only' | 'read_only';
+      dailyWriteLimit?: number;
+      minuteWriteLimit?: number;
+      ttlDays?: number | null;
+    }
+  ) =>
+    apiFetch<{ ok: boolean; record: CapabilityTokenRecord }>(`/api/v1/tokens/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
   revokeToken: (id: string) =>
     apiFetch<{ ok: boolean; revoked: boolean }>(`/api/v1/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 

@@ -12,6 +12,7 @@ import {
   OWNER_PRINCIPAL,
   revokeCapabilityToken,
   signSessionCookie,
+  updateCapabilityToken,
   verifyCloudflareAccessJwt,
   verifyOwnerPassphrase,
   verifySessionCookie,
@@ -264,13 +265,20 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
       );
     }
     if (err && typeof err === 'object' && 'name' in err && (err as { name: string }).name === 'ZodError') {
+      const rawIssues = (err as unknown as { issues?: unknown }).issues;
+      const issues = Array.isArray(rawIssues)
+        ? (rawIssues as Array<{ path?: Array<string | number>; message?: string }>)
+        : [];
+      const first = issues[0];
+      const field = first?.path?.length ? first.path.join('.') : '';
+      const detail = first?.message ? (field ? `${field}: ${first.message}` : first.message) : 'Invalid request payload.';
       return c.json(
         {
           ok: false,
           error: {
             code: 2,
             type: 'validation_error',
-            message: 'Invalid request payload.',
+            message: detail,
             recoverable: true,
             suggestions: [],
           },
@@ -701,6 +709,29 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     }
     const created = await createCapabilityToken(engine.db, tokenPepper, body);
     return c.json({ ok: true, ...created }, 201);
+  });
+
+  app.patch('/api/v1/tokens/:id', async (c) => {
+    const principal = await resolvePrincipal(c);
+    assertHumanOnly(principal!, 'tokens:admin');
+    const tokenId = c.req.param('id');
+    const body = (await c.req.json()) as { scopes?: string[]; [k: string]: unknown };
+    if (!isOwnerPrincipal(principal!)) {
+      const existingList = await listCapabilityTokens(engine.db);
+      const target = existingList.find((t) => t.id === tokenId || t.keyId === tokenId);
+      const requested = Array.isArray(body.scopes) ? body.scopes : [];
+      const escalated = requested.filter((s) => !principal!.scopes.has(s as never));
+      if (target?.kind === 'pat' || escalated.length > 0) {
+        throw new FolioError({
+          message: 'Cannot grant privileges broader than the issuing principal.',
+          type: 'privilege_escalation_blocked',
+          httpStatus: 403,
+          exitCode: 4,
+        });
+      }
+    }
+    const record = await updateCapabilityToken(engine.db, tokenId, body);
+    return c.json({ ok: true, record });
   });
 
   app.delete('/api/v1/tokens/:id', async (c) => {

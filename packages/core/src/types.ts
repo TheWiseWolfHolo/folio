@@ -416,7 +416,17 @@ export const CreateTokenInputSchema = z.object({
   allowedLists: z.array(z.string().min(1).max(64)).default([]),
   dailyWriteLimit: z.number().int().min(1).max(20000).default(300),
   minuteWriteLimit: z.number().int().min(1).max(600).default(30),
-  ttlDays: z.number().int().min(1).max(730).nullable().optional(),
+  ttlDays: z.number().int().min(1).max(3650).nullable().optional(),
+});
+
+export const UpdateTokenInputSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  scopes: z.array(z.enum(ALL_SCOPES)).min(1).optional(),
+  writeMode: z.enum(WRITE_MODES).optional(),
+  allowedLists: z.array(z.string().min(1).max(64)).optional(),
+  dailyWriteLimit: z.number().int().min(1).max(20000).optional(),
+  minuteWriteLimit: z.number().int().min(1).max(600).optional(),
+  ttlDays: z.number().int().min(1).max(3650).nullable().optional(),
 });
 
 export const UpdateItemInputSchema = z.object({

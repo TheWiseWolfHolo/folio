@@ -3605,13 +3605,31 @@ select:focus-visible,
   margin-top: 14px;
 }
 
+.token-list-item {
+  border-bottom: 1px solid var(--line);
+}
+
 .token-list-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 14px 2px;
-  border-bottom: 1px solid var(--line);
+}
+
+.token-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.token-inline-editor {
+  margin: 2px 0 14px;
+  padding: 14px 16px;
+  border-left: 2px solid var(--line-strong);
+  background: var(--well-bg);
+  border-radius: 0 10px 10px 0;
 }
 
 .token-list-row[data-revoked='true'] {

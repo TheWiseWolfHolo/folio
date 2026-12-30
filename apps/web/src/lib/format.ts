@@ -98,6 +98,13 @@ const CJK_RE = /[\u4e00-\u9fff]/;
 
 export function formatUserError(err: unknown): string {
   if (err instanceof ApiError) {
+    if (err.type === 'validation_error' && err.message) {
+      if (err.message.startsWith('ttlDays:')) return '有效期须为 1–3650 天，留空即长期有效';
+      if (err.message.startsWith('dailyWriteLimit:')) return '每日上限须在 1–20000 之间';
+      if (err.message.startsWith('minuteWriteLimit:')) return '每分钟上限须在 1–600 之间';
+      if (err.message.startsWith('scopes:')) return '请至少保留一项有效权限';
+      if (err.message.startsWith('name:')) return '名称不能为空且不超过 80 字';
+    }
     const mapped = API_ERROR_LABELS[err.type];
     if (mapped) return mapped;
     if (err.status === 401) return '登录已失效，请重新验证';

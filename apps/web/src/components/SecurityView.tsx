@@ -5,6 +5,7 @@ import {
   Database,
   KeyRound,
   Lock,
+  Pencil,
   Plus,
   ShieldAlert,
   ShieldCheck,
@@ -14,8 +15,13 @@ import {
 } from 'lucide-react';
 import { encode as encodeQr } from 'uqr';
 import { api } from '../lib/api';
-import { displayListName, formatLocalDateTime, WRITE_MODE_LABELS } from '../lib/format';
-import type { CapabilityTokenRecord, ListBucket, WorkspaceSettings } from '../lib/types';
+import { displayListName, formatLocalDate, formatLocalDateTime, WRITE_MODE_LABELS } from '../lib/format';
+import type { CapabilityTokenRecord, ListBucket, WorkspaceSettings, WriteMode } from '../lib/types';
+
+function sanitizePositiveIntInput(raw: string, maxDigits = 5): string {
+  const digits = raw.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, maxDigits);
+  return digits === '0' ? '' : digits;
+}
 
 function PairingQrSvg({ value }: { value: string }) {
   const { size, path } = useMemo(() => {
@@ -191,11 +197,21 @@ export function SecurityView({
   const [kind, setKind] = useState<'cap' | 'ro' | 'agt' | 'pat'>('agt');
   const [writeMode, setWriteMode] = useState<'direct_safe' | 'propose_only' | 'read_only'>('direct_safe');
   const [scopes, setScopes] = useState<string[]>(ROLE_PRESETS[2]!.scopes);
-  const [dailyLimit, setDailyLimit] = useState(300);
+  const [dailyLimitInput, setDailyLimitInput] = useState('300');
   const [minuteLimit, setMinuteLimit] = useState(30);
   const [ttlDays, setTtlDays] = useState('90');
   const [revealedToken, setRevealedToken] = useState<{ token: string; name: string; kind: string } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Inline editor state for existing active tokens
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editWriteMode, setEditWriteMode] = useState<WriteMode>('direct_safe');
+  const [editScopes, setEditScopes] = useState<string[]>([]);
+  const [editDailyInput, setEditDailyInput] = useState('300');
+  const [editTtlMode, setEditTtlMode] = useState<'keep' | 'forever' | 'days'>('keep');
+  const [editTtlDays, setEditTtlDays] = useState('90');
+  const [editSaving, setEditSaving] = useState(false);
 
   async function refresh() {
     try {
@@ -223,10 +239,78 @@ export function SecurityView({
     setKind(p.kind);
     setWriteMode(p.writeMode);
     setScopes(p.scopes);
-    setDailyLimit(p.daily);
+    setDailyLimitInput(String(p.daily));
     setMinuteLimit(p.minute ?? 30);
-    if (p.ttlDays !== undefined) setTtlDays(p.ttlDays);
-    else if (ttlDays === '365') setTtlDays('90');
+    if (p.kind === 'pat') setTtlDays('');
+    else if (p.ttlDays !== undefined) setTtlDays(p.ttlDays);
+    else if (!ttlDays || ttlDays === '365') setTtlDays('90');
+  }
+
+  function startEditToken(t: CapabilityTokenRecord) {
+    if (editingId === t.id) {
+      setEditingId(null);
+      return;
+    }
+    setEditingId(t.id);
+    setEditName(t.name);
+    setEditWriteMode(t.writeMode);
+    setEditScopes([...t.scopes]);
+    setEditDailyInput(String(t.dailyWriteLimit));
+    setEditTtlMode(t.expiresAt ? 'keep' : 'forever');
+    setEditTtlDays('90');
+  }
+
+  function toggleEditScope(s: string) {
+    setEditScopes((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
+  }
+
+  async function handleSaveTokenEdit(t: CapabilityTokenRecord, e: React.FormEvent) {
+    e.preventDefault();
+    const cleanName = editName.trim();
+    if (!cleanName) {
+      onNotify('令牌名称不能为空', undefined, 'signal');
+      return;
+    }
+    const parsedDaily = Number(editDailyInput);
+    if (!editDailyInput || !Number.isInteger(parsedDaily) || parsedDaily < 1 || parsedDaily > 20000) {
+      onNotify('每日上限须为 1–20000 的整数', undefined, 'signal');
+      return;
+    }
+    let nextTtlDays: number | null | undefined = undefined;
+    if (editTtlMode === 'forever') {
+      nextTtlDays = null;
+    } else if (editTtlMode === 'days') {
+      const parsedTtl = Number(editTtlDays);
+      if (!editTtlDays || !Number.isInteger(parsedTtl) || parsedTtl < 1 || parsedTtl > 3650) {
+        onNotify('有效期须为 1–3650 天', undefined, 'signal');
+        return;
+      }
+      nextTtlDays = parsedTtl;
+    }
+    const effectiveEditScopes =
+      t.kind === 'cap' ? ['capture:append'] : t.kind === 'pat' ? ALL_DEVICE_SCOPES : editScopes;
+    if (effectiveEditScopes.length === 0) {
+      onNotify('请至少保留一项权限', undefined, 'signal');
+      return;
+    }
+
+    setEditSaving(true);
+    try {
+      await api.updateToken(t.id, {
+        name: cleanName,
+        dailyWriteLimit: parsedDaily,
+        ...(t.kind === 'agt' ? { writeMode: editWriteMode, scopes: effectiveEditScopes } : {}),
+        ...(t.kind === 'ro' ? { scopes: effectiveEditScopes } : {}),
+        ...(nextTtlDays !== undefined ? { ttlDays: nextTtlDays } : {}),
+      });
+      setEditingId(null);
+      onNotify(`已更新 ${t.prefix}`, '新权限和限额已立即生效，无需重配客户端');
+      await refresh();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setEditSaving(false);
+    }
   }
 
   function toggleScope(s: string) {
@@ -241,6 +325,20 @@ export function SecurityView({
       onNotify('请至少选择一项权限', undefined, 'signal');
       return;
     }
+    const parsedDaily = Number(dailyLimitInput);
+    if (!dailyLimitInput || !Number.isInteger(parsedDaily) || parsedDaily < 1 || parsedDaily > 20000) {
+      onNotify('每日上限须为 1–20000 的整数', undefined, 'signal');
+      return;
+    }
+    let parsedTtl: number | null = null;
+    if (ttlDays.trim()) {
+      const n = Number(ttlDays.trim());
+      if (!Number.isInteger(n) || n < 1 || n > 3650) {
+        onNotify('有效期须为 1–3650 天，留空即长期有效', undefined, 'signal');
+        return;
+      }
+      parsedTtl = n;
+    }
     setBusy(true);
     try {
       const res = await api.createToken({
@@ -249,9 +347,9 @@ export function SecurityView({
         scopes: kind === 'pat' ? ALL_DEVICE_SCOPES : effectiveScopes,
         writeMode: kind === 'ro' ? 'read_only' : writeMode,
         allowedLists: [],
-        dailyWriteLimit: dailyLimit,
+        dailyWriteLimit: parsedDaily,
         minuteWriteLimit: minuteLimit,
-        ttlDays: ttlDays ? Number(ttlDays) : null,
+        ttlDays: parsedTtl,
       });
       setRevealedToken({ token: res.plaintextToken, name: res.record.name, kind: res.record.kind });
       setName('');
@@ -443,25 +541,26 @@ export function SecurityView({
               </label>
 
               <label className="meta-field">
-                <span className="meta-label">每日上限</span>
+                <span className="meta-label">每日上限（1–20000）</span>
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   className="meta-input mono"
-                  value={dailyLimit}
-                  min={1}
-                  max={20000}
-                  onChange={(e) => setDailyLimit(Number(e.target.value))}
+                  value={dailyLimitInput}
+                  placeholder="300"
+                  onChange={(e) => setDailyLimitInput(sanitizePositiveIntInput(e.target.value, 5))}
                 />
               </label>
 
               <label className="meta-field">
-                <span className="meta-label">有效期（天）</span>
+                <span className="meta-label">有效期（天，留空为长期）</span>
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   className="meta-input mono"
                   value={ttlDays}
-                  placeholder="长期"
-                  onChange={(e) => setTtlDays(e.target.value)}
+                  placeholder="长期有效"
+                  onChange={(e) => setTtlDays(sanitizePositiveIntInput(e.target.value, 4))}
                 />
               </label>
             </div>
@@ -580,42 +679,183 @@ export function SecurityView({
           ) : (
             tokens.map((t) => {
               const pct = Math.min(100, Math.round((t.writesToday / Math.max(1, t.dailyWriteLimit)) * 100));
+              const isEditing = editingId === t.id;
+              const editScopePool = t.kind === 'ro' ? READ_SCOPES : ALL_AGENT_SCOPES;
               return (
-                <div key={t.id} className="token-list-row" data-revoked={t.revokedAt ? 'true' : undefined}>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <span style={{ fontWeight: 510, color: t.revokedAt ? 'var(--muted)' : 'var(--ink)' }}>
-                        {t.name}
-                      </span>
-                      <span className="state-chip">{WRITE_MODE_LABELS[t.writeMode]}</span>
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--faint)' }}>
-                        {t.prefix}
-                      </span>
-                      {t.revokedAt && (
-                        <span className="state-chip" data-tone="danger">
-                          已停用
+                <div key={t.id} className="token-list-item">
+                  <div className="token-list-row" data-revoked={t.revokedAt ? 'true' : undefined}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontWeight: 510, color: t.revokedAt ? 'var(--muted)' : 'var(--ink)' }}>
+                          {t.name}
                         </span>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 }}>
-                      <div className="usage-bar" aria-hidden="true">
-                        <div className="usage-bar-fill" style={{ width: `${pct}%` }} />
+                        <span className="state-chip">
+                          {t.kind === 'pat' ? '个人设备' : WRITE_MODE_LABELS[t.writeMode]}
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--faint)' }}>
+                          {t.prefix}
+                        </span>
+                        <span style={{ fontSize: 11, color: 'var(--faint)' }}>
+                          {t.expiresAt ? `至 ${formatLocalDate(t.expiresAt)}` : '长期有效'}
+                        </span>
+                        {t.revokedAt && (
+                          <span className="state-chip" data-tone="danger">
+                            已停用
+                          </span>
+                        )}
                       </div>
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
-                        今日 {t.writesToday}/{t.dailyWriteLimit}
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 }}>
+                        <div className="usage-bar" aria-hidden="true">
+                          <div className="usage-bar-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                          今日 {t.writesToday}/{t.dailyWriteLimit}
+                        </span>
+                      </div>
                     </div>
+                    {!t.revokedAt && (
+                      <div className="token-row-actions">
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          onClick={() => startEditToken(t)}
+                          aria-label={`编辑令牌 ${t.name}`}
+                        >
+                          <Pencil size={12.5} strokeWidth={1.75} />
+                          <span>{isEditing ? '收起' : '编辑'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          onClick={() => void handleRevoke(t.id)}
+                          aria-label={`停用令牌 ${t.name}`}
+                        >
+                          <Trash2 size={13} strokeWidth={1.75} />
+                          <span>停用</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {!t.revokedAt && (
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      onClick={() => void handleRevoke(t.id)}
-                      aria-label={`停用令牌 ${t.name}`}
-                    >
-                      <Trash2 size={13} strokeWidth={1.75} />
-                      <span>停用</span>
-                    </button>
+
+                  {isEditing && !t.revokedAt && (
+                    <form className="token-inline-editor" onSubmit={(e) => void handleSaveTokenEdit(t, e)}>
+                      <div className="forge-fields">
+                        <label className="meta-field">
+                          <span className="meta-label">名称</span>
+                          <input
+                            type="text"
+                            className="meta-input"
+                            value={editName}
+                            onChange={(e) => setEditName(e.target.value)}
+                          />
+                        </label>
+                        <label className="meta-field">
+                          <span className="meta-label">每日上限（1–20000）</span>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            className="meta-input mono"
+                            value={editDailyInput}
+                            onChange={(e) => setEditDailyInput(sanitizePositiveIntInput(e.target.value, 5))}
+                          />
+                        </label>
+                        <div className="meta-field">
+                          <span className="meta-label">有效期</span>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <select
+                              className="meta-input"
+                              style={{ flex: 1, minWidth: 110 }}
+                              value={editTtlMode}
+                              onChange={(e) => setEditTtlMode(e.target.value as 'keep' | 'forever' | 'days')}
+                            >
+                              {t.expiresAt && <option value="keep">保留原到期日</option>}
+                              <option value="forever">长期有效</option>
+                              <option value="days">重新指定天数</option>
+                            </select>
+                            {editTtlMode === 'days' && (
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                className="meta-input mono"
+                                style={{ width: 76 }}
+                                placeholder="90"
+                                value={editTtlDays}
+                                onChange={(e) => setEditTtlDays(sanitizePositiveIntInput(e.target.value, 4))}
+                              />
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {t.kind === 'agt' && (
+                        <>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12, flexWrap: 'wrap' }}>
+                            <span className="meta-label" style={{ margin: 0 }}>写入模式</span>
+                            <div className="prop-pills" style={{ paddingLeft: 0 }}>
+                              {(['direct_safe', 'propose_only', 'read_only'] as const).map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  className="prop-pill"
+                                  aria-pressed={editWriteMode === m}
+                                  onClick={() => setEditWriteMode(m)}
+                                >
+                                  {WRITE_MODE_LABELS[m]}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="extra-cap-row">
+                            {EXTRA_CAPABILITIES.map((cap) => (
+                              <label key={cap.scope} className="extra-cap-check">
+                                <input
+                                  type="checkbox"
+                                  className="custom-check"
+                                  checked={editScopes.includes(cap.scope)}
+                                  onChange={() => toggleEditScope(cap.scope)}
+                                />
+                                <span>{cap.label}</span>
+                              </label>
+                            ))}
+                          </div>
+                        </>
+                      )}
+
+                      {(t.kind === 'agt' || t.kind === 'ro') && (
+                        <details className="tech-details" style={{ marginTop: 12 }}>
+                          <summary>
+                            全部权限（已选 {editScopes.filter((s) => editScopePool.includes(s)).length}/{editScopePool.length}）
+                          </summary>
+                          <div className="scope-grid">
+                            {editScopePool.map((s) => (
+                              <label key={s} className="scope-check">
+                                <input
+                                  type="checkbox"
+                                  className="custom-check"
+                                  checked={editScopes.includes(s)}
+                                  onChange={() => toggleEditScope(s)}
+                                />
+                                <span>{s}</span>
+                              </label>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+
+                      <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          onClick={() => setEditingId(null)}
+                        >
+                          取消
+                        </button>
+                        <button type="submit" className="btn-ink btn-xs" disabled={editSaving}>
+                          保存修改
+                        </button>
+                      </div>
+                    </form>
                   )}
                 </div>
               );

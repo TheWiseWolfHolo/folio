@@ -11,6 +11,7 @@ import {
   CreateTokenInputSchema,
   FolioError,
   HUMAN_ONLY_SCOPES,
+  UpdateTokenInputSchema,
   type AuthPrincipal,
   type CapabilityTokenRecord,
   type Scope,
@@ -189,6 +190,101 @@ export async function revokeCapabilityToken(db: SqlAdapter, tokenId: string): Pr
     [now, tokenId]
   );
   return res.changes > 0;
+}
+
+export async function updateCapabilityToken(
+  db: SqlAdapter,
+  tokenId: string,
+  rawInput: unknown
+): Promise<CapabilityTokenRecord> {
+  const input = UpdateTokenInputSchema.parse(rawInput);
+  const existing = await db.get<TokenRow>(`SELECT * FROM tokens WHERE id = ?1 OR key_id = ?1`, [tokenId]);
+  if (!existing) {
+    throw new FolioError({
+      message: `Capability token '${tokenId}' not found.`,
+      type: 'not_found',
+      httpStatus: 404,
+      exitCode: 3,
+    });
+  }
+  if (existing.revoked_at) {
+    throw new FolioError({
+      message: `Capability token '${existing.prefix}' is revoked and cannot be edited.`,
+      type: 'token_revoked',
+      httpStatus: 409,
+      exitCode: 5,
+    });
+  }
+
+  const currentScopes = JSON.parse(existing.scopes_json) as Scope[];
+  let effectiveScopes: Scope[] = input.scopes ? [...new Set(input.scopes)] : currentScopes;
+  let effectiveWriteMode: WriteMode = input.writeMode ?? existing.write_mode;
+
+  if (existing.kind !== 'pat') {
+    const forbidden = effectiveScopes.filter((s) => HUMAN_ONLY_SET.has(s));
+    if (forbidden.length > 0) {
+      throw new FolioError({
+        message: `Scopes [${forbidden.join(', ')}] are human-only and cannot be granted to ${existing.kind} tokens.`,
+        type: 'forbidden_scope',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+  }
+
+  if (existing.kind === 'ro') {
+    effectiveWriteMode = 'read_only';
+    effectiveScopes = effectiveScopes.filter((s) => s.endsWith(':read'));
+    if (effectiveScopes.length === 0) {
+      throw new FolioError({
+        message: 'Read-only (ro) tokens must have at least one :read scope.',
+        type: 'invalid_scope',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+  } else if (existing.kind === 'cap') {
+    effectiveScopes = ['capture:append'];
+    effectiveWriteMode = 'direct_safe';
+  }
+
+  const nextName = input.name ?? existing.name;
+  const nextAllowedLists = input.allowedLists ?? (JSON.parse(existing.allowed_lists_json) as string[]);
+  const nextDaily = input.dailyWriteLimit ?? existing.daily_write_limit;
+  const nextMinute = input.minuteWriteLimit ?? existing.minute_write_limit;
+  const nextExpiresAt =
+    input.ttlDays === undefined
+      ? existing.expires_at
+      : input.ttlDays === null
+        ? null
+        : new Date(Date.now() + input.ttlDays * 86_400_000).toISOString();
+
+  await db.batch([
+    {
+      sql: `UPDATE tokens
+            SET name = ?1, scopes_json = ?2, write_mode = ?3, allowed_lists_json = ?4,
+                daily_write_limit = ?5, minute_write_limit = ?6, expires_at = ?7
+            WHERE id = ?8`,
+      params: [
+        nextName,
+        JSON.stringify(effectiveScopes),
+        effectiveWriteMode,
+        JSON.stringify(nextAllowedLists),
+        nextDaily,
+        nextMinute,
+        nextExpiresAt,
+        existing.id,
+      ],
+    },
+    {
+      sql: `UPDATE actors SET display_name = ?1 WHERE id = ?2`,
+      params: [nextName, existing.actor_id],
+    },
+  ]);
+
+  const updated = await db.get<TokenRow>(`SELECT * FROM tokens WHERE id = ?1`, [existing.id]);
+  if (!updated) throw new Error('Token update failed');
+  return rowToTokenRecord(updated);
 }
 
 export async function authenticateBearerToken(

@@ -487,11 +487,10 @@ export function SideFolio({
               <span className="prop-key">耗时</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   className="prop-input mono"
                   style={{ width: 42, paddingRight: 2 }}
-                  min={1}
-                  max={600}
                   placeholder="15"
                   value={effortInput}
                   onFocus={() => {
@@ -499,7 +498,8 @@ export function SideFolio({
                   }}
                   onChange={(e) => {
                     markFieldDirty('effortMin');
-                    setEffortInput(e.target.value);
+                    const clean = e.target.value.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 3);
+                    setEffortInput(clean === '0' ? '' : clean);
                   }}
                   onBlur={() => {
                     focusedFieldRef.current = null;
