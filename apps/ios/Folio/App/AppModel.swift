@@ -77,9 +77,14 @@ final class AppModel {
     var pairProblem: String?
     /// 外部链接要切走页面时递增，让带着未保存编辑的表单走原本的确认流程，不直接丢内容。
     var sheetClosePrompt = 0
-    @ObservationIgnored var unsavedSheetId: String?
+    /// 按每个表单实例独立登记的未保存标记，避免同一条目多次打开时 `onDisappear` 错清标记。
+    @ObservationIgnored private var unsavedSheetTokens: Set<UUID> = []
 
-    var hasUnsavedSheet: Bool { sheet != nil && unsavedSheetId == sheet?.id }
+    var hasUnsavedSheet: Bool { sheet != nil && !unsavedSheetTokens.isEmpty }
+
+    func setSheetUnsaved(_ token: UUID, dirty: Bool) {
+        if dirty { unsavedSheetTokens.insert(token) } else { unsavedSheetTokens.remove(token) }
+    }
 
     let gate = BiometricGate()
     let updates = UpdateCenter()
@@ -154,6 +159,7 @@ final class AppModel {
     func isMasked(_ capture: RawCapture) -> Bool { capture.isPrivate && !gate.isOpen }
     /// 附件自己、所在条目、来源记录，有一处是私密就遮住。
     func isMasked(_ attachment: AttachmentRecord) -> Bool { !gate.isOpen && isSensitive(attachment) }
+    func isMasked(_ attachment: QueuedAttachment) -> Bool { !gate.isOpen && isAttachmentPrivate(attachment) }
 
     private func isSensitive(_ attachment: AttachmentRecord) -> Bool {
         attachment.isPrivate
@@ -377,7 +383,7 @@ final class AppModel {
         awaiting = []
         receipt = nil
         sheet = nil
-        unsavedSheetId = nil
+        unsavedSheetTokens = []
         isFocusPresented = false
         tab = .today
         attachmentProblem = nil
@@ -390,6 +396,7 @@ final class AppModel {
         persistedUnverifiedReminderIds = [:]
         unverifiedLoadedWorkspace = nil
         clearWorkspace()
+        await updates.settle()
         await reminders.clear()
         await OutboxCourier.shared.stop()
         await OutboxCourier.attachments.stop()
@@ -493,10 +500,16 @@ final class AppModel {
         vault.purgePrivate()
         snapshot = snapshot?.concealingAttachments(extraItems: items)
         isSnapshotConcealed = true
-        pendingAttachments = pendingAttachments.map { isAttachmentPrivate($0) ? $0.concealed(force: true) : $0 }
-        rejectedAttachments = rejectedAttachments.map { isAttachmentPrivate($0) ? $0.concealed(force: true) : $0 }
+        maskQueuedAttachmentsInMemory()
         // 磁盘上的清理在后台队列里做，撑到它做完再让系统挂起。
         Task { await inBackgroundTime { await vault.settle() } }
+    }
+
+    /// 内存里的排队附件在未解锁或非活跃时当场遮蔽文件名，不等后台磁盘升级完成。
+    private func maskQueuedAttachmentsInMemory() {
+        guard !(gate.isOpen && isActive) else { return }
+        pendingAttachments = pendingAttachments.map { isAttachmentPrivate($0) ? $0.concealed(force: true) : $0 }
+        rejectedAttachments = rejectedAttachments.map { isAttachmentPrivate($0) ? $0.concealed(force: true) : $0 }
     }
 
     /// 公开附件的缓存只留快照里还在、仍然公开的。条目一转私密，之前缓存的那份当场清掉。
@@ -518,6 +531,7 @@ final class AppModel {
         let before = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         items = saved.snapshot.mergedItems(extra: saved.extraItems)
         for item in items { if let old = before[item.id] { noticeChange(from: old, to: item) } }
+        maskQueuedAttachmentsInMemory()
         protectQueuedAttachments()
         if let workspace = credential?.workspace {
             // 上次运行时排下的通知，这次内存里没有旧条目可比，去系统里逐条对。
@@ -693,6 +707,7 @@ final class AppModel {
     /// 条目要转成私密时，排着队的附件一起转，已经缓存的公开附件也清掉。
     func makeAttachmentsPrivate(of itemId: String) async {
         sealingItemIds.insert(itemId)
+        maskQueuedAttachmentsInMemory()
         trimVault(excluding: itemId)
         await Task.detached(priority: .userInitiated) { AttachmentOutbox.shared.makePrivate(itemId: itemId) }.value
         await reloadOutbox()
@@ -1117,21 +1132,36 @@ final class AppModel {
     }
 
     func fetch(_ id: String) async throws -> FolioItem {
+        try await fetchItem(id, retried: false)
+    }
+
+    private func fetchItem(_ id: String, retried: Bool) async throws -> FolioItem {
         guard let api else { throw FolioAPIError.notPaired }
-        let started = epoch, beforeChanges = changes, beforeSnapshot = snapshotGeneration
+        let started = epoch, beforeChanges = changes, beforeInFlight = changesInFlight
+        let beforeUnverified = unverifiedRevision, beforeSnapshot = snapshotGeneration
         let latest = try await api.item(id)
         guard started == epoch else { throw CancellationError() }
         let existing = item(latest.id)
         let isStrictlyNewer = existing.map { latest.version > $0.version } ?? false
         let isOlderVersion = existing.map { latest.version < $0.version } ?? false
         let isStale = isOlderVersion || (snapshotGeneration != beforeSnapshot && !isStrictlyNewer)
-        if !isStale, changes == beforeChanges, changesInFlight == 0 {
+        let racedWithWrite = beforeInFlight > 0 || changes != beforeChanges || changesInFlight > 0 || unverifiedRevision != beforeUnverified
+        if !isStale, !racedWithWrite {
             clearMemoryUnverified(latest.id)
-            if existing != latest { snapshotTag = nil }
-            replace(latest)
+            if existing != latest {
+                // 递增写计数，拦截早先发出、尚未返回的旧完整快照把这里刚取到的新版本盖回去。
+                changes += 1
+                snapshotTag = nil
+                replace(latest)
+                if refreshTask != nil { scheduleRefresh() }
+            }
         }
-        if isStale, let current = existing, current.version >= latest.version {
-            return current
+        if isStale || racedWithWrite {
+            if let current = existing, current.version >= latest.version { return current }
+            if isStale {
+                guard !retried else { throw CancellationError() }
+                return try await fetchItem(id, retried: true)
+            }
         }
         return latest
     }
@@ -1180,6 +1210,7 @@ final class AppModel {
         } else {
             items.insert(item, at: 0)
         }
+        maskQueuedAttachmentsInMemory()
         protectQueuedAttachments()
         if FocusController.shared.session?.itemId == item.id { verifyFocus() }
     }
@@ -1262,6 +1293,8 @@ final class AppModel {
     // MARK: 专注
 
     func startFocus(_ item: FolioItem?, minutes: Int? = nil) {
+        guard credential != nil else { return }
+        if hasUnsavedSheet { return promptUnsavedSheet() }
         guard let workspace = credential?.workspace else { return }
         FocusController.shared.begin(item, minutes: minutes ?? item?.effortMin ?? 25, workspace: workspace)
         Haptics.tap()
@@ -1270,6 +1303,8 @@ final class AppModel {
 
     /// 快捷指令入口。已经在专注时只打开界面，不重置正在走的计时。
     func startFocusOnTopItem(minutes: Int) {
+        guard credential != nil else { return }
+        if hasUnsavedSheet { return promptUnsavedSheet() }
         guard let workspace = credential?.workspace else { return }
         if FocusController.shared.session == nil {
             FocusController.shared.begin(TodayPlan.essentials(TodayPlan.open(items)).first, minutes: minutes, workspace: workspace)
@@ -1337,21 +1372,35 @@ final class AppModel {
 
     func present(_ next: AppSheet) {
         guard credential != nil else { return }
+        if hasUnsavedSheet {
+            if sheet == next { return }
+            if case (.capture, .capture) = (sheet, next) { return }
+            return promptUnsavedSheet()
+        }
         guard isFocusPresented else { return sheet = next }
         isFocusPresented = false
-        afterDismissal { $0.sheet = next }
+        afterDismissal { model in
+            guard !model.hasUnsavedSheet else { return model.promptUnsavedSheet() }
+            model.sheet = next
+        }
     }
 
     private func showFocus() {
+        if hasUnsavedSheet { return promptUnsavedSheet() }
         guard sheet != nil else { return isFocusPresented = true }
         sheet = nil
-        afterDismissal { $0.isFocusPresented = true }
+        afterDismissal { model in
+            guard !model.hasUnsavedSheet else { return model.promptUnsavedSheet() }
+            model.isFocusPresented = true
+        }
     }
 
     /// 一层还在收起时弹另一层会被系统丢掉，等收起动画走完。
     private func afterDismissal(_ show: @escaping @MainActor (AppModel) -> Void) {
+        let started = epoch
         Task {
             try? await Task.sleep(for: .milliseconds(500))
+            guard started == epoch else { return }
             show(self)
         }
     }

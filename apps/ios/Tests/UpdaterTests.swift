@@ -149,8 +149,8 @@ final class UpdaterTests: XCTestCase {
         let installed = InstalledRelease(versionName: "1.1.0", build: 3, commit: nil)
         let reply = try await AppUpdater.checkForUpdate(using: api, installed: installed, ifNoneMatch: "\"a\"")
         XCTAssertEqual(reply.check, .notModified)
-        XCTAssertEqual(StubServer.requests.first?.value(forHTTPHeaderField: "If-None-Match"), "\"a\"")
-        XCTAssertEqual(StubServer.requests.first?.url?.path, "/api/v1/updates/ios/latest.json")
+        XCTAssertEqual(StubServer.requests(for: api).first?.value(forHTTPHeaderField: "If-None-Match"), "\"a\"")
+        XCTAssertEqual(StubServer.requests(for: api).first?.url?.path, "/api/v1/updates/ios/latest.json")
     }
 
     // MARK: 下载
@@ -205,31 +205,35 @@ final class UpdaterTests: XCTestCase {
         } catch { XCTAssertEqual(error as? UpdateFailure, .manifestSize) }
     }
 
-    func testResumeOnlyContinuesTheSamePackage() {
+    func testResumeOnlyContinuesTheSamePackage() throws {
         let point = ResumePoint(), partial = Data("续传".utf8)
         let serverA = URL(string: "https://a.example")!, serverB = URL(string: "https://b.example")!
         let mine = ResumePoint.Key(server: serverA, token: "t", sha256: "aa")
-        let first = point.begin(mine)
+        let first = try point.begin(mine)
         XCTAssertNil(first.data)
         point.keep(partial, ticket: first.ticket)
-        let second = point.begin(mine)
+        let second = try point.begin(mine)
         XCTAssertEqual(second.data, partial)
-        XCTAssertNil(point.begin(mine).data, "取走就没了，不会拿旧数据续两次")
+        XCTAssertNil(try point.begin(mine).data, "取走就没了，不会拿旧数据续两次")
 
         for other in [
             ResumePoint.Key(server: serverA, token: "t", sha256: "bb"),
             ResumePoint.Key(server: serverA, token: "别的令牌", sha256: "aa"),
             ResumePoint.Key(server: serverB, token: "t", sha256: "aa")
         ] {
-            let started = point.begin(mine)
+            let started = try point.begin(mine)
             point.keep(partial, ticket: started.ticket)
-            XCTAssertNil(point.begin(other).data, "换了版本、令牌或服务器就从头下")
+            XCTAssertNil(try point.begin(other).data, "换了版本、令牌或服务器就从头下")
         }
 
-        let last = point.begin(mine)
+        let last = try point.begin(mine)
+        let staleEpoch = point.currentEpoch
         point.clear()
         point.keep(partial, ticket: last.ticket)
-        XCTAssertNil(point.begin(mine).data, "清掉之后，晚到的数据不收")
+        XCTAssertThrowsError(try point.begin(mine, expectedEpoch: staleEpoch), "解配清理后旧代次绝不能重新写入令牌") {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertNil(try point.begin(mine).data, "清掉之后，晚到的数据不收")
     }
 
     func testPartialContentExpectedSizeAcceptsFullOrRemainingBytes() {

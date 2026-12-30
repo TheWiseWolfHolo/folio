@@ -153,13 +153,20 @@ private struct AudioClipRow: View {
     @Environment(AppModel.self) private var model
     @State private var player = ClipPlayer()
     @State private var isLoading = false
+    @State private var loadTask: Task<Void, Never>?
 
     private var length: TimeInterval { player.isLoaded ? player.duration : Double(record.durationMs ?? 0) / 1000 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
-                Button { Task { await toggle() } } label: {
+                Button {
+                    loadTask?.cancel()
+                    loadTask = Task {
+                        await toggle()
+                        loadTask = nil
+                    }
+                } label: {
                     Group {
                         if isLoading { ProgressView() } else {
                             Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").contentTransition(.symbolEffect(.replace))
@@ -184,16 +191,32 @@ private struct AudioClipRow: View {
             }
         }
         .font(.subheadline)
-        // 上锁或退到后台时立刻停下，私密的连内存里的声音也放掉。
-        .onChange(of: model.vault.privateGeneration) { if model.survivesLock(record) { player.pause() } else { player.unload() } }
-        .onChange(of: model.isActive) { _, active in
-            if !active { if model.survivesLock(record) { player.pause() } else { player.unload() } }
+        // 上锁或退到后台时立刻停下，私密的连内存里的声音也放掉，正在下载的播放意图一并取消。
+        .onChange(of: model.vault.privateGeneration) {
+            if model.survivesLock(record) {
+                player.pause()
+            } else {
+                loadTask?.cancel()
+                loadTask = nil
+                player.unload()
+            }
         }
-        .onDisappear { player.unload() }
+        .onChange(of: model.isActive) { _, active in
+            if !active {
+                loadTask?.cancel()
+                loadTask = nil
+                if model.survivesLock(record) { player.pause() } else { player.unload() }
+            }
+        }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+            player.unload()
+        }
     }
 
     private func toggle() async {
-        guard !isLoading, model.isActive else { return }
+        guard !isLoading, !Task.isCancelled, model.isActive else { return }
         do {
             if !player.isLoaded {
                 isLoading = true
@@ -203,7 +226,7 @@ private struct AudioClipRow: View {
                 try await player.load(file)
                 guard model.isActive, !Task.isCancelled else { return player.unload() }
             }
-            guard model.isActive else { return }
+            guard model.isActive, !Task.isCancelled else { return }
             try player.toggle()
         } catch is CancellationError {
         } catch let error as FolioAPIError {
@@ -389,7 +412,7 @@ struct QueuedAttachmentRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Image(systemName: AttachmentText.symbol(attachment.kind)).foregroundStyle(Palette.muted)
-                Text(attachment.isPrivate && !gate.isOpen ? "私密附件" : attachment.filename)
+                Text(model.isMasked(attachment) ? "私密附件" : attachment.filename)
                     .foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
                 Text(AttachmentText.size(attachment.sizeBytes)).font(.caption).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()

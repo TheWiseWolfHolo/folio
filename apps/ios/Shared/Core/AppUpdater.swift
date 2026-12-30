@@ -93,10 +93,15 @@ final class ResumePoint: @unchecked Sendable {
     private var data: Data?
     /// 每次开始或清掉时加一，旧下载晚到的数据不再收。
     private var ticket = 0
+    /// 每次清空时加一；旧任务在同一把锁内核对开始前取得的代次，失效后绝不写回令牌。
+    private var epoch = 0
 
-    /// 取走能用的续传数据，同时登记这次下载。
-    func begin(_ key: Key) -> (ticket: Int, data: Data?) {
-        lock.withLock {
+    var currentEpoch: Int { lock.withLock { epoch } }
+
+    /// 取走能用的续传数据，同时登记这次下载。若期间已清过且传入了代次，则拒绝登记并抛出取消。
+    func begin(_ key: Key, expectedEpoch: Int? = nil) throws -> (ticket: Int, data: Data?) {
+        try lock.withLock {
+            if let expectedEpoch, epoch != expectedEpoch { throw CancellationError() }
             let usable = self.key == key ? data : nil
             self.key = key
             data = nil
@@ -115,6 +120,7 @@ final class ResumePoint: @unchecked Sendable {
             key = nil
             data = nil
             ticket += 1
+            epoch += 1
         }
     }
 }
@@ -228,7 +234,7 @@ enum AppUpdater {
     // MARK: 安装包
 
     /// 下到 `download.part`，大小和摘要都对上才改成正式文件名。中断或取消后，同一个安装包再下会接着上次的进度。
-    static func downloadVerifiedIpa(_ manifest: FolioReleaseManifest, using api: FolioAPI,
+    static func downloadVerifiedIpa(_ manifest: FolioReleaseManifest, using api: FolioAPI, expectedEpoch: Int? = nil,
                                     onProgress: @escaping @MainActor @Sendable (DownloadProgress) -> Void) async throws -> URL {
         try Task.checkCancellation()
         try verifyManifest(manifest)
@@ -243,7 +249,8 @@ enum AppUpdater {
         let request = try api.request("GET", "/updates/ios/packages/" + name,
                                       headers: ["Accept": "application/octet-stream", "Accept-Encoding": "identity"])
         try Task.checkCancellation()
-        let (ticket, saved) = resumePoint.begin(ResumePoint.Key(server: api.server, token: api.token, sha256: manifest.sha256))
+        let (ticket, saved) = try resumePoint.begin(ResumePoint.Key(server: api.server, token: api.token, sha256: manifest.sha256),
+                                                    expectedEpoch: expectedEpoch)
         func transfer(resuming data: Data?) async throws {
             try await PackageTransfer(size: Int64(manifest.sizeBytes), part: part, resuming: data, onProgress: onProgress,
                                       onInterrupted: { AppUpdater.resumePoint.keep($0, ticket: ticket) }).run(request)

@@ -12,10 +12,11 @@ struct ItemInspector: View {
     @State private var isLeaving = false
     @State private var newStep = ""
     @State private var newTag = ""
+    @State private var unsavedToken = UUID()
 
     private var hasPendingTag: Bool { !newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    private var hasUnsavedChanges: Bool { draft?.isDirty == true || hasPendingTag }
-    private var sheetIdentifier: String { AppSheet.item(itemId).id }
+    private var hasPendingStep: Bool { !newStep.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var hasUnsavedChanges: Bool { draft?.isDirty == true || hasPendingTag || hasPendingStep }
 
     /// 打开之后别处把它改成私密，或者本地仍有未解决的私密编辑草稿时，都要锁上。
     private var isLocked: Bool {
@@ -48,7 +49,7 @@ struct ItemInspector: View {
                         ProgressView().accessibilityLabel("正在存")
                     } else {
                         Button("存") { Task { await save() } }
-                            .disabled(isLocked || !conflicts.isEmpty || !(draft?.isDirty == true || hasPendingTag) || draft?.isValid != true)
+                            .disabled(isLocked || !conflicts.isEmpty || !hasUnsavedChanges || draft?.isValid != true)
                     }
                 }
             }
@@ -56,10 +57,9 @@ struct ItemInspector: View {
         .presentationDetents([.large])
         .interactiveDismissDisabled(hasUnsavedChanges)
         .onChange(of: hasUnsavedChanges, initial: true) { _, dirty in
-            if dirty { model.unsavedSheetId = sheetIdentifier }
-            else if model.unsavedSheetId == sheetIdentifier { model.unsavedSheetId = nil }
+            model.setSheetUnsaved(unsavedToken, dirty: dirty)
         }
-        .onDisappear { if model.unsavedSheetId == sheetIdentifier { model.unsavedSheetId = nil } }
+        .onDisappear { model.setSheetUnsaved(unsavedToken, dirty: false) }
         .onChange(of: model.sheetClosePrompt) { _, _ in Task { await close() } }
         .task { await load() }
         .onChange(of: draft?.isTurningPrivate) { _, isTurning in if isTurning == true, conflicts.isEmpty { Task { await goPrivate() } } }
@@ -150,7 +150,10 @@ struct ItemInspector: View {
                     await apply(status == .active ? .open : .active)
                 }
                 action("专注", "timer") {
-                    if self.draft?.isDirty == true || hasPendingTag { guard await save() else { return } }
+                    if hasUnsavedChanges {
+                        guard await save() else { return }
+                        model.setSheetUnsaved(unsavedToken, dirty: hasUnsavedChanges)
+                    }
                     model.startFocus(self.draft?.base ?? draft.base)
                 }
                 Menu {
@@ -414,11 +417,20 @@ struct ItemInspector: View {
 
     /// 只剩备注没存时顺手存掉再关，存不成就留在这里。
     private func close() async {
-        guard !isLocked, conflicts.isEmpty, !hasPendingTag, draft?.touched == [.bodyMd] else {
-            if draft?.isDirty == true || hasPendingTag { isLeaving = true } else { dismiss() }
+        guard !isLocked, conflicts.isEmpty, !hasPendingTag, !hasPendingStep, draft?.touched == [.bodyMd] else {
+            if hasUnsavedChanges { isLeaving = true } else { dismiss() }
             return
         }
         if await save(only: [.bodyMd]) { dismiss() }
+    }
+
+    private func commitPendingStep() async -> Bool {
+        let title = newStep.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return true }
+        guard let saved = await model.addStep(title, to: itemId, isStarter: false) else { return false }
+        newStep = ""
+        rebase(saved)
+        return true
     }
 
     /// 存下改过的字段，`only` 指定时别的字段先不动。遇到 412 先把输入合到最新版本上，没有重叠就自动再存一次，有重叠就停下来问。
@@ -433,10 +445,14 @@ struct ItemInspector: View {
         isSaving = true
         problem = nil
         defer { isSaving = false }
+        var patchSaved = false
         for attempt in 0..<2 {
             var patch = current.patch
             if let status { patch[.status] = .string(status.rawValue) }
-            guard !patch.isEmpty else { return true }
+            if patch.isEmpty {
+                patchSaved = true
+                break
+            }
             do {
                 let reply = try await model.save(itemId, patch: patch, etag: current.base.etag)
                 draft?.settle(sent: current, saved: reply.item)
@@ -447,7 +463,8 @@ struct ItemInspector: View {
                     model.say(status == .done ? done : "已标为\(status.label)", .done)
                 }
                 if patch[.remindAt] != nil, reply.item.remindAt != nil { await armReminder() }
-                return true
+                patchSaved = true
+                break
             } catch let error as FolioAPIError where error.isConflict && attempt == 0 {
                 guard let latest = try? await model.fetch(itemId) else {
                     problem = "这一条在别处改过，暂时取不到最新版本。你写的还在"
@@ -466,7 +483,13 @@ struct ItemInspector: View {
                 return false
             }
         }
-        return false
+        guard patchSaved else { return false }
+        // 步骤输入框里有还没点「添加」的新步骤，在私密和字段保存完成后一并提交。
+        if fields == nil, conflicts.isEmpty, hasPendingStep {
+            guard await commitPendingStep() else { return false }
+            Haptics.success()
+        }
+        return true
     }
 }
 

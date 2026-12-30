@@ -125,10 +125,11 @@ final class UpdateCenter {
 
     func startDownload(_ api: FolioAPI) {
         guard let manifest = available, !isDownloading else { return }
+        let resumeEpoch = AppUpdater.resumePoint.currentEpoch
         download = .running(DownloadProgress(receivedBytes: 0, totalBytes: Int64(manifest.sizeBytes)))
         perform { [self] mine in
             do {
-                let file = try await AppUpdater.downloadVerifiedIpa(manifest, using: api) { [weak self] progress in
+                let file = try await AppUpdater.downloadVerifiedIpa(manifest, using: api, expectedEpoch: resumeEpoch) { [weak self] progress in
                     guard let self, mine == self.run else { return }
                     self.download = .running(progress)
                 }
@@ -169,6 +170,11 @@ final class UpdateCenter {
         UserDefaults.standard.removeObject(forKey: Self.checkedKey)
         UserDefaults.standard.removeObject(forKey: Self.etagKey)
         discardPackage()
+    }
+
+    /// 等正在进行的清理任务落定。
+    func settle() async {
+        await work?.value
     }
 
     private func restorePackage() {

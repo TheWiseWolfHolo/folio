@@ -33,6 +33,7 @@ struct CaptureSheet: View {
     /// 打开面板时的工作区与代次，跨过听写或选图后绝不写进别的工作区。
     @State private var openedAnchor: WorkspaceAnchor?
     @State private var saveTask: Task<Void, Never>?
+    @State private var unsavedToken = UUID()
     @FocusState private var isTyping: Bool
 
     private struct WorkspaceAnchor: Equatable {
@@ -91,10 +92,9 @@ struct CaptureSheet: View {
         // 带着附件或草稿尚未成功落盘时先问一句，不让一划就关。
         .interactiveDismissDisabled(hasProtectedDraft)
         .onChange(of: hasProtectedDraft, initial: true) { _, dirty in
-            if dirty { model.unsavedSheetId = "capture" }
-            else if model.unsavedSheetId == "capture" { model.unsavedSheetId = nil }
+            model.setSheetUnsaved(unsavedToken, dirty: dirty)
         }
-        .onDisappear { if model.unsavedSheetId == "capture" { model.unsavedSheetId = nil } }
+        .onDisappear { model.setSheetUnsaved(unsavedToken, dirty: false) }
         .onChange(of: model.sheetClosePrompt) { _, _ in Task { await close() } }
         .onAppear { pinWorkspace() }
         .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles, importing: $isImporting, limit: AttachmentDraft.maxCount - attachments.count, epoch: model.epoch) { drafts, refusal in

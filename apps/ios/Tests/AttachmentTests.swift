@@ -367,9 +367,9 @@ final class AttachmentTests: XCTestCase {
 
         let again = try await vault.file(for: record("att_open"), isPrivate: false, using: api)
         XCTAssertEqual(again, open)
-        XCTAssertEqual(StubServer.requests.count, 2, "公开的回来直接用，不重新下")
+        XCTAssertEqual(StubServer.requests(for: api).count, 2, "公开的回来直接用，不重新下")
         _ = try await vault.file(for: record("att_secret"), isPrivate: true, using: api)
-        XCTAssertEqual(StubServer.requests.count, 3, "私密的要重新取")
+        XCTAssertEqual(StubServer.requests(for: api).count, 3, "私密的要重新取")
 
         // 上次没来得及清就被系统结束，下次启动补清私密的。
         let restarted = AttachmentVault(folder: root)
@@ -396,13 +396,15 @@ final class AttachmentTests: XCTestCase {
 
     @MainActor
     func testDownloadFinishingAfterLockIsDiscarded() async throws {
-        let arrived = expectation(description: "请求已发出"), gate = DispatchSemaphore(value: 0)
+        let arrived = expectation(description: "请求已发出"), finished = expectation(description: "脚本返回")
+        let gate = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var wasReleasedByTest = false
         let api = StubServer.api { _ in
             arrived.fulfill()
             let result = gate.wait(timeout: .now() + 30)
             lock.withLock { wasReleasedByTest = (result == .success) }
+            finished.fulfill()
             return .init(data: Data("内容".utf8))
         }
         defer { gate.signal() }
@@ -416,9 +418,37 @@ final class AttachmentTests: XCTestCase {
             _ = try await download.value
             XCTFail("上锁之后不该再交出文件")
         } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        await fulfillment(of: [finished], timeout: 5)
         await vault.settle()
         XCTAssertTrue(lock.withLock { wasReleasedByTest }, "测试应明确控制释放顺序")
         XCTAssertFalse(exists(root.appending(path: "Private/att_secret", directoryHint: .isDirectory)))
+    }
+
+    @MainActor
+    func testPublicDownloadInFlightCannotWriteAfterKeepPublicExcludesIt() async throws {
+        let arrived = expectation(description: "公开请求已发出"), finished = expectation(description: "公开脚本返回")
+        let gate = DispatchSemaphore(value: 0)
+        let api = StubServer.api { _ in
+            arrived.fulfill()
+            _ = gate.wait(timeout: .now() + 30)
+            finished.fulfill()
+            return .init(data: Data("即将转私密".utf8))
+        }
+        defer { gate.signal() }
+        let root = folder.appending(path: "Vault", directoryHint: .isDirectory)
+        let vault = AttachmentVault(folder: root), item = record("att_race")
+        vault.keepPublic(["att_race"])
+        let download = Task { try await vault.file(for: item, isPrivate: false, using: api) }
+        await fulfillment(of: [arrived], timeout: 5)
+        vault.keepPublic([])
+        gate.signal()
+        do {
+            _ = try await download.value
+            XCTFail("移出公开名单后的在途下载绝不能成功落盘")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        await fulfillment(of: [finished], timeout: 5)
+        await vault.settle()
+        XCTAssertFalse(exists(root.appending(path: "Public/att_race", directoryHint: .isDirectory)))
     }
 
     @MainActor

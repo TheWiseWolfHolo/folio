@@ -48,8 +48,8 @@ final class WireModelTests: XCTestCase {
         XCTAssertEqual(etag, tag)
         guard case .notModified = try await api.snapshot(ifNoneMatch: etag) else { return XCTFail("没变就沿用手上那份") }
         guard case .fresh = try await api.snapshot(ifNoneMatch: "\"rev-6\"") else { return XCTFail("旧标记要换回新内容") }
-        XCTAssertEqual(StubServer.requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }, [nil, tag, "\"rev-6\""])
-        XCTAssertTrue(StubServer.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer t" })
+        XCTAssertEqual(StubServer.requests(for: api).map { $0.value(forHTTPHeaderField: "If-None-Match") }, [nil, tag, "\"rev-6\""])
+        XCTAssertTrue(StubServer.requests(for: api).allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer t" })
     }
 
     /// 没带标记却收到 304，手上没有可沿用的内容，要当成出错。

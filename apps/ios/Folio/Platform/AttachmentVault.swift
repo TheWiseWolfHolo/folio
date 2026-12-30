@@ -32,8 +32,6 @@ final class AttachmentVault {
     @ObservationIgnored private var decodings: [UUID: Decoding] = [:]
     /// 上次核对过、可以留着的公开附件。
     @ObservationIgnored private var kept: Set<String>?
-    /// 上次核对之后有公开缓存写入过，即便名单集合没变也要重新清理。
-    @ObservationIgnored private var publicDirty = false
     @ObservationIgnored private var running = 0
     @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private let publicThumbnails = AttachmentVault.thumbnailCache()
@@ -63,14 +61,13 @@ final class AttachmentVault {
 
     func file(for record: AttachmentRecord, isPrivate: Bool, using api: FolioAPI) async throws -> URL {
         let isPrivate = effectivePrivate(record.id, requested: isPrivate)
-        let started = generation(isPrivate)
+        let started = generation(isPrivate), diskGen = disk.generation(isPrivate: isPrivate)
         let download: Download
         if let current = downloads[record.id], current.isPrivate == isPrivate {
             download = current
         } else {
             // 刚从公开转成私密，原来那次下载不能再往公开目录里写。
             downloads[record.id]?.task.cancel()
-            if !isPrivate { publicDirty = true }
             let task = Task { () async throws -> URL in
                 if let known = try await disk.find(record, isPrivate: isPrivate) { return known }
                 await takeSlot()
@@ -78,11 +75,10 @@ final class AttachmentVault {
                 guard !Task.isCancelled, started == generation(isPrivate),
                       isPrivate || (kept?.contains(record.id) ?? true) else { throw CancellationError() }
                 let data = try await api.attachmentData(record.id)
-                // 磁盘操作按主线程交代的顺序排队做。这里核对过再写，清空排在后面也会把它删掉。
+                // 磁盘队列执行写盘前会再次在锁内核对代次和公开名单，即便主线程此时刚转私密也不会落盘到公开目录。
                 guard !Task.isCancelled, started == generation(isPrivate),
                       isPrivate || (kept?.contains(record.id) ?? true) else { throw CancellationError() }
-                if !isPrivate { publicDirty = true }
-                return try await disk.save(data, for: record, isPrivate: isPrivate)
+                return try await disk.save(data, for: record, isPrivate: isPrivate, generation: diskGen)
             }
             download = Download(ticket: UUID(), isPrivate: isPrivate, task: task)
             downloads[record.id] = download
@@ -145,10 +141,9 @@ final class AttachmentVault {
 
     /// 只留下名单里的公开附件。转成私密、被删掉、名单里找不到的，公开目录里的那份当场清掉。
     func keepPublic(_ ids: Set<String>) {
-        guard ids != kept || publicDirty else { return }
+        guard ids != kept else { return }
         if kept.map({ !$0.isSubset(of: ids) }) ?? true { publicThumbnails.removeAllObjects() }
         kept = ids
-        publicDirty = false
         for (id, download) in downloads where !download.isPrivate && !ids.contains(id) {
             download.task.cancel()
             downloads[id] = nil
@@ -170,7 +165,6 @@ final class AttachmentVault {
         publicGeneration += 1
         cancel { _ in true }
         kept = nil
-        publicDirty = false
         publicThumbnails.removeAllObjects()
         disk.clear()
     }
@@ -202,6 +196,36 @@ final class AttachmentVault {
     }
 }
 
+/// 跨线程同步维护的磁盘写入策略：清理或收紧公开名单在调用线程当场生效，
+/// 磁盘串行队列真正写盘前必须在锁内通过核对，消除挂起切换导致的晚到落盘窗口。
+private final class DiskPolicy: @unchecked Sendable {
+    private let lock = NSLock()
+    private var privateGen = 0
+    private var publicGen = 0
+    private var keptPublic: Set<String>?
+
+    func generation(isPrivate: Bool) -> Int {
+        lock.withLock { isPrivate ? privateGen : publicGen }
+    }
+
+    func allowSave(id: String, isPrivate: Bool, expectedGen: Int) -> Bool {
+        lock.withLock {
+            if isPrivate { return expectedGen == privateGen }
+            return expectedGen == publicGen && (keptPublic?.contains(id) ?? true)
+        }
+    }
+
+    func setKeepPublic(_ ids: Set<String>) { lock.withLock { keptPublic = ids } }
+    func bumpPrivate() { lock.withLock { privateGen += 1 } }
+    func bumpAll() {
+        lock.withLock {
+            privateGen += 1
+            publicGen += 1
+            keptPublic = nil
+        }
+    }
+}
+
 /// 附件缓存的磁盘部分，都在一条串行队列上做，先交代的先做完。
 private struct AttachmentDisk: Sendable {
     private static let publicLimit = 100 * 1024 * 1024
@@ -210,12 +234,15 @@ private struct AttachmentDisk: Sendable {
     private let publicFolder: URL
     private let privateFolder: URL
     private let queue = DispatchQueue(label: "dev.holo.folio.attachments", qos: .userInitiated)
+    private let policy = DiskPolicy()
 
     init(root: URL) {
         self.root = root
         publicFolder = root.appending(path: "Public", directoryHint: .isDirectory)
         privateFolder = root.appending(path: "Private", directoryHint: .isDirectory)
     }
+
+    func generation(isPrivate: Bool) -> Int { policy.generation(isPrivate: isPrivate) }
 
     private func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
@@ -233,9 +260,12 @@ private struct AttachmentDisk: Sendable {
         }
     }
 
-    func save(_ data: Data, for record: AttachmentRecord, isPrivate: Bool) async throws -> URL {
+    func save(_ data: Data, for record: AttachmentRecord, isPrivate: Bool, generation: Int) async throws -> URL {
         let file = location(of: record, isPrivate: isPrivate)
         return try await perform {
+            guard policy.allowSave(id: record.id, isPrivate: isPrivate, expectedGen: generation) else {
+                throw CancellationError()
+            }
             try FolioGroup.prepare(root)
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: file, options: isPrivate ? [.atomic, .completeFileProtection] : FolioGroup.protection)
@@ -256,6 +286,7 @@ private struct AttachmentDisk: Sendable {
     }
 
     func keepPublic(_ ids: Set<String>) {
+        policy.setKeepPublic(ids)
         queue.async {
             for folder in children(of: publicFolder) where !ids.contains(folder.lastPathComponent) { try? FileManager.default.removeItem(at: folder) }
         }
@@ -263,12 +294,16 @@ private struct AttachmentDisk: Sendable {
 
     /// 以前的版本把附件直接放在根目录下，也在这里一起清掉。
     func clearAllButPublic() {
+        policy.bumpPrivate()
         queue.async {
             for folder in children(of: root) where folder.lastPathComponent != publicFolder.lastPathComponent { try? FileManager.default.removeItem(at: folder) }
         }
     }
 
-    func clear() { queue.async { try? FileManager.default.removeItem(at: root) } }
+    func clear() {
+        policy.bumpAll()
+        queue.async { try? FileManager.default.removeItem(at: root) }
+    }
 
     func settle() async throws { try await perform {} }
 
