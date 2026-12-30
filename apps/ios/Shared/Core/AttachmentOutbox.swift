@@ -87,13 +87,14 @@ struct QueuedAttachment: Codable, Equatable, Identifiable, Sendable {
     var rejection: String?
 
     var isPrivate: Bool { visibility == .restricted }
-    /// 上锁时界面和内存里用这份，真正的文件名只在磁盘上。
-    var concealed: QueuedAttachment {
-        guard isPrivate else { return self }
+    /// 上锁时界面和内存里用这份，真正的文件名只在磁盘上。父条目已确认转私密但磁盘尚未转完时，由调用方强制遮蔽。
+    func concealed(force: Bool = false) -> QueuedAttachment {
+        guard force || isPrivate else { return self }
         var copy = self
         copy.filename = AttachmentRecord.concealedName
         return copy
     }
+    var concealed: QueuedAttachment { concealed(force: false) }
     func belongs(to workspace: String?) -> Bool {
         if itemId != nil { return self.workspace != nil && self.workspace == workspace }
         return self.workspace == nil || self.workspace == workspace

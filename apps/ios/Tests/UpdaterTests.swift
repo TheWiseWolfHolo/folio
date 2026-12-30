@@ -185,9 +185,30 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(meter.bytesPerSecond, 1_400_000, accuracy: 1, "停一下不会直接掉到零")
     }
 
+    func testCheckAbortsOversizedManifestWhileStreaming() async throws {
+        let installed = InstalledRelease(versionName: "1.1.0", build: 3, commit: nil)
+        let declaredLarge = StubServer.api { _ in
+            .init(status: 200, headers: ["Content-Length": "50000000"], data: Data("{}".utf8))
+        }
+        do {
+            _ = try await AppUpdater.checkForUpdate(using: declaredLarge, installed: installed)
+            XCTFail("声明超过上限时应立即拒绝")
+        } catch { XCTAssertEqual(error as? UpdateFailure, .manifestSize) }
+
+        let chunk = Data(repeating: 65, count: 64 * 1024)
+        let chunkedLarge = StubServer.api { _ in
+            .init(status: 200, chunks: Array(repeating: chunk, count: 5))
+        }
+        do {
+            _ = try await AppUpdater.checkForUpdate(using: chunkedLarge, installed: installed)
+            XCTFail("流式累计超过上限时应立即拒绝")
+        } catch { XCTAssertEqual(error as? UpdateFailure, .manifestSize) }
+    }
+
     func testResumeOnlyContinuesTheSamePackage() {
         let point = ResumePoint(), partial = Data("续传".utf8)
-        let mine = ResumePoint.Key(token: "t", sha256: "aa")
+        let serverA = URL(string: "https://a.example")!, serverB = URL(string: "https://b.example")!
+        let mine = ResumePoint.Key(server: serverA, token: "t", sha256: "aa")
         let first = point.begin(mine)
         XCTAssertNil(first.data)
         point.keep(partial, ticket: first.ticket)
@@ -195,15 +216,29 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(second.data, partial)
         XCTAssertNil(point.begin(mine).data, "取走就没了，不会拿旧数据续两次")
 
-        for other in [ResumePoint.Key(token: "t", sha256: "bb"), ResumePoint.Key(token: "别的令牌", sha256: "aa")] {
+        for other in [
+            ResumePoint.Key(server: serverA, token: "t", sha256: "bb"),
+            ResumePoint.Key(server: serverA, token: "别的令牌", sha256: "aa"),
+            ResumePoint.Key(server: serverB, token: "t", sha256: "aa")
+        ] {
             let started = point.begin(mine)
             point.keep(partial, ticket: started.ticket)
-            XCTAssertNil(point.begin(other).data, "换了版本或重新配对就从头下")
+            XCTAssertNil(point.begin(other).data, "换了版本、令牌或服务器就从头下")
         }
 
         let last = point.begin(mine)
         point.clear()
         point.keep(partial, ticket: last.ticket)
         XCTAssertNil(point.begin(mine).data, "清掉之后，晚到的数据不收")
+    }
+
+    func testPartialContentExpectedSizeAcceptsFullOrRemainingBytes() {
+        XCTAssertTrue(AppUpdater.isExpectedDownloadSizeValid(-1, total: 1000, resumedOffset: 0, status: 200))
+        XCTAssertTrue(AppUpdater.isExpectedDownloadSizeValid(1000, total: 1000, resumedOffset: 0, status: 200))
+        XCTAssertFalse(AppUpdater.isExpectedDownloadSizeValid(600, total: 1000, resumedOffset: 0, status: 200))
+        XCTAssertTrue(AppUpdater.isExpectedDownloadSizeValid(1000, total: 1000, resumedOffset: 400, status: 206))
+        XCTAssertTrue(AppUpdater.isExpectedDownloadSizeValid(600, total: 1000, resumedOffset: 400, status: 206))
+        XCTAssertFalse(AppUpdater.isExpectedDownloadSizeValid(599, total: 1000, resumedOffset: 400, status: 206))
+        XCTAssertFalse(AppUpdater.isExpectedDownloadSizeValid(600, total: 1000, resumedOffset: 0, status: 206))
     }
 }

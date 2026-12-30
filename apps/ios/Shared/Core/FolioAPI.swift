@@ -6,11 +6,13 @@ enum FolioAPIError: Error, Equatable, Sendable {
     case server(status: Int, type: String, message: String)
     /// 收到的内容不是 Folio 的响应，例如被 Cloudflare Access 拦到登录页，或服务端版本不匹配。
     case unexpectedResponse(status: Int)
+    /// 响应体超出预期上限，在读取完前即中止。
+    case responseTooLarge
 
     var status: Int? {
         switch self {
         case .server(let status, _, _), .unexpectedResponse(let status): status
-        case .notPaired, .offline: nil
+        case .notPaired, .offline, .responseTooLarge: nil
         }
     }
 
@@ -58,6 +60,7 @@ enum FolioAPIError: Error, Equatable, Sendable {
         case .notPaired: return "还没有配对工作区"
         case .offline: return "连不上服务器，检查一下网络"
         case .unexpectedResponse: return "服务器返回的内容不对，稍后再试"
+        case .responseTooLarge: return "服务器返回的内容太大"
         case .server(let status, let type, let message):
             if status == 413 { return "文件太大，单个附件最多 15 MB" }
             if let label = Self.labels[type] { return label }
@@ -218,6 +221,96 @@ private final class UploadWatcher: NSObject, URLSessionTaskDelegate, @unchecked 
     }
 }
 
+/// 限制响应体大小的流式读取，超限时立刻取消，不把超大响应整份装进内存。同样不跟跳转。
+private final class BoundedTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<HTTPReply, Error>?
+    private var settled: Result<HTTPReply, Error>?
+    private var response: HTTPURLResponse?
+    private var data = Data()
+
+    init(maxBytes: Int) { self.maxBytes = maxBytes }
+
+    func run(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> HTTPReply {
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.dataTask(with: request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPReply, Error>) in
+                let early = lock.withLock { () -> Result<HTTPReply, Error>? in
+                    if settled == nil { self.continuation = continuation }
+                    return settled
+                }
+                if let early { continuation.resume(with: early) } else { task.resume() }
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func settle(_ result: Result<HTTPReply, Error>) {
+        let waiting = lock.withLock { () -> CheckedContinuation<HTTPReply, Error>? in
+            guard settled == nil else { return nil }
+            settled = result
+            defer { continuation = nil }
+            return continuation
+        }
+        waiting?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            settle(.failure(FolioAPIError.unexpectedResponse(status: 0)))
+            return completionHandler(.cancel)
+        }
+        if http.expectedContentLength > Int64(maxBytes) {
+            settle(.failure(FolioAPIError.responseTooLarge))
+            return completionHandler(.cancel)
+        }
+        lock.withLock { self.response = http }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let overflow = lock.withLock { () -> Bool in
+            guard settled == nil else { return false }
+            if data.count + chunk.count > maxBytes {
+                data.removeAll(keepingCapacity: false)
+                return true
+            }
+            data.append(chunk)
+            return false
+        }
+        if overflow {
+            settle(.failure(FolioAPIError.responseTooLarge))
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            if (error as? URLError)?.code == .cancelled { return settle(.failure(CancellationError())) }
+            return settle(.failure(error))
+        }
+        let reply = lock.withLock { () -> HTTPReply? in
+            guard let http = response else { return nil }
+            return HTTPReply(data: data, status: http.statusCode, etag: http.value(forHTTPHeaderField: "ETag"))
+        }
+        if let reply {
+            settle(.success(reply))
+        } else {
+            settle(.failure(FolioAPIError.unexpectedResponse(status: 0)))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        nil
+    }
+}
+
 /// 多久没动静算断、总共最多等多久。所有请求共用一个会话，所以时限跟着请求走。
 struct RequestLimit: Equatable, Sendable {
     let idle: TimeInterval
@@ -322,7 +415,7 @@ struct FolioAPI: Sendable {
     }
 
     /// 会话共用之后总时长没法按会话设，这里自己掐表。租约按这个时长算，不能拖过去。
-    func exchange(_ request: URLRequest, limit: RequestLimit? = nil, uploading body: Data? = nil,
+    func exchange(_ request: URLRequest, limit: RequestLimit? = nil, maxBytes: Int? = nil, uploading body: Data? = nil,
                   onSent: (@Sendable (Double) -> Void)? = nil) async throws -> HTTPReply {
         let limit = limit ?? self.limit, session = self.session
         var timed = request
@@ -333,6 +426,9 @@ struct FolioAPI: Sendable {
         do {
             return try await withThrowingTaskGroup(of: HTTPReply.self) { group in
                 group.addTask {
+                    if let maxBytes, body == nil {
+                        return try await BoundedTransfer(maxBytes: maxBytes).run(prepared, configuration: session.configuration)
+                    }
                     let data: Data, response: URLResponse
                     if let body {
                         (data, response) = try await session.upload(for: prepared, from: body, delegate: delegate)

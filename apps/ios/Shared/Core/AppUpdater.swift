@@ -81,8 +81,9 @@ struct SpeedMeter {
 
 /// 断掉的下载能从哪里接着下。系统给的续传数据里带着请求头，也就带着令牌，所以只放内存。
 final class ResumePoint: @unchecked Sendable {
-    /// 同一枚令牌、同一个安装包才能续。
+    /// 同一台服务器、同一枚令牌、同一个安装包才能续。
     struct Key: Equatable {
+        let server: URL
         let token: String
         let sha256: String
     }
@@ -203,7 +204,13 @@ enum AppUpdater {
         guard let installed else { throw UpdateFailure.installedBuild }
         var headers = ["Cache-Control": "no-cache"]
         headers["If-None-Match"] = etag
-        let reply = try await api.exchange(try api.request("GET", "/updates/ios/latest.json", headers: headers))
+        let reply: HTTPReply
+        do {
+            reply = try await api.exchange(try api.request("GET", "/updates/ios/latest.json", headers: headers),
+                                           maxBytes: maxManifestBytes)
+        } catch FolioAPIError.responseTooLarge {
+            throw UpdateFailure.manifestSize
+        }
         return try interpret(reply, asked: etag, installed: installed)
     }
 
@@ -223,8 +230,10 @@ enum AppUpdater {
     /// 下到 `download.part`，大小和摘要都对上才改成正式文件名。中断或取消后，同一个安装包再下会接着上次的进度。
     static func downloadVerifiedIpa(_ manifest: FolioReleaseManifest, using api: FolioAPI,
                                     onProgress: @escaping @MainActor @Sendable (DownloadProgress) -> Void) async throws -> URL {
+        try Task.checkCancellation()
         try verifyManifest(manifest)
         await removeDownloads()
+        try Task.checkCancellation()
         do { try FolioGroup.prepare(downloads) } catch { throw UpdateFailure.storage }
         let part = downloads.appending(path: "download.part", directoryHint: .notDirectory)
         defer { try? FileManager.default.removeItem(at: part) }
@@ -233,7 +242,8 @@ enum AppUpdater {
         let name = packageName(versionName: manifest.versionName, build: manifest.build)
         let request = try api.request("GET", "/updates/ios/packages/" + name,
                                       headers: ["Accept": "application/octet-stream", "Accept-Encoding": "identity"])
-        let (ticket, saved) = resumePoint.begin(ResumePoint.Key(token: api.token, sha256: manifest.sha256))
+        try Task.checkCancellation()
+        let (ticket, saved) = resumePoint.begin(ResumePoint.Key(server: api.server, token: api.token, sha256: manifest.sha256))
         func transfer(resuming data: Data?) async throws {
             try await PackageTransfer(size: Int64(manifest.sizeBytes), part: part, resuming: data, onProgress: onProgress,
                                       onInterrupted: { AppUpdater.resumePoint.keep($0, ticket: ticket) }).run(request)
@@ -293,6 +303,12 @@ enum AppUpdater {
         try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appending(path: "FolioUpdates"))
     }
 
+    /// 206 续传时不同系统版本可能把预期总字节报成整包大小或剩余 Content-Length，两者都放行；下完仍会逐字节核对精确大小与 SHA-256。
+    static func isExpectedDownloadSizeValid(_ expected: Int64, total: Int64, resumedOffset: Int64, status: Int) -> Bool {
+        if expected < 0 || expected == total { return true }
+        return status == 206 && resumedOffset > 0 && resumedOffset < total && expected == total - resumedOffset
+    }
+
     private static func packageFile(_ manifest: FolioReleaseManifest) -> URL {
         downloads.appending(path: "Folio-v\(manifest.versionName)-b\(manifest.build).ipa", directoryHint: .notDirectory)
     }
@@ -324,6 +340,7 @@ private final class PackageTransfer: NSObject, URLSessionDownloadDelegate, @unch
     /// 下面几项只在会话自己的串行队列上读写。
     private var meter = SpeedMeter()
     private var reportedAt: TimeInterval = 0
+    private var resumedOffset: Int64 = 0
     private var hasReceived = false
     private var outcome: Result<Void, Error>?
 
@@ -387,7 +404,14 @@ private final class PackageTransfer: NSObject, URLSessionDownloadDelegate, @unch
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didResumeAtOffset fileOffset: Int64,
                     expectedTotalBytes: Int64) {
-        guard isAccepted(downloadTask) else { return }
+        guard outcome == nil, isAccepted(downloadTask) else { return }
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard fileOffset >= 0, fileOffset <= size,
+              AppUpdater.isExpectedDownloadSizeValid(expectedTotalBytes, total: size, resumedOffset: fileOffset, status: status) else {
+            outcome = .failure(UpdateFailure.packageSize)
+            return downloadTask.cancel()
+        }
+        resumedOffset = fileOffset
         report(fileOffset)
     }
 
@@ -403,7 +427,9 @@ private final class PackageTransfer: NSObject, URLSessionDownloadDelegate, @unch
             }
             return
         }
-        guard totalBytesWritten <= size, totalBytesExpectedToWrite < 0 || totalBytesExpectedToWrite == size else {
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard totalBytesWritten <= size,
+              AppUpdater.isExpectedDownloadSizeValid(totalBytesExpectedToWrite, total: size, resumedOffset: resumedOffset, status: status) else {
             outcome = .failure(UpdateFailure.packageSize)
             return downloadTask.cancel()
         }

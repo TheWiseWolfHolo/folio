@@ -186,17 +186,24 @@ private struct AudioClipRow: View {
         .font(.subheadline)
         // 上锁或退到后台时立刻停下，私密的连内存里的声音也放掉。
         .onChange(of: model.vault.privateGeneration) { if model.survivesLock(record) { player.pause() } else { player.unload() } }
+        .onChange(of: model.isActive) { _, active in
+            if !active { if model.survivesLock(record) { player.pause() } else { player.unload() } }
+        }
         .onDisappear { player.unload() }
     }
 
     private func toggle() async {
-        guard !isLoading else { return }
+        guard !isLoading, model.isActive else { return }
         do {
             if !player.isLoaded {
                 isLoading = true
                 defer { isLoading = false }
-                try await player.load(try await model.file(for: record))
+                let file = try await model.file(for: record)
+                guard model.isActive, !Task.isCancelled else { return }
+                try await player.load(file)
+                guard model.isActive, !Task.isCancelled else { return player.unload() }
             }
+            guard model.isActive else { return }
             try player.toggle()
         } catch is CancellationError {
         } catch let error as FolioAPIError {

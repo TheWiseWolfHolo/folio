@@ -47,6 +47,10 @@ struct CaptureSheet: View {
     private var needsCloseConfirm: Bool {
         Self.shouldConfirmClose(hasAttachments: !attachments.isEmpty, isLocked: isLocked, hasUnpersistedDraft: hasUnpersistedDraft || hasMemoryOnlyDraft)
     }
+    private var hasProtectedDraft: Bool {
+        !attachments.isEmpty || recorder.isRecording || hasUnpersistedDraft || hasMemoryOnlyDraft
+            || isImporting || isSaving || speech.phase != .idle
+    }
     private var hints: CaptureHints { CaptureHints(text) }
     private var isEffectivelyPrivate: Bool { isPrivate || hints.isPrivate }
     private var draftFile: SnapshotFile<CaptureDraft>? {
@@ -85,8 +89,13 @@ struct CaptureSheet: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         // 带着附件或草稿尚未成功落盘时先问一句，不让一划就关。
-        .interactiveDismissDisabled(!attachments.isEmpty || recorder.isRecording || hasUnpersistedDraft || hasMemoryOnlyDraft
-            || isImporting || isSaving || speech.phase != .idle)
+        .interactiveDismissDisabled(hasProtectedDraft)
+        .onChange(of: hasProtectedDraft, initial: true) { _, dirty in
+            if dirty { model.unsavedSheetId = "capture" }
+            else if model.unsavedSheetId == "capture" { model.unsavedSheetId = nil }
+        }
+        .onDisappear { if model.unsavedSheetId == "capture" { model.unsavedSheetId = nil } }
+        .onChange(of: model.sheetClosePrompt) { _, _ in Task { await close() } }
         .onAppear { pinWorkspace() }
         .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles, importing: $isImporting, limit: AttachmentDraft.maxCount - attachments.count, epoch: model.epoch) { drafts, refusal in
             guard isSameWorkspace else { return }
@@ -671,6 +680,7 @@ struct AttachmentTray: View {
 /// 刚录好的一段，存之前可以先听一遍。
 private struct DraftClip: View {
     let draft: AttachmentDraft
+    @Environment(\.scenePhase) private var phase
     @State private var player = ClipPlayer()
     @State private var hasFailed = false
 
@@ -697,6 +707,7 @@ private struct DraftClip: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(player.isPlaying ? "暂停试听" : "试听 \(draft.filename)")
+        .onChange(of: phase) { _, next in if next != .active { player.pause() } }
         .onDisappear { player.unload() }
     }
 }

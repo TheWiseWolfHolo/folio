@@ -28,37 +28,56 @@ enum Fixture {
     }
 }
 
-/// 不出网的服务器。按脚本回话，并记下收到过哪些请求。
+/// 不出网的服务器。每次调用分配独立主机名，按脚本回话，并记下收到过哪些请求。
 final class StubServer: URLProtocol {
     struct Reply {
         var status = 200
         var headers: [String: String] = [:]
         var data = Data()
+        /// 非空时按块流式送出，便于测试流式超限中止。
+        var chunks: [Data]? = nil
+    }
+
+    private struct Session {
+        let script: (URLRequest) -> Reply
+        var received: [URLRequest] = []
     }
 
     private static let lock = NSLock()
-    private static var script: ((URLRequest) -> Reply)?
-    private static var received: [URLRequest] = []
+    private static var sessions: [String: Session] = [:]
+    private static var latestHost: String?
+    private var isStopped = false
 
-    static var requests: [URLRequest] { lock.withLock { received } }
+    static var requests: [URLRequest] {
+        lock.withLock { latestHost.flatMap { sessions[$0]?.received } ?? [] }
+    }
+
+    static func requests(for api: FolioAPI) -> [URLRequest] {
+        guard let host = api.server.host else { return [] }
+        return lock.withLock { sessions[host]?.received ?? [] }
+    }
 
     static func api(_ script: @escaping (URLRequest) -> Reply) -> FolioAPI {
+        let host = "stub-\(UUID().uuidString.lowercased()).example"
         lock.withLock {
-            self.script = script
-            received = []
+            sessions[host] = Session(script: script)
+            latestHost = host
         }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubServer.self]
-        return FolioAPI(server: URL(string: "https://todo.example")!, token: "t", session: URLSession(configuration: config))
+        return FolioAPI(server: URL(string: "https://\(host)")!, token: "t", session: URLSession(configuration: config))
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        let host = request.url?.host ?? ""
         let script = Self.lock.withLock { () -> ((URLRequest) -> Reply)? in
-            Self.received.append(request)
-            return Self.script
+            guard var session = Self.sessions[host] else { return nil }
+            session.received.append(request)
+            Self.sessions[host] = session
+            return session.script
         }
         guard let reply = script?(request), let url = request.url,
               let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: reply.headers) else {
@@ -66,9 +85,20 @@ final class StubServer: URLProtocol {
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: reply.data)
-        client?.urlProtocolDidFinishLoading(self)
+        if let chunks = reply.chunks {
+            for chunk in chunks {
+                if Self.lock.withLock({ isStopped }) { return }
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+        } else {
+            client?.urlProtocol(self, didLoad: reply.data)
+        }
+        if !Self.lock.withLock({ isStopped }) {
+            client?.urlProtocolDidFinishLoading(self)
+        }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        Self.lock.withLock { isStopped = true }
+    }
 }

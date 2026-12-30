@@ -152,7 +152,11 @@ final class UpdateCenter {
     /// 连同下好的安装包和续传进度一起清掉。
     func discardPackage() {
         AppUpdater.resumePoint.clear()
-        cancelDownload()
+        download = .idle
+        perform { _ in
+            AppUpdater.resumePoint.clear()
+            await AppUpdater.removeDownloads()
+        }
     }
 
     /// 解除配对或换工作区时全部归零。
@@ -181,6 +185,7 @@ final class UpdateCenter {
         previous?.cancel()
         work = Task {
             await previous?.value
+            guard !Task.isCancelled, mine == run else { return }
             await job(mine)
         }
     }

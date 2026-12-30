@@ -14,6 +14,8 @@ struct ItemInspector: View {
     @State private var newTag = ""
 
     private var hasPendingTag: Bool { !newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var hasUnsavedChanges: Bool { draft?.isDirty == true || hasPendingTag }
+    private var sheetIdentifier: String { AppSheet.item(itemId).id }
 
     /// 打开之后别处把它改成私密，或者本地仍有未解决的私密编辑草稿时，都要锁上。
     private var isLocked: Bool {
@@ -52,7 +54,13 @@ struct ItemInspector: View {
             }
         }
         .presentationDetents([.large])
-        .interactiveDismissDisabled(draft?.isDirty == true || hasPendingTag)
+        .interactiveDismissDisabled(hasUnsavedChanges)
+        .onChange(of: hasUnsavedChanges, initial: true) { _, dirty in
+            if dirty { model.unsavedSheetId = sheetIdentifier }
+            else if model.unsavedSheetId == sheetIdentifier { model.unsavedSheetId = nil }
+        }
+        .onDisappear { if model.unsavedSheetId == sheetIdentifier { model.unsavedSheetId = nil } }
+        .onChange(of: model.sheetClosePrompt) { _, _ in Task { await close() } }
         .task { await load() }
         .onChange(of: draft?.isTurningPrivate) { _, isTurning in if isTurning == true, conflicts.isEmpty { Task { await goPrivate() } } }
         .confirmationDialog("改动还没存", isPresented: $isLeaving, titleVisibility: .visible) {

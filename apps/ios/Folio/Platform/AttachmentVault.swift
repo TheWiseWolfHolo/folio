@@ -32,6 +32,8 @@ final class AttachmentVault {
     @ObservationIgnored private var decodings: [UUID: Decoding] = [:]
     /// 上次核对过、可以留着的公开附件。
     @ObservationIgnored private var kept: Set<String>?
+    /// 上次核对之后有公开缓存写入过，即便名单集合没变也要重新清理。
+    @ObservationIgnored private var publicDirty = false
     @ObservationIgnored private var running = 0
     @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private let publicThumbnails = AttachmentVault.thumbnailCache()
@@ -52,10 +54,15 @@ final class AttachmentVault {
 
     private func generation(_ isPrivate: Bool) -> Int { isPrivate ? privateGeneration : publicGeneration }
     private func thumbnails(_ isPrivate: Bool) -> NSCache<NSString, UIImage> { isPrivate ? privateThumbnails : publicThumbnails }
+    /// 名单已经建立过时，不在公开名单里的附件一律走私密路径，绝不写进公开目录。
+    private func effectivePrivate(_ id: String, requested: Bool) -> Bool {
+        requested || (kept.map { !$0.contains(id) } ?? false)
+    }
 
     // MARK: 读取
 
     func file(for record: AttachmentRecord, isPrivate: Bool, using api: FolioAPI) async throws -> URL {
+        let isPrivate = effectivePrivate(record.id, requested: isPrivate)
         let started = generation(isPrivate)
         let download: Download
         if let current = downloads[record.id], current.isPrivate == isPrivate {
@@ -63,14 +70,18 @@ final class AttachmentVault {
         } else {
             // 刚从公开转成私密，原来那次下载不能再往公开目录里写。
             downloads[record.id]?.task.cancel()
+            if !isPrivate { publicDirty = true }
             let task = Task { () async throws -> URL in
                 if let known = try await disk.find(record, isPrivate: isPrivate) { return known }
                 await takeSlot()
                 defer { freeSlot() }
-                guard !Task.isCancelled, started == generation(isPrivate) else { throw CancellationError() }
+                guard !Task.isCancelled, started == generation(isPrivate),
+                      isPrivate || (kept?.contains(record.id) ?? true) else { throw CancellationError() }
                 let data = try await api.attachmentData(record.id)
                 // 磁盘操作按主线程交代的顺序排队做。这里核对过再写，清空排在后面也会把它删掉。
-                guard !Task.isCancelled, started == generation(isPrivate) else { throw CancellationError() }
+                guard !Task.isCancelled, started == generation(isPrivate),
+                      isPrivate || (kept?.contains(record.id) ?? true) else { throw CancellationError() }
+                if !isPrivate { publicDirty = true }
                 return try await disk.save(data, for: record, isPrivate: isPrivate)
             }
             download = Download(ticket: UUID(), isPrivate: isPrivate, task: task)
@@ -78,15 +89,20 @@ final class AttachmentVault {
         }
         defer { if downloads[record.id]?.ticket == download.ticket { downloads[record.id] = nil } }
         let file = try await download.task.value
-        guard !download.task.isCancelled, started == generation(isPrivate) else { throw CancellationError() }
+        guard !download.task.isCancelled, started == generation(isPrivate),
+              isPrivate || (kept?.contains(record.id) ?? true) else { throw CancellationError() }
         return file
     }
 
-    func thumbnail(of id: String, isPrivate: Bool) -> UIImage? { thumbnails(isPrivate).object(forKey: id as NSString) }
+    func thumbnail(of id: String, isPrivate: Bool) -> UIImage? {
+        thumbnails(effectivePrivate(id, requested: isPrivate)).object(forKey: id as NSString)
+    }
 
     func loadThumbnail(for record: AttachmentRecord, isPrivate: Bool, using api: FolioAPI) async throws -> UIImage {
+        let isPrivate = effectivePrivate(record.id, requested: isPrivate)
         if let known = thumbnail(of: record.id, isPrivate: isPrivate) { return known }
         let image = try await self.image(for: record, longestSide: 480, isPrivate: isPrivate, using: api)
+        guard isPrivate || (kept?.contains(record.id) ?? true) else { throw CancellationError() }
         let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
         thumbnails(isPrivate).setObject(image, forKey: record.id as NSString, cost: cost)
         return image
@@ -94,14 +110,15 @@ final class AttachmentVault {
 
     /// 返回前再核对一次，解码期间上了锁就不交出去。
     func image(for record: AttachmentRecord, longestSide: Int, isPrivate: Bool, using api: FolioAPI) async throws -> UIImage {
+        let isPrivate = effectivePrivate(record.id, requested: isPrivate)
         let started = generation(isPrivate)
         let source = try await file(for: record, isPrivate: isPrivate, using: api)
-        guard started == generation(isPrivate) else { throw CancellationError() }
+        guard started == generation(isPrivate), isPrivate || (kept?.contains(record.id) ?? true) else { throw CancellationError() }
         let id = UUID(), task = Task(priority: .userInitiated) { await Self.decode(source, longestSide: longestSide) }
         decodings[id] = Decoding(isPrivate: isPrivate, task: task)
         let image = await task.value
         decodings[id] = nil
-        guard started == generation(isPrivate) else { throw CancellationError() }
+        guard started == generation(isPrivate), isPrivate || (kept?.contains(record.id) ?? true) else { throw CancellationError() }
         guard let image else { throw CocoaError(.fileReadCorruptFile) }
         return image
     }
@@ -128,9 +145,10 @@ final class AttachmentVault {
 
     /// 只留下名单里的公开附件。转成私密、被删掉、名单里找不到的，公开目录里的那份当场清掉。
     func keepPublic(_ ids: Set<String>) {
-        guard ids != kept else { return }
+        guard ids != kept || publicDirty else { return }
         if kept.map({ !$0.isSubset(of: ids) }) ?? true { publicThumbnails.removeAllObjects() }
         kept = ids
+        publicDirty = false
         for (id, download) in downloads where !download.isPrivate && !ids.contains(id) {
             download.task.cancel()
             downloads[id] = nil
@@ -152,6 +170,7 @@ final class AttachmentVault {
         publicGeneration += 1
         cancel { _ in true }
         kept = nil
+        publicDirty = false
         publicThumbnails.removeAllObjects()
         disk.clear()
     }

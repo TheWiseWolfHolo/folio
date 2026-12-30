@@ -397,11 +397,15 @@ final class AttachmentTests: XCTestCase {
     @MainActor
     func testDownloadFinishingAfterLockIsDiscarded() async throws {
         let arrived = expectation(description: "请求已发出"), gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var wasReleasedByTest = false
         let api = StubServer.api { _ in
             arrived.fulfill()
-            _ = gate.wait(timeout: .now() + 5)
+            let result = gate.wait(timeout: .now() + 30)
+            lock.withLock { wasReleasedByTest = (result == .success) }
             return .init(data: Data("内容".utf8))
         }
+        defer { gate.signal() }
         let root = folder.appending(path: "Vault", directoryHint: .isDirectory)
         let vault = AttachmentVault(folder: root), secret = record("att_secret")
         let download = Task { try await vault.file(for: secret, isPrivate: true, using: api) }
@@ -413,6 +417,33 @@ final class AttachmentTests: XCTestCase {
             XCTFail("上锁之后不该再交出文件")
         } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
         await vault.settle()
+        XCTAssertTrue(lock.withLock { wasReleasedByTest }, "测试应明确控制释放顺序")
         XCTAssertFalse(exists(root.appending(path: "Private/att_secret", directoryHint: .isDirectory)))
+    }
+
+    @MainActor
+    func testExcludedAttachmentNeverEntersPublicCacheEvenIfRequestedAsPublic() async throws {
+        let api = StubServer.api { _ in .init(data: Data("敏感图".utf8)) }
+        let root = folder.appending(path: "Vault", directoryHint: .isDirectory)
+        let vault = AttachmentVault(folder: root), target = record("att_turning_private")
+        vault.keepPublic([])
+        await vault.settle()
+
+        // 即便调用方尚以为它是公开，不在公开名单里时也绝不落盘到 Public 目录。
+        let stored = try await vault.file(for: target, isPrivate: false, using: api)
+        XCTAssertFalse(stored.path(percentEncoded: false).contains("/Public/"))
+        XCTAssertFalse(exists(root.appending(path: "Public/att_turning_private", directoryHint: .isDirectory)))
+        vault.purgePrivate()
+        await vault.settle()
+        XCTAssertFalse(exists(stored), "上锁后必须被清掉")
+    }
+
+    func testForcedConcealmentMasksStandardQueuedAttachment() throws {
+        let outbox = AttachmentOutbox(directory: folder.appending(path: "Queue", directoryHint: .isDirectory))
+        let draft = AttachmentDraft(filename: "体检报告.pdf", mimeType: "application/pdf", data: Data("pdf".utf8))
+        let queued = try outbox.enqueue(draft, owner: .item("itm_1"), isPrivate: false, workspace: "w")
+        XCTAssertEqual(queued.concealed.filename, "体检报告.pdf")
+        XCTAssertEqual(queued.concealed(force: true).filename, AttachmentRecord.concealedName)
+        XCTAssertFalse(queued.concealed(force: true).isPrivate, "保留原可见性标记以便后台继续升级磁盘保护")
     }
 }
