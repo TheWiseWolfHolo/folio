@@ -9,9 +9,12 @@
 </head>
 <body>
   <header><strong>Folio</strong><span>快速记录</span><output role="status"></output><button id="dismiss" aria-label="收起">Esc</button></header>
-  <textarea autofocus aria-label="记录内容" placeholder="记点什么，或按 Win + H 开始听写…" spellcheck="false"></textarea>
+  <textarea autofocus aria-label="记录内容" placeholder="记点什么，试试 #标签 或 15m，按 Win + H 听写…" spellcheck="false"></textarea>
   <footer>
-    <button data-tag="@私密">@私密</button><button data-tag="!今日">!今日</button><button data-tag="!今晚">!今晚</button>
+    <button data-tag="@私密">@私密</button>
+    <button data-tag="@今日">@今日</button>
+    <button data-tag="@今晚">@今晚</button>
+    <button data-tag="@现在">@现在</button>
     <span>Shift + Enter 换行</span><button id="save">记录 ↵</button>
   </footer>
 </body>

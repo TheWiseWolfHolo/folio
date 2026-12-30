@@ -312,6 +312,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_routes_preserve_method_query_and_response_protection() {
+        let remote = Router::new().fallback(|req: Request| async move {
+            assert_eq!(req.headers()[AUTHORIZATION], "Bearer test-only");
+            assert!(!req.headers().contains_key(COOKIE));
+            format!("{} {}", req.method(), req.uri())
+        });
+        let (bridge, client, cookie) = test_bridge(remote).await;
+        for (method, path) in [
+            ("GET", "/api/v1/agenda?days=14"),
+            ("GET", "/api/v1/billing/summary?days=30"),
+            ("POST", "/api/v1/items/item_1/renew"),
+            ("GET", "/api/v1/list-groups"),
+            ("POST", "/api/v1/list-groups"),
+            ("PATCH", "/api/v1/list-groups/group_1"),
+            ("DELETE", "/api/v1/list-groups/group_1?dissolve=true"),
+            ("POST", "/api/v1/lists/reorder"),
+        ] {
+            let response = client
+                .request(method.parse().unwrap(), bridge.url.join(path).unwrap())
+                .header(COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(
+                response.headers()[CONTENT_SECURITY_POLICY],
+                "default-src 'none'; frame-ancestors 'none'; sandbox"
+            );
+            assert_eq!(response.text().await.unwrap(), format!("{method} {path}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn event_stream_forwards_cursor_and_delivers_before_eof() {
+        let remote = Router::new().route(
+            "/api/v1/events",
+            get(|h: HeaderMap| async move {
+                assert_eq!(h["last-event-id"], "42");
+                let stream = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>("data: ready\n\n")
+                })
+                .chain(futures_util::stream::pending());
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            }),
+        );
+        let (bridge, client, cookie) = test_bridge(remote).await;
+        let first = async {
+            let mut response = client
+                .get(bridge.url.join("/api/v1/events").unwrap())
+                .header(COOKIE, cookie)
+                .header("last-event-id", "42")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+            response.chunk().await.unwrap().unwrap()
+        };
+        let chunk = tokio::time::timeout(Duration::from_secs(4), first)
+            .await
+            .unwrap();
+        assert_eq!(chunk, "data: ready\n\n");
+    }
+
+    #[tokio::test]
     async fn attachment_limit_accepts_17_mib_and_rejects_one_more_byte() {
         const LIMIT: usize = 17 * 1024 * 1024;
         let remote = Router::new().route(

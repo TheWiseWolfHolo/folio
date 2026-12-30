@@ -69,8 +69,10 @@ fn activate(app: &AppHandle, s: Session, visible: bool) -> Result<()> {
         }
     } else {
         let handle = app.clone();
+        let is_dark = native::dark();
         let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
             .title("Folio")
+            .background_color(native::background(is_dark))
             .inner_size(1200., 810.)
             .min_inner_size(760., 520.)
             .center()
@@ -86,7 +88,7 @@ fn activate(app: &AppHandle, s: Session, visible: bool) -> Result<()> {
             .build()
             .map_err(|_| error)?;
         if let Ok(hwnd) = w.hwnd() {
-            native::backdrop(hwnd.0, false)
+            native::backdrop(hwnd.0, false, is_dark)
         }
     }
     sync(app, false);
@@ -389,7 +391,7 @@ fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Er
     .on_navigation(|u| u.host_str() == Some("tauri.localhost") || u.scheme() == "tauri")
     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
     .build()?;
-    native::backdrop(w.hwnd()?.0, true);
+    native::backdrop(w.hwnd()?.0, true, native::dark());
     TrayIconBuilder::new()
         .icon(app.default_window_icon().ok_or("缺少图标")?.clone())
         .tooltip("Folio")
@@ -466,11 +468,24 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![capture, dismiss, workspace])
         .setup(setup)
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            WindowEvent::ThemeChanged(theme) => {
+                let is_dark = *theme == tauri::Theme::Dark;
+                let overlay = window.label() == "quick-capture";
+                if let Ok(hwnd) = window.hwnd() {
+                    native::backdrop(hwnd.0, overlay, is_dark);
+                }
+                if !overlay {
+                    if let Some(main) = window.get_webview_window("main") {
+                        let _ = main.set_background_color(Some(native::background(is_dark)));
+                    }
+                }
+            }
+            _ => {}
         })
         .run(tauri::generate_context!());
     if result.is_err() {

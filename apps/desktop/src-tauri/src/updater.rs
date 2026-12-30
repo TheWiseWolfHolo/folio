@@ -173,7 +173,7 @@ mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    fn signed() -> (Manifest, String) {
+    fn signed(build: u64) -> (Manifest, String) {
         let pair = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let pair = Ed25519KeyPair::from_pkcs8(pair.as_ref()).unwrap();
         let mut spki = STANDARD.decode(KEY).unwrap();
@@ -183,11 +183,13 @@ mod tests {
             platform: "windows".into(),
             bundle_id: "dev.holo.folio.desktop".into(),
             version_name: "1.2".into(),
-            build: 3,
+            build,
             sha256: "a".repeat(64),
             commit: "b".repeat(40),
             size_bytes: 123,
-            package_path: "/api/v1/updates/windows/packages/folio-windows-v1.2-b3.exe".into(),
+            package_path: format!(
+                "/api/v1/updates/windows/packages/folio-windows-v1.2-b{build}.exe"
+            ),
             signature_ed25519: String::new(),
             signature_mldsa65: STANDARD.encode(vec![1u8; 3309]),
         };
@@ -197,7 +199,7 @@ mod tests {
 
     #[test]
     fn signature_tamper_and_downgrade() {
-        let (m, k) = signed();
+        let (m, k) = signed(3);
         assert!(m.verify(&k, 2).unwrap());
         assert!(!m.verify(&k, 3).unwrap());
         assert!(!m.verify(&k, 4).unwrap());
@@ -232,8 +234,17 @@ mod tests {
         }
     }
     #[test]
+    fn current_build_accepts_only_newer_updates() {
+        let current: u64 = env!("FOLIO_WINDOWS_BUILD").parse().unwrap();
+        let (same, key) = signed(current);
+        assert!(!same.verify(&key, current).unwrap());
+        let (next, key) = signed(current + 1);
+        assert!(next.verify(&key, current).unwrap());
+    }
+
+    #[test]
     fn only_signed_path() {
-        let (m, k) = signed();
+        let (m, k) = signed(3);
         for suffix in [
             "../v1.2-b3.exe",
             "v1.2-b3.ipa",
