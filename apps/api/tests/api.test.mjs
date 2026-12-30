@@ -559,7 +559,7 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
     assert.equal(extGet.status, 200);
     const extJson = await extGet.json();
     assert.equal(extJson.config.ttsDriver, 'fish-audio');
-    assert.equal(extJson.config.ttsModel, 's3-pro-free');
+    assert.equal(extJson.config.ttsModel, 's2.1-pro-free');
     assert.ok(extJson.drivers.some((d) => d.id === 'custom-http'));
 
     // SSRF guard blocks loopback / metadata URLs in extensions

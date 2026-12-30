@@ -101,7 +101,12 @@ export function VoiceBriefingBar({ open, onClose, onOpenSettings, onError, onNot
     setUsingBrowser(false);
     setCaption(text);
     setEngineBadge(driver === 'fish-audio' ? `Fish Audio · ${model}` : `${driver} · ${model}`);
-    await audio.play();
+    try {
+      await audio.play();
+    } catch {
+      setPlaying(false);
+      onNotify('语音已合成就绪', '浏览器拦截了延迟自动播放，再点一下播放键即可收听', 'signal');
+    }
   }
 
   async function startBriefing(forceRefresh = false) {

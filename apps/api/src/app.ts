@@ -1138,7 +1138,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     }
 
     const voiceId = (body.voiceId || preset?.voiceId || '').trim() || undefined;
-    const model = (body.model || preset?.model || cfg.ttsModel).trim();
+    const model = (body.model || cfg.ttsModel || preset?.model || 's2.1-pro-free').trim();
     const speed =
       typeof body.speed === 'number' && Number.isFinite(body.speed)
         ? body.speed

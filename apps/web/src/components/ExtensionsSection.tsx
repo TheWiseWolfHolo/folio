@@ -42,6 +42,8 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
   const [voiceResults, setVoiceResults] = useState<ProviderVoiceEntry[]>([]);
   const [searchingVoices, setSearchingVoices] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [readyPreview, setReadyPreview] = useState<{ presetId: string; name: string; url: string; meta: string } | null>(null);
+  const previewAudioRef = React.useRef<HTMLAudioElement | null>(null);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
   );
@@ -67,6 +69,9 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
 
   useEffect(() => {
     void load();
+    return () => {
+      if (previewAudioRef.current) previewAudioRef.current.pause();
+    };
   }, []);
 
   const activeDriverMeta = drivers.find((d) => d.id === driver) ?? drivers[0];
@@ -141,7 +146,6 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
         name: cleanName,
         driver: presetDriver,
         voiceId: cleanId,
-        model: model.trim() || undefined,
         note: newVoiceNote.trim() || undefined,
       },
     ];
@@ -165,7 +169,6 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
         name: v.name,
         driver: 'fish-audio',
         voiceId: v.id,
-        model: model.trim() || 's3-pro-free',
         note: v.author ? `Fish Audio · ${v.author}` : 'Fish Audio 收藏',
       },
     ];
@@ -206,25 +209,45 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
 
   async function handlePreviewVoice(preset: TtsVoicePreset) {
     if (testingId) return;
+    // If this preset already has a synthesized audio blob ready, play immediately inside this click gesture!
+    if (readyPreview?.presetId === preset.id) {
+      if (!previewAudioRef.current) previewAudioRef.current = new Audio();
+      const a = previewAudioRef.current;
+      a.src = readyPreview.url;
+      a.currentTime = 0;
+      await a.play().catch((err) => onError(err));
+      onNotify(`正在播放「${preset.name}」`, readyPreview.meta);
+      return;
+    }
+
     setTestingId(preset.id);
+    onNotify(`正在合成「${preset.name}」试听…`, model === 's3-pro-free' ? 's3-pro-free 若排队较慢将自动切换极速免费档' : undefined);
     try {
       const res = await api.synthesizeSpeech({
         mode: 'custom',
         text: '你好，这是 Folio 语音播报试听。今天的待办已经替你排好了，先轻松开始第一步吧。',
         voicePresetId: preset.id,
         voiceId: preset.voiceId,
-        model: preset.model || model,
+        model: model.trim() || undefined,
       });
       if (res.kind === 'browser') {
         speakWithBrowserSpeech(res.text);
         onNotify(res.reason || '已用本机语音试听');
       } else {
+        if (readyPreview?.url) URL.revokeObjectURL(readyPreview.url);
         const url = URL.createObjectURL(res.blob);
-        const audio = new Audio(url);
-        audio.addEventListener('ended', () => URL.revokeObjectURL(url));
-        audio.addEventListener('error', () => URL.revokeObjectURL(url));
-        await audio.play();
-        onNotify(`正在试听「${preset.name}」`, `${res.driver} · ${res.model}`);
+        const meta = `${res.driver} · ${res.model}`;
+        setReadyPreview({ presetId: preset.id, name: preset.name, url, meta });
+        if (!previewAudioRef.current) previewAudioRef.current = new Audio();
+        const a = previewAudioRef.current;
+        a.src = url;
+        try {
+          await a.play();
+          onNotify(`正在试听「${preset.name}」`, meta);
+        } catch {
+          // Firefox/Zen autoplay window may expire if upstream took >5s; audio is cached so one click plays instantly
+          onNotify(`「${preset.name}」试听已生成`, '浏览器拦截了延迟自动播放，再点一次「播放」即可立即收听', 'signal');
+        }
       }
     } catch (err) {
       onError(err);
@@ -294,13 +317,17 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
           <>
             <div className="forge-fields">
               <label className="meta-field">
-                <span className="meta-label">上游模型（Fish 免费层务必用 s3-pro-free）</span>
+                <span className="meta-label">上游模型（推荐 s2.1-pro-free 极速免费）</span>
                 <input
                   type="text"
                   className="meta-input mono"
                   value={model}
                   list="folio-tts-model-hints"
-                  onChange={(e) => setModel(e.target.value)}
+                  onChange={(e) => {
+                    setModel(e.target.value);
+                    if (readyPreview?.url) URL.revokeObjectURL(readyPreview.url);
+                    setReadyPreview(null);
+                  }}
                 />
                 <datalist id="folio-tts-model-hints">
                   {(activeDriverMeta?.recommendedModels ?? []).map((m) => (
@@ -453,7 +480,7 @@ export function ExtensionsSection({ onNotify, onError, onConfigUpdated }: Extens
                       onClick={() => void handlePreviewVoice(p)}
                     >
                       {testingId === p.id ? <Loader2 size={12} className="spin-icon" /> : <Play size={12} strokeWidth={1.8} />}
-                      <span>试听</span>
+                      <span>{testingId === p.id ? '合成中…' : readyPreview?.presetId === p.id ? '播放' : '试听'}</span>
                     </button>
                     {config.voicePresets.length > 1 && (
                       <button

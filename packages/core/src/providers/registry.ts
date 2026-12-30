@@ -36,7 +36,7 @@ const DRIVER_MAP: Record<Exclude<TtsDriverId, 'browser'>, TtsProviderDriver> = {
 export const DEFAULT_EXTENSIONS_CONFIG: ExtensionsConfig = {
   ttsDriver: 'fish-audio',
   ttsBaseUrl: 'https://api.fish.audio',
-  ttsModel: 's3-pro-free',
+  ttsModel: 's2.1-pro-free',
   ttsSpeed: 1.0,
   ttsFormat: 'mp3',
   activeVoicePresetId: 'fish-yutong',
@@ -46,7 +46,6 @@ export const DEFAULT_EXTENSIONS_CONFIG: ExtensionsConfig = {
       name: 'Yutong（默认女声）',
       driver: 'fish-audio',
       voiceId: '00000000000000000000000000000001',
-      model: 's3-pro-free',
       note: '清亮自然，适合今日简报与轻提醒',
     },
     {
@@ -54,7 +53,6 @@ export const DEFAULT_EXTENSIONS_CONFIG: ExtensionsConfig = {
       name: 'Zixuan（默认男声）',
       driver: 'fish-audio',
       voiceId: '00000000000000000000000000000002',
-      model: 's3-pro-free',
       note: '沉稳温和，适合晚间复盘',
     },
   ],
