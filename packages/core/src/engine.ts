@@ -3520,7 +3520,7 @@ export class FolioEngine {
         EXISTS(SELECT 1 FROM device_reminder_acks a WHERE a.item_id=i.id AND a.remind_at=i.remind_at) AS ios
        FROM items i LEFT JOIN reminder_deliveries d ON d.item_id=i.id AND d.remind_at=i.remind_at AND d.channel='telegram'
        WHERE i.remind_at IS NOT NULL AND i.status NOT IN ('done','wont_do','archived')
-       ORDER BY julianday(i.remind_at), i.id LIMIT ?1`, [sanitizeLimit(limit, 64, 64)]);
+       ORDER BY CASE WHEN julianday(i.remind_at) >= julianday('now', '-5 minutes') THEN 0 ELSE 1 END, julianday(i.remind_at), i.id LIMIT ?1`, [sanitizeLimit(limit, 64, 64)]);
     return Promise.all(rows.map(async row => ({
       id: row.id, title: await this.maybeDecrypt(row.title, `item:${row.id}:title`, row.encrypted === 1),
       visibility: row.visibility, listSlug: row.list_slug, etag: row.etag, remindAt: row.remind_at,

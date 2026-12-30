@@ -17,6 +17,18 @@ enum Palette {
     static let sage = adaptive(0x2B7055, 0x62BA98)
     static let danger = adaptive(0xB83227, 0xF07264)
 
+    /// 分组的矿物色。深浅两套都按小字号的对比度调过。
+    static func tone(_ tone: ListTone) -> Color {
+        switch tone {
+        case .ink: adaptive(0x4B4740, 0xCBC6BC)
+        case .vermilion: signalText
+        case .sage: adaptive(0x1F6B50, 0x58C49A)
+        case .amber: adaptive(0x7D4F12, 0xDFA453)
+        case .cobalt: adaptive(0x2D5380, 0x7BA8D9)
+        case .plum: adaptive(0x6D466B, 0xC293BE)
+        }
+    }
+
     private static func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(uiColor: UIColor { traits in rgb(traits.userInterfaceStyle == .dark ? dark : light) })
     }

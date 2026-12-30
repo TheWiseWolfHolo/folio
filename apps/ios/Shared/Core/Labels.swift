@@ -116,13 +116,19 @@ extension TokenKind {
 }
 
 enum Labels {
-    private static let defaultLists: [String: String] = [
-        "inbox": "收件箱", "focus": "主线", "deploy": "发布与运维", "ai": "AI 与工具", "fixes": "修补与琐事",
-        "reading": "阅读与资料", "concepts": "灵感与构想", "people": "人际与跟进", "health": "健康与作息", "private": "私密"
+    /// 自带分组的中文名，以及早期数据库里的英文原名。
+    private static let defaultLists: [String: (name: String, legacy: String)] = [
+        "inbox": ("收件箱", "Inbox"), "focus": ("主线", "Focus"), "deploy": ("发布与运维", "Deploy"),
+        "ai": ("AI 与工具", "AI"), "fixes": ("修补与琐事", "Fixes"), "reading": ("阅读与资料", "Reading"),
+        "concepts": ("灵感与构想", "Concepts"), "people": ("人际与跟进", "People"), "health": ("健康与作息", "Health"),
+        "private": ("私密", "Private Vault")
     ]
 
+    /// 改过名的以改后的为准，还是英文原名时才换成中文。
     static func list(_ slug: String, in lists: [ListBucket] = []) -> String {
-        defaultLists[slug] ?? lists.first { $0.slug == slug }?.name ?? slug
+        guard let name = lists.first(where: { $0.slug == slug })?.name else { return defaultLists[slug]?.name ?? slug }
+        if let known = defaultLists[slug], name == known.legacy { return known.name }
+        return name
     }
 
     static func channel(_ raw: String) -> String {
@@ -145,7 +151,9 @@ enum Labels {
         "horizon": "时段", "listSlug": "清单", "hardDeadlineAt": "截止日期", "remindAt": "提醒", "snoozedUntil": "推迟到",
         "waitingOn": "等待", "energyLevel": "精力", "effortMin": "用时", "visibility": "可见性", "tags": "标签",
         "aiTags": "Agent 标签", "kind": "类型", "wontDoReason": "不做的原因", "triageState": "整理状态",
-        "rolloverCount": "顺延次数", "isDone": "完成", "acceptanceState": "采纳"
+        "rolloverCount": "顺延次数", "isDone": "完成", "acceptanceState": "采纳", "recurrenceRule": "重复",
+        "name": "名称", "icon": "图标", "tone": "色调", "description": "说明", "pinned": "置顶", "archivedAt": "隐藏时间",
+        "filename": "文件名"
     ]
 
     static func field(_ key: String) -> String { fields[key] ?? key }
@@ -173,6 +181,10 @@ enum Labels {
             case "visibility": return raw == "private" ? "私密" : "常规"
             case "listSlug": return list(raw)
             case "hardDeadlineAt": return String(raw.prefix(10))
+            case "remindAt", "archivedAt": return WireDate.parse(raw).map(moment) ?? raw
+            case "recurrenceRule": return RecurrenceRule(raw)?.label ?? raw
+            case "icon": return ListIcon(rawValue: raw)?.label ?? raw
+            case "tone": return ListTone(rawValue: raw)?.label ?? raw
             default: return raw
             }
         }
@@ -193,6 +205,10 @@ enum Labels {
         case "proposal.reject": "拒绝修改"
         case "run.revert": "撤销批次"
         case "settings.update": "更新设置"
+        case "list.create": "新建分组"
+        case "list.update": "更新分组"
+        case "attachment.create": "添加附件"
+        case "attachment.delete": "删除附件"
         default: op
         }
     }

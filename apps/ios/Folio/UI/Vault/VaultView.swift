@@ -19,9 +19,17 @@ struct VaultView: View {
     @Environment(BiometricGate.self) private var gate
     @State private var filter = Filter.all
     @State private var tag: String?
+    @State private var list: String?
+    @State private var isManaging = false
 
     private var scoped: [FolioItem] {
-        model.items.filter { item in
+        if let list {
+            // 选了分组就看它的全部，不限时段。上锁时私密条目不露出原来在哪一组。
+            return model.items.filter { item in
+                !item.status.isClosed && (list == "private" ? item.isPrivate : item.listSlug == list && !model.isMasked(item))
+            }
+        }
+        return model.items.filter { item in
             if filter == .closed { return item.status.isClosed }
             guard !item.status.isClosed else { return false }
             switch filter {
@@ -45,19 +53,16 @@ struct VaultView: View {
         return counts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.prefix(16).map(\.key)
     }
 
-    private var groups: [(slug: String, items: [FolioItem])] {
-        let bySlug = Dictionary(grouping: visible, by: \.listSlug)
-        let order = model.lists.map(\.slug)
-        return bySlug.map { (slug: $0.key, items: $0.value) }.sorted {
-            (order.firstIndex(of: $0.slug) ?? .max, $0.slug) < (order.firstIndex(of: $1.slug) ?? .max, $1.slug)
-        }
-    }
+    private var groups: [ListGroup] { TodayPlan.groups(visible, in: model.lists) }
+
+    private var isLocked: Bool { !gate.isOpen && (list == "private" || (list == nil && filter == .personal)) }
 
     var body: some View {
         List {
             ScrollView(.horizontal) {
                 GlassPills(options: Filter.allCases, selection: filter, label: \.label) {
                     filter = $0
+                    list = nil
                     tag = nil
                 }
                 .padding(.horizontal, 20)
@@ -67,9 +72,11 @@ struct VaultView: View {
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
+            listRow
+            if isManaging { GroupStudio().paperRow(top: 6, bottom: 18).listRowSeparator(.hidden) }
             if !tags.isEmpty { tagRow }
             SyncNotice().paperRow().listRowSeparator(.hidden)
-            if filter == .personal, !gate.isOpen { lockNote } else { listing }
+            if isLocked { lockNote } else { listing }
         }
         .paperList()
         .refreshable { await model.refresh() }
@@ -87,6 +94,54 @@ struct VaultView: View {
                 }
             }
         }
+    }
+
+    private var listRow: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 18) {
+                ForEach(model.activeLists) { bucket in
+                    let isOn = list == bucket.slug, tone = Palette.tone(bucket.tone)
+                    Button {
+                        Haptics.tap()
+                        withAnimation(.snappy(duration: 0.25)) {
+                            list = isOn ? nil : bucket.slug
+                            tag = nil
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: bucket.icon.symbol).foregroundStyle(tone)
+                            Text(Labels.list(bucket.slug, in: model.lists))
+                                .fontWeight(isOn ? .semibold : .regular)
+                                .foregroundStyle(isOn ? Palette.ink : Palette.ink2)
+                            if let count = bucket.itemCount, count > 0 {
+                                Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
+                            }
+                        }
+                        .font(.subheadline)
+                        .padding(.bottom, 3)
+                        .overlay(alignment: .bottom) { if isOn { tone.frame(height: 1.5) } }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isOn ? .isSelected : [])
+                }
+                Button { withAnimation(.snappy) { isManaging.toggle() } } label: {
+                    Label(isManaging ? "收起工坊" : "分组工坊", systemImage: "slider.horizontal.3")
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.signalText)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.snapshot == nil)
+            }
+            .padding(.horizontal, 20)
+        }
+        .scrollIndicators(.hidden)
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 
     private var tagRow: some View {
@@ -121,14 +176,12 @@ struct VaultView: View {
 
     @ViewBuilder
     private var listing: some View {
-        ForEach(groups, id: \.slug) { group in
+        ForEach(groups) { group in
             Section {
                 ForEach(group.items) { item in
-                    ItemRow(item: item, showsHorizon: true).paperRow().listRowSeparatorTint(Palette.line)
+                    ItemRow(item: item, showsHorizon: true, showsList: false).paperRow().listRowSeparatorTint(Palette.line)
                 }
-            } header: {
-                SectionTitle(text: Labels.list(group.slug, in: model.lists), count: group.items.count)
-            }
+            } header: { ListHeader(group: group) }
         }
         if groups.isEmpty, model.snapshot != nil {
             QuietNote(title: "这里还是空的", detail: "从收件箱把想留的放进资料库。").paperRow().listRowSeparator(.hidden)

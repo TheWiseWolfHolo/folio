@@ -13,6 +13,9 @@ final class BiometricGate {
     private(set) var problem: String?
     private var isUnlocked = false
     private(set) var isAsking = false
+    /// 每次上锁都会叫到，用来清掉已经解密的附件。没开这道门时退到后台同样会叫。
+    @ObservationIgnored var onLock: (@MainActor () -> Void)?
+    @ObservationIgnored var onUnlock: (@MainActor () -> Void)?
 
     var isOpen: Bool { !isEnabled || isUnlocked }
 
@@ -26,10 +29,14 @@ final class BiometricGate {
     func unlock() async -> Bool {
         if isOpen { return true }
         isUnlocked = await authenticate("验证后显示私密条目")
+        if isUnlocked { onUnlock?() }
         return isUnlocked
     }
 
-    func lock() { isUnlocked = false }
+    func lock() {
+        isUnlocked = false
+        onLock?()
+    }
 
     /// 关掉这道门等于公开私密条目，要先验证本人。
     func setEnabled(_ enabled: Bool) async {
@@ -38,7 +45,8 @@ final class BiometricGate {
             guard await authenticate("验证后关闭私密条目保护") else { return }
         }
         isEnabled = enabled
-        isUnlocked = false
+        lock()
+        if isOpen { onUnlock?() }
         UserDefaults.standard.set(enabled, forKey: Self.key)
     }
 

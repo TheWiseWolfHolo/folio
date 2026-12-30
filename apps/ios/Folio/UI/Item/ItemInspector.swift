@@ -37,7 +37,7 @@ struct ItemInspector: View {
             .toolbarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭", systemImage: "xmark") { if draft?.isDirty == true { isLeaving = true } else { dismiss() } }
+                    Button("关闭", systemImage: "xmark") { Task { await close() } }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("存") { Task { await save() } }
@@ -48,6 +48,7 @@ struct ItemInspector: View {
         .presentationDetents([.large])
         .interactiveDismissDisabled(draft?.isDirty == true)
         .task { await load() }
+        .onChange(of: draft?.isTurningPrivate) { _, isTurning in if isTurning == true { Task { await goPrivate() } } }
         .confirmationDialog("改动还没存", isPresented: $isLeaving, titleVisibility: .visible) {
             if conflicts.isEmpty, !isLocked { Button("存下再关") { Task { if await save() { dismiss() } } } }
             Button("放弃改动", role: .destructive) { dismiss() }
@@ -79,8 +80,10 @@ struct ItemInspector: View {
                 schedule(draft)
                 steps(draft.wrappedValue.base)
                 labeled("备注") {
-                    TextField("补充说明，支持 Markdown", text: draft.bodyMd, axis: .vertical).lineLimit(3...)
+                    NotesField(text: draft.bodyMd) { Task { await save(only: [.bodyMd]) } }
                 }
+                // 每次加附件时现查编辑稿，刚打开私密、还没存下也按私密传。
+                AttachmentSection(item: draft.wrappedValue.base) { self.draft?.isPrivate ?? true }
                 agentNotes(draft.wrappedValue.base)
                 tags(draft)
                 provenance(draft.wrappedValue.base)
@@ -185,6 +188,8 @@ struct ItemInspector: View {
                 }
             }
             row("截止日期") { DeadlineControl(value: draft.hardDeadlineAt) }
+            ReminderControl(value: draft.remindAt, item: draft.wrappedValue.base, isPrivate: draft.wrappedValue.visibility == .restricted)
+            RecurrenceControl(value: draft.recurrenceRule, remindAt: draft.wrappedValue.remindAt, zone: model.zone)
             row("私密") {
                 Toggle("私密", isOn: Binding(get: { draft.wrappedValue.visibility == .restricted },
                                             set: { draft.wrappedValue.setPrivate($0) }))
@@ -207,7 +212,7 @@ struct ItemInspector: View {
     }
 
     private func listSlugs(_ current: String) -> [String] {
-        let slugs = model.lists.map(\.slug)
+        let slugs = model.activeLists.map(\.slug)
         return slugs.contains(current) ? slugs : slugs + [current]
     }
 
@@ -272,6 +277,11 @@ struct ItemInspector: View {
         guard !title.isEmpty else { return }
         newStep = ""
         Task {
+            // 步骤也是内容，刚打开私密时先等私密存下。
+            if draft?.isTurningPrivate == true, !(await savePrivacy()) {
+                if newStep.isEmpty { newStep = title }
+                return
+            }
             if let saved = await model.addStep(title, to: item.id, isStarter: false) {
                 rebase(saved)
             } else if newStep.isEmpty {
@@ -368,10 +378,30 @@ struct ItemInspector: View {
         if await save(status: status), status != .active, status != .open { dismiss() }
     }
 
-    /// 存下改过的字段。遇到 412 先把输入合到最新版本上，没有重叠就自动再存一次，有重叠就停下来问。
+    /// 一打开私密就先存这一项，不等点「存」。没存成时编辑稿仍是私密，之后存的备注和附件都会带上它。
+    private func goPrivate() async {
+        model.makeAttachmentsPrivate(of: itemId)
+        if await savePrivacy(), isLocked { await gate.unlock() }
+    }
+
+    private func savePrivacy() async -> Bool { await save(only: [.visibility, .listSlug]) }
+
+    /// 只剩备注没存时顺手存掉再关，存不成就留在这里。
+    private func close() async {
+        guard !isLocked, conflicts.isEmpty, draft?.touched == [.bodyMd] else {
+            if draft?.isDirty == true { isLeaving = true } else { dismiss() }
+            return
+        }
+        if await save(only: [.bodyMd]) { dismiss() }
+    }
+
+    /// 存下改过的字段，`only` 指定时别的字段先不动。遇到 412 先把输入合到最新版本上，没有重叠就自动再存一次，有重叠就停下来问。
     @discardableResult
-    private func save(status: ItemStatus? = nil) async -> Bool {
-        guard !isSaving, conflicts.isEmpty, var current = draft, current.isValid else { return false }
+    private func save(status: ItemStatus? = nil, only fields: [ItemDraft.Field]? = nil) async -> Bool {
+        func scoped(_ draft: ItemDraft) -> ItemDraft { fields.map { draft.keeping(only: $0) } ?? draft }
+        // 备注正在自动存的时候点了「存」，等它存完再继续，不把这一下丢掉。
+        while isSaving { try? await Task.sleep(for: .milliseconds(50)) }
+        guard conflicts.isEmpty, var current = draft.map { scoped($0) }, current.isValid else { return false }
         isSaving = true
         problem = nil
         defer { isSaving = false }
@@ -380,11 +410,15 @@ struct ItemInspector: View {
             if let status { patch[.status] = .string(status.rawValue) }
             guard !patch.isEmpty else { return true }
             do {
-                let saved = try await model.save(itemId, patch: patch, etag: current.base.etag)
-                draft?.settle(sent: current, saved: saved)
+                let reply = try await model.save(itemId, patch: patch, etag: current.base.etag)
+                draft?.settle(sent: current, saved: reply.item)
                 conflicts = []
-                Haptics.success()
-                if let status { model.say(status == .done ? "已完成" : "已标为\(status.label)", .done) }
+                if fields == nil { Haptics.success() }
+                if let status {
+                    let done = reply.nextOccurrenceItemId == nil ? "已完成" : "已完成 · 已生成下一期"
+                    model.say(status == .done ? done : "已标为\(status.label)", .done)
+                }
+                if patch[.remindAt] != nil, reply.item.remindAt != nil { await armReminder() }
                 return true
             } catch let error as FolioAPIError where error.isConflict && attempt == 0 {
                 guard let latest = try? await model.fetch(itemId) else {
@@ -392,7 +426,7 @@ struct ItemInspector: View {
                     return false
                 }
                 let clashes = draft?.rebase(onto: latest) ?? []
-                guard clashes.isEmpty, let rebased = draft else {
+                guard clashes.isEmpty, let rebased = draft.map { scoped($0) } else {
                     conflicts = clashes
                     Haptics.warning()
                     return false
@@ -405,6 +439,15 @@ struct ItemInspector: View {
             }
         }
         return false
+    }
+}
+
+private extension ItemInspector {
+    /// 第一次设提醒时才问通知权限，随后马上排进系统。
+    func armReminder() async {
+        if model.reminders.permission != .allowed { await model.reminders.refreshPermission() }
+        if model.reminders.permission == .notAsked { _ = await model.reminders.requestPermission() }
+        Task { await model.syncReminders(force: true) }
     }
 }
 

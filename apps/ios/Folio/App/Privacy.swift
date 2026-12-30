@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// 上锁时哪些内容不能露出来。查不到、说不清的一律按私密处理。
@@ -40,7 +39,54 @@ struct CaptureDraft: Codable, Equatable, Sendable {
     }
 
     static func file(workspace: String, in folder: URL = URL.applicationSupportDirectory.appending(path: "Workspace")) -> SnapshotFile<CaptureDraft> {
-        let digest = SHA256.hash(data: Data(workspace.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-        return SnapshotFile(file: folder.appending(path: "draft-\(digest).json"), options: [.atomic, .completeFileProtection])
+        SnapshotFile(file: folder.appending(path: "draft-\(FolioGroup.fingerprint(workspace)).json"), options: [.atomic, .completeFileProtection])
     }
+}
+
+/// 草稿里的附件。加进来就写盘，文件只在手机解锁时读得到；存下、清空或本人放弃时才删。
+struct DraftAttachments: Sendable {
+    private struct Entry: Codable {
+        let id: String
+        let filename: String
+        let mimeType: String
+        let durationMs: Int?
+    }
+
+    private static let protection: Data.WritingOptions = [.atomic, .completeFileProtection]
+    private let folder: URL
+
+    init(workspace: String, in parent: URL = URL.applicationSupportDirectory.appending(path: "Workspace")) {
+        folder = parent.appending(path: "draft-files-" + FolioGroup.fingerprint(workspace), directoryHint: .isDirectory)
+    }
+
+    private var list: URL { folder.appending(path: "list.json", directoryHint: .notDirectory) }
+    private func blob(_ id: String) -> URL { folder.appending(path: id + ".bin", directoryHint: .notDirectory) }
+
+    /// 写不全就抛错，调用方不能放掉内存里的那份。
+    func save(_ drafts: [AttachmentDraft]) throws {
+        guard !drafts.isEmpty else { return clear() }
+        try FolioGroup.prepare(folder)
+        for draft in drafts where !FileManager.default.fileExists(atPath: blob(draft.id).path(percentEncoded: false)) {
+            try draft.data.write(to: blob(draft.id), options: Self.protection)
+        }
+        let entries = drafts.map { Entry(id: $0.id, filename: $0.filename, mimeType: $0.mimeType, durationMs: $0.durationMs) }
+        try JSONEncoder().encode(entries).write(to: list, options: Self.protection)
+        let kept = Set(drafts.map { blob($0.id).lastPathComponent } + [list.lastPathComponent])
+        for file in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        where !kept.contains(file.lastPathComponent) { try? FileManager.default.removeItem(at: file) }
+    }
+
+    /// 读不出来时抛错，不当成没有附件。
+    func load() throws -> [AttachmentDraft] {
+        guard !isEmpty else { return [] }
+        return try JSONDecoder().decode([Entry].self, from: Data(contentsOf: list)).map { entry in
+            AttachmentDraft(filename: entry.filename, mimeType: entry.mimeType, data: try Data(contentsOf: blob(entry.id)),
+                            durationMs: entry.durationMs, id: entry.id)
+        }
+    }
+
+    /// 不读内容，只看有没有。
+    var isEmpty: Bool { !FileManager.default.fileExists(atPath: list.path(percentEncoded: false)) }
+
+    func clear() { try? FileManager.default.removeItem(at: folder) }
 }

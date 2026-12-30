@@ -26,6 +26,124 @@ final class WireModelTests: XCTestCase {
         XCTAssertFalse(run.events.isEmpty)
     }
 
+    private struct Replies: Decodable {
+        struct Lists: Decodable { let lists: [ListBucket] }
+        struct List: Decodable { let list: ListBucket }
+        struct Attachments: Decodable { let attachments: [AttachmentRecord] }
+        struct Item: Decodable { let item: FolioItem }
+        struct Token: Decodable { let record: CapabilityTokenRecord }
+
+        let lists: Lists, listCreated: List, listHidden: List, attachments: Attachments
+        let upcoming: UpcomingReminders, pushStatus: PushStatusResponse
+        let snoozed: Item, completed: ItemEditReply, carryover: CarryoverReceipt, merged: ListMergeReceipt, token: Token
+    }
+
+    func testListsCarryStyleAndState() throws {
+        let replies = try Fixture.decode(Replies.self, "replies")
+        let trip = replies.listCreated.list
+        XCTAssertEqual(trip.name, "冰岛自驾")
+        XCTAssertEqual(trip.icon, .plane)
+        XCTAssertEqual(trip.tone, .cobalt)
+        XCTAssertEqual(trip.kind, .project)
+        XCTAssertEqual(trip.description, "路线、签证与装备")
+        XCTAssertEqual(trip.authoredBy, .human)
+        XCTAssertTrue(trip.pinned)
+        XCTAssertFalse(trip.isStarter)
+        XCTAssertFalse(trip.isAnchor)
+        XCTAssertTrue(replies.listHidden.list.isArchived)
+
+        let lists = replies.lists.lists
+        XCTAssertEqual(lists.first { $0.slug == "reading" }?.icon, .bookOpen, "带连字符的图标名")
+        XCTAssertEqual(lists.first { $0.slug == "deploy" }?.itemCount, 1)
+        XCTAssertEqual(lists.first { $0.slug == "deploy" }?.isStarter, true)
+        XCTAssertEqual(Set(lists.filter(\.isAnchor).map(\.slug)), ["inbox", "private"])
+        XCTAssertEqual(lists.filter(\.isArchived).map(\.name), ["旧相机"])
+    }
+
+    func testListsFromOlderCacheStillDecode() throws {
+        let raw = #"[{"id":"1","slug":"deploy","name":"发布","aiHidden":false},{"id":"2","slug":"x","name":"新","aiHidden":false,"icon":"brand-new","tone":"neon","kind":"zone"}]"#
+        let lists = try JSONDecoder().decode([ListBucket].self, from: Data(raw.utf8))
+        for list in lists {
+            XCTAssertEqual(list.icon, .folder)
+            XCTAssertEqual(list.tone, .ink)
+            XCTAssertEqual(list.kind, .area)
+            XCTAssertFalse(list.isArchived)
+        }
+    }
+
+    func testAttachmentRecords() throws {
+        let attachments = try XCTUnwrap(Fixture.decode(WorkspaceSnapshot.self, "snapshot").attachments)
+        let photo = try XCTUnwrap(attachments.first { $0.kind == .image })
+        XCTAssertEqual(photo.filename, "背带 “对比”.jpg")
+        XCTAssertEqual(photo.mimeType, "image/jpeg")
+        XCTAssertEqual(photo.sizeBytes, 7)
+        XCTAssertNotNil(photo.itemId)
+        XCTAssertFalse(photo.isPrivate)
+        let clip = try XCTUnwrap(attachments.first { $0.kind == .audio })
+        XCTAssertEqual(clip.durationMs, 4200)
+        XCTAssertNotNil(clip.captureId)
+        XCTAssertTrue(clip.isPrivate)
+        XCTAssertTrue(clip.encrypted)
+    }
+
+    func testRemindersAndPushStatus() throws {
+        let replies = try Fixture.decode(Replies.self, "replies")
+        XCTAssertEqual(replies.upcoming.count, 2)
+        let strap = try XCTUnwrap(replies.upcoming.items.first)
+        XCTAssertEqual(strap.title, "给相机换背带")
+        XCTAssertEqual(strap.recurrenceRule, "weekly:2,5")
+        XCTAssertEqual(strap.remindOrigin, .human)
+        XCTAssertTrue(strap.deliverySummary.iosScheduled)
+        XCTAssertEqual(strap.deliverySummary.telegramState, "failed")
+        XCTAssertEqual(replies.upcoming.items.last?.isPrivate, true)
+
+        XCTAssertTrue(replies.pushStatus.telegramConfigured)
+        XCTAssertTrue(replies.pushStatus.telegramChatBound)
+        XCTAssertFalse(replies.pushStatus.webhookConfigured)
+        XCTAssertEqual(replies.pushStatus.recentDeliveries.first?.attempts, 1)
+        XCTAssertEqual(replies.pushStatus.recentDeliveries.first?.state, "failed")
+    }
+
+    func testRecurrenceAndCarryoverReplies() throws {
+        let replies = try Fixture.decode(Replies.self, "replies")
+        let done = replies.completed.item
+        XCTAssertEqual(done.status, .done)
+        XCTAssertEqual(done.recurrenceRule, "weekly:2,5")
+        XCTAssertEqual(done.recurrenceSeq, 1)
+        XCTAssertNotNil(done.recurrenceSeriesId)
+        XCTAssertNotNil(replies.completed.nextOccurrenceItemId)
+        XCTAssertNotEqual(replies.completed.nextOccurrenceItemId, done.id)
+        XCTAssertNotNil(WireDate.parse(replies.snoozed.item.remindAt))
+        XCTAssertEqual(replies.carryover.count, 1)
+        XCTAssertTrue(replies.merged.archivedSource)
+        XCTAssertEqual(replies.token.record.dailyWriteLimit, 1000)
+        XCTAssertNotNil(replies.token.record.expiresAt)
+
+        let snapshot = try Fixture.decode(WorkspaceSnapshot.self, "snapshot")
+        XCTAssertEqual(snapshot.settings.zone.identifier, "Asia/Shanghai")
+        XCTAssertEqual(snapshot.resurface.morningCarryoverCount, 2)
+        XCTAssertEqual(snapshot.resurface.carryoverTotal, 2)
+    }
+
+    /// 1.0 的缓存没有这次新增的字段，升级后第一次打开、还没联网时也要读得出来。
+    func testSnapshotFromOlderCacheStillDecodes() throws {
+        guard var old = try JSONSerialization.jsonObject(with: Fixture.data("snapshot")) as? [String: Any],
+              var settings = old["settings"] as? [String: Any], var brief = old["resurface"] as? [String: Any],
+              let items = old["allItems"] as? [[String: Any]] else { return XCTFail() }
+        old["attachments"] = nil
+        settings["timezone"] = nil
+        brief["morningCarryoverCount"] = nil
+        old["settings"] = settings
+        old["resurface"] = brief
+        let added: Set<String> = ["remindOrigin", "recurrenceRule", "recurrenceSeriesId", "recurrenceSeq"]
+        old["allItems"] = items.map { item in item.filter { !added.contains($0.key) } }
+        let snapshot = try JSONDecoder().decode(WorkspaceSnapshot.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(snapshot.allItems.count, 4)
+        XCTAssertNil(snapshot.attachments)
+        XCTAssertEqual(snapshot.settings.zone, .current)
+        XCTAssertEqual(snapshot.resurface.carryoverTotal, snapshot.resurface.morningCarryover.count)
+    }
+
     func testItemWithStepsAndAnnotations() throws {
         let item = try Fixture.item()
         XCTAssertEqual(item.steps?.count, 3)

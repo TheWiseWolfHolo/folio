@@ -14,6 +14,16 @@ struct InboxView: View {
                     ForEach(model.rejectedCaptures) { RejectedRow(capture: $0).paperRow(top: 10, bottom: 10) }
                 } header: { SectionTitle(text: "未送达", count: model.rejectedCaptures.count) }
             }
+            if !model.rejectedAttachments.isEmpty {
+                Section {
+                    ForEach(model.rejectedAttachments) { QueuedAttachmentRow(attachment: $0).paperRow(top: 10, bottom: 10) }
+                } header: { SectionTitle(text: "没传上去的附件", count: model.rejectedAttachments.count) }
+            }
+            if !model.pendingAttachments.isEmpty {
+                Section {
+                    ForEach(model.pendingAttachments) { QueuedAttachmentRow(attachment: $0).paperRow(top: 10, bottom: 10) }
+                } header: { SectionTitle(text: "等待上传的附件", count: model.pendingAttachments.count) }
+            }
             if !model.pendingCaptures.isEmpty {
                 Section {
                     ForEach(model.pendingCaptures) { PendingRow(capture: $0).paperRow(top: 10, bottom: 10) }
@@ -89,7 +99,11 @@ struct CaptureRow: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if !isMasked { source }
+            if !isMasked {
+                source
+                let files = model.attachments(itemId: nil, captureId: capture.id)
+                if !files.isEmpty { AttachmentGallery(records: files) }
+            }
             if capture.triageState == .raw {
                 actions
             } else {

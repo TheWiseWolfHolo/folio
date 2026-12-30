@@ -74,6 +74,27 @@ enum TodayPlan {
         let rest = open.filter { $0.horizon != .now }
         return Array((now + rest.filter { $0.energyLevel == .low } + rest.filter { $0.energyLevel != .low }).prefix(3))
     }
+
+    /// 一刻钟内能做完，或者低精力也能做的。
+    static func isQuick(_ item: FolioItem) -> Bool {
+        item.effortMin.map { $0 <= 15 } == true || item.energyLevel == .low
+    }
+
+    /// 按分组归拢，分组顺序跟服务端走，组内顺序不变。私密条目一律归到「私密」，不透露它原来在哪一组。
+    static func groups(_ items: [FolioItem], in lists: [ListBucket]) -> [ListGroup] {
+        let order = Dictionary(lists.enumerated().map { ($1.slug, $0) }, uniquingKeysWith: { first, _ in first })
+        return Dictionary(grouping: items) { $0.isPrivate ? "private" : $0.listSlug }
+            .map { slug, items in ListGroup(slug: slug, list: lists.first { $0.slug == slug }, items: items) }
+            .sorted { (order[$0.slug] ?? .max, $0.slug) < (order[$1.slug] ?? .max, $1.slug) }
+    }
+}
+
+struct ListGroup: Identifiable, Equatable, Sendable {
+    let slug: String
+    let list: ListBucket?
+    let items: [FolioItem]
+
+    var id: String { slug }
 }
 
 struct SnapshotFile<Value: Codable & Sendable>: Sendable {
@@ -156,6 +177,69 @@ enum HeadlessActions {
         if let delivery = report.delivered[capture.idempotencyKey] { return .saved(delivery) }
         if let reason = report.rejected[capture.idempotencyKey] { return .rejected(reason) }
         return .queued
+    }
+
+    struct ShareOutcome: Equatable, Sendable {
+        let capture: CaptureOutcome
+        /// 还留在手机里、等主 App 接着传的附件数。
+        let waiting: Int
+        let refused: Int
+
+        var isComplete: Bool { capture.isComplete && refused == 0 }
+        var message: String {
+            var text = capture.message(target: nil)
+            if refused > 0 { text += "。\(refused) 个附件服务器没收下，在收件箱的「未送达」里" }
+            if waiting > 0, capture != .queued { text += "，\(waiting) 个附件稍后接着传" }
+            return text
+        }
+    }
+
+    /// 附件和文字都先写进磁盘，写不全就整份撤回并抛错，不会只存下一半还报成功。
+    static func stage(_ capture: QueuedCapture, attachments: [AttachmentDraft], workspace: String?) throws {
+        let outbox = AttachmentOutbox.shared
+        do {
+            for draft in attachments {
+                try outbox.enqueue(draft, owner: .capture(key: capture.idempotencyKey), isPrivate: capture.visibility == .restricted, workspace: workspace)
+            }
+            try CaptureOutbox.shared.enqueue(capture, workspace: workspace)
+        } catch {
+            outbox.discard(captureKey: capture.idempotencyKey)
+            throw error
+        }
+    }
+
+    /// 分享面板打开以后，手机改配到了别的工作区，或者解除了配对。
+    struct WorkspaceChanged: Error {}
+
+    /// 取当前凭证，并确认还是分享面板打开时的那个工作区。`workspace` 为空表示打开时还没配对。
+    static func credential(expecting workspace: String?, in mirror: CredentialMirror = .shared) throws -> DeviceCredential? {
+        let credential = mirror.load()
+        guard credential?.workspace == workspace else { throw WorkspaceChanged() }
+        return credential
+    }
+
+    /// 分享扩展用。能传多少传多少，到时间就收手，剩下的由主 App 接着传。
+    /// 凭证只在这里取一次，后面的落盘和上传都用它，中途换配对也不会串到别处。
+    static func share(_ capture: QueuedCapture, attachments: [AttachmentDraft], openedIn initialWorkspace: String?,
+                      uploadLimit: Duration = .seconds(15)) async throws -> ShareOutcome {
+        let credential = try Self.credential(expecting: initialWorkspace)
+        try stage(capture, attachments: attachments, workspace: credential?.workspace)
+        let mine = Set(attachments.map(\.id))
+        guard let credential else { return ShareOutcome(capture: .queued, waiting: mine.count, refused: 0) }
+        let api = FolioAPI(credential), workspace = credential.workspace
+        let report = await OutboxCourier.shared.flush(using: api, workspace: workspace)
+        let outcome: CaptureOutcome = if let delivery = report.delivered[capture.idempotencyKey] { .saved(delivery) }
+            else if let reason = report.rejected[capture.idempotencyKey] { .rejected(reason) } else { .queued }
+        if case .saved = outcome, !mine.isEmpty {
+            let deadline = Task {
+                try await Task.sleep(for: uploadLimit)
+                await OutboxCourier.attachments.stop()
+            }
+            _ = await OutboxCourier.attachments.run { await AttachmentOutbox.shared.flush(using: api, workspace: workspace) }
+            deadline.cancel()
+        }
+        return ShareOutcome(capture: outcome, waiting: AttachmentOutbox.shared.pending(for: workspace).filter { mine.contains($0.id) }.count,
+                            refused: AttachmentOutbox.shared.rejected(for: workspace).filter { mine.contains($0.id) }.count)
     }
 
     static func refreshGlance() async -> Glance? {

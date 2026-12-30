@@ -44,6 +44,31 @@ struct SectionTitle: View {
     }
 }
 
+/// 分组标题：图标、矿物色点和一行说明。
+struct ListHeader: View {
+    @Environment(AppModel.self) private var model
+    let group: ListGroup
+
+    var body: some View {
+        let tone = Palette.tone(group.list?.tone ?? .ink)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 7) {
+                Circle().fill(tone).frame(width: 6, height: 6)
+                Image(systemName: (group.list?.icon ?? .folder).symbol).font(.footnote).foregroundStyle(tone)
+                Text(Labels.list(group.slug, in: model.lists)).font(.footnote.weight(.semibold)).foregroundStyle(Palette.ink2)
+                Text("\(group.items.count)").font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
+                Spacer(minLength: 0)
+            }
+            if let note = group.list?.description, !note.isEmpty {
+                Text(note).font(.caption).foregroundStyle(Palette.muted).lineLimit(1)
+            }
+        }
+        .textCase(nil)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
 /// 玻璃分段选择，用于模式、去处和筛选。
 struct GlassPills<Value: Hashable & Sendable>: View {
     let options: [Value]

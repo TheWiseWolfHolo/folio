@@ -3,9 +3,16 @@ import SwiftUI
 struct TodayView: View {
     @Environment(AppModel.self) private var model
     @State private var showsDone = false
+    @State private var isQuickOnly = false
+    @AppStorage("todayIsGrouped") private var isGrouped = false
 
     private var open: [FolioItem] { TodayPlan.open(model.items) }
     private var evening: [FolioItem] { TodayPlan.evening(model.items) }
+
+    /// 上锁时把私密条目筛出来，等于透露了它的用时和精力，所以不参与。
+    private func filtered(_ items: [FolioItem]) -> [FolioItem] {
+        isQuickOnly ? items.filter { !model.isMasked($0) && TodayPlan.isQuick($0) } : items
+    }
 
     var body: some View {
         List {
@@ -18,6 +25,7 @@ struct TodayView: View {
             .paperRow(bottom: 12)
             .listRowSeparator(.hidden)
             SyncNotice().paperRow().listRowSeparator(.hidden)
+            CarryoverStrip().paperRow().listRowSeparator(.hidden)
             NudgeStrip(openCount: open.count).paperRow().listRowSeparator(.hidden)
             content
         }
@@ -38,10 +46,19 @@ struct TodayView: View {
         } else {
             switch model.mode {
             case .standard:
-                rows(open)
-                if open.isEmpty { empty }
-                if !evening.isEmpty {
-                    Section { rows(evening) } header: { SectionTitle(text: "今晚", count: evening.count) }
+                let shown = filtered(open), later = filtered(evening)
+                if !open.isEmpty || !evening.isEmpty {
+                    ArrangeBar(isGrouped: $isGrouped, isQuickOnly: $isQuickOnly).paperRow().listRowSeparator(.hidden)
+                }
+                if isGrouped { grouped(shown) } else { rows(shown) }
+                if open.isEmpty {
+                    empty
+                } else if shown.isEmpty {
+                    Text("当前没有 15 分钟以内或低精力的今日待办").font(.subheadline).foregroundStyle(Palette.muted)
+                        .paperRow(top: 14, bottom: 14).listRowSeparator(.hidden)
+                }
+                if !later.isEmpty {
+                    Section { rows(later) } header: { SectionTitle(text: "今晚", count: later.count) }
                 }
                 done
             case .floor:
@@ -63,9 +80,15 @@ struct TodayView: View {
         }
     }
 
-    private func rows(_ items: [FolioItem]) -> some View {
+    private func rows(_ items: [FolioItem], showsList: Bool = true) -> some View {
         ForEach(items) { item in
-            ItemRow(item: item).paperRow().listRowSeparatorTint(Palette.line)
+            ItemRow(item: item, showsList: showsList).paperRow().listRowSeparatorTint(Palette.line)
+        }
+    }
+
+    private func grouped(_ items: [FolioItem]) -> some View {
+        ForEach(TodayPlan.groups(items, in: model.lists)) { group in
+            Section { rows(group.items, showsList: false) } header: { ListHeader(group: group) }
         }
     }
 
@@ -182,6 +205,98 @@ private struct CapacityLine: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("今日安排了 \(planned) 件，上限 \(limit) 件")
+    }
+}
+
+/// 排列方式和快速筛选。只是两组文字开关，不抢列表的注意力。
+private struct ArrangeBar: View {
+    @Binding var isGrouped: Bool
+    @Binding var isQuickOnly: Bool
+
+    var body: some View {
+        HStack(spacing: 18) {
+            option("按序", isOn: !isGrouped) { isGrouped = false }
+            option("分组", isOn: isGrouped) { isGrouped = true }
+            Spacer(minLength: 0)
+            option("≤15 分", isOn: isQuickOnly) { isQuickOnly.toggle() }
+                .accessibilityLabel("只看 15 分钟以内或低精力的")
+        }
+    }
+
+    private func option(_ label: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.tap()
+            withAnimation(.snappy(duration: 0.25), action)
+        } label: {
+            Text(label)
+                .font(.footnote.weight(isOn ? .semibold : .regular))
+                .foregroundStyle(isOn ? Palette.ink : Palette.muted)
+                .padding(.bottom, 3)
+                .overlay(alignment: .bottom) { if isOn { Palette.signal.frame(height: 1.5) } }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+}
+
+/// 昨天没做完的，早上花几秒定个去处。平时只占一行。
+private struct CarryoverStrip: View {
+    @Environment(AppModel.self) private var model
+    @State private var isExpanded = false
+
+    var body: some View {
+        if let brief = model.snapshot?.resurface, brief.carryoverTotal > 0 {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 14) {
+                    Button { withAnimation(.snappy) { isExpanded.toggle() } } label: {
+                        HStack(spacing: 6) {
+                            Text("昨天留下 \(brief.carryoverTotal) 件").foregroundStyle(Palette.ink2)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Palette.muted)
+                                .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityValue(isExpanded ? "已展开" : "已收起")
+                    Spacer(minLength: 0)
+                    choice("全留今日") { await model.carryOver(.keepToday) }
+                    choice("放进近期") { await model.carryOver(.deferSoon) }
+                }
+                if isExpanded {
+                    ForEach(brief.morningCarryover) { item in row(model.item(item.id) ?? item) }
+                    if brief.carryoverTotal > brief.morningCarryover.count {
+                        Text("还有 \(brief.carryoverTotal - brief.morningCarryover.count) 件没列出来，上面两个按钮会一起处理")
+                            .font(.caption).foregroundStyle(Palette.muted).padding(.vertical, 8)
+                    }
+                }
+            }
+            .font(.footnote)
+            .buttonStyle(.plain)
+            .disabled(model.busy.contains("carryover"))
+            .overlay(alignment: .top) { Palette.line.frame(height: 1) }
+            .overlay(alignment: .bottom) { Palette.line.frame(height: 1) }
+        }
+    }
+
+    private func row(_ item: FolioItem) -> some View {
+        HStack(spacing: 14) {
+            Text(model.title(of: item)).font(.subheadline).foregroundStyle(Palette.ink).lineLimit(2)
+            Spacer(minLength: 0)
+            choice("留今日") { await model.carryOver(.keepToday, ids: [item.id]) }
+            choice("近期") { await model.carryOver(.deferSoon, ids: [item.id]) }
+            choice("以后") { await model.carryOver(.deferSomeday, ids: [item.id]) }
+        }
+        .overlay(alignment: .top) { Palette.line.frame(height: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(model.title(of: item))
+    }
+
+    private func choice(_ label: String, _ work: @escaping () async -> Void) -> some View {
+        Button { Task { await work() } } label: {
+            Text(label).foregroundStyle(Palette.signalText).frame(minHeight: 44).contentShape(Rectangle())
+        }
     }
 }
 

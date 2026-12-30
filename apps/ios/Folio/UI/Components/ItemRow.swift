@@ -5,6 +5,7 @@ struct ItemRow: View {
     @Environment(BiometricGate.self) private var gate
     let item: FolioItem
     var showsHorizon = false
+    var showsList = true
 
     private var isDone: Bool { item.status.isClosed }
     private var isMasked: Bool { model.isMasked(item) }
@@ -67,6 +68,11 @@ struct ItemRow: View {
             if !isDone {
                 Button { model.startFocus(item) } label: { Label("开始专注", systemImage: "timer") }
                 Menu {
+                    ForEach(ReminderPreset.allCases, id: \.self) { preset in
+                        Button(preset.label) { Task { await model.snooze(item, preset) } }
+                    }
+                } label: { Label("提醒我", systemImage: "bell") }
+                Menu {
                     ForEach(Horizon.allCases.filter { $0 != item.horizon }, id: \.self) { horizon in
                         Button { Task { await model.move(item, to: horizon) } } label: { Label(horizon.label, systemImage: horizon.symbol) }
                     }
@@ -78,16 +84,25 @@ struct ItemRow: View {
     @ViewBuilder
     private var meta: some View {
         let steps = item.visibleSteps
-        let list = item.listSlug == "inbox" || item.isPrivate ? nil : Labels.list(item.listSlug, in: model.lists)
-        HStack(spacing: 10) {
+        let bucket = model.lists.first { $0.slug == item.listSlug }
+        let list = !showsList || item.listSlug == "inbox" || item.isPrivate ? nil : Labels.list(item.listSlug, in: model.lists)
+        let files = model.attachments(itemId: item.id, captureId: item.sourceCaptureId).count
+        FlowLayout(spacing: 8) {
             if item.isPrivate { Chip(text: "私密", symbol: "lock", color: Palette.sage) }
             if showsHorizon, !isDone { Chip(text: item.horizon.label, symbol: item.horizon.symbol) }
             if !isMasked {
                 if item.status == .active { Chip(text: "进行中", color: Palette.signalText) }
                 if let deadline = item.hardDeadlineAt { Chip(text: Labels.deadline(deadline), color: Palette.ink2) }
+                if !isDone, let reminder = item.remindAt, let date = WireDate.parse(reminder), date > Date() {
+                    Chip(text: ReminderAssurance.moment(date), symbol: "bell")
+                }
+                if let rule = RecurrenceRule(item.recurrenceRule) {
+                    Chip(text: rule.compactLabel, symbol: "repeat").accessibilityLabel("重复：" + rule.label)
+                }
                 if let minutes = item.effortMin { Chip(text: "\(minutes) 分") }
                 if !steps.isEmpty { Chip(text: "\(steps.filter(\.isDone).count)/\(steps.count)", symbol: "checklist") }
-                if let list { Chip(text: list) }
+                if files > 0 { Chip(text: "\(files)", symbol: "paperclip").accessibilityLabel("\(files) 个附件") }
+                if let list { Chip(text: list, symbol: bucket?.icon.symbol, color: Palette.tone(bucket?.tone ?? .ink)) }
             }
         }
     }

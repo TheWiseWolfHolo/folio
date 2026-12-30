@@ -20,12 +20,16 @@ struct QueuedCapture: Codable, Equatable, Identifiable, Sendable {
     var rejection: String?
     /// 记下时连接的工作区，入队时写上。为空表示当时还没配对。
     var workspace: String?
+    /// 有附件等着跟它一起上传。1.0 留下的记录没有这一项。
+    var hasAttachments: Bool?
 
     var id: String { idempotencyKey }
 
     init(rawText: String, kind: CaptureKind = .text, sourceChannel: String, sourceContext: String? = nil,
          sourceUri: String? = nil, isPrivate: Bool = false, target: Horizon? = nil, hints: CaptureHints? = nil,
-         capturedAt: Date = Date(), idempotencyKey: String = "ios-" + UUID().uuidString.lowercased()) {
+         capturedAt: Date = Date(), idempotencyKey: String = "ios-" + UUID().uuidString.lowercased(),
+         hasAttachments: Bool = false) {
+        self.hasAttachments = hasAttachments ? true : nil
         self.idempotencyKey = idempotencyKey
         self.rawText = rawText
         self.kind = kind
@@ -135,6 +139,14 @@ struct CaptureOutbox: Sendable {
         var stoppedBy: FolioAPIError?
     }
 
+    /// 原文送达后得到的编号。附件要靠它才知道挂到哪条记录上。
+    struct Binding: Codable, Equatable, Identifiable, Sendable {
+        let id: String
+        let captureId: String
+        let workspace: String
+    }
+
+    private let bindings: RecordFolder<Binding>
     private let pendingFolder: URL
     private let rejectedFolder: URL
     private let damagedFolder: URL
@@ -143,6 +155,7 @@ struct CaptureOutbox: Sendable {
     static let shared = CaptureOutbox(directory: FolioGroup.directory.appending(path: "Outbox", directoryHint: .isDirectory))
 
     init(directory: URL, leaseLifetime: TimeInterval = 90) {
+        bindings = RecordFolder(folder: directory.appending(path: "Bindings", directoryHint: .isDirectory))
         pendingFolder = directory.appending(path: "Pending", directoryHint: .isDirectory)
         rejectedFolder = directory.appending(path: "Rejected", directoryHint: .isDirectory)
         damagedFolder = directory.appending(path: "Damaged", directoryHint: .isDirectory)
@@ -173,6 +186,16 @@ struct CaptureOutbox: Sendable {
     /// 内容损坏、解不开的文件数。文件原样留在 Damaged 目录。
     var damagedCount: Int { files(in: damagedFolder).count }
 
+    func binding(for key: String) -> Binding? { bindings.load(key) }
+    func forgetBinding(_ key: String) { bindings.remove(key) }
+
+    /// 这个幂等键还有没有下落：在排队、被拒，或者已经送达并留了编号。
+    func isTracking(_ key: String) -> Bool {
+        binding(for: key) != nil || [pendingFolder, rejectedFolder].contains { folder in
+            (try? location(key, in: folder)).map { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) } == true
+        }
+    }
+
     func retryRejected(_ key: String) throws {
         guard var capture = read(rejectedFolder).first(where: { $0.idempotencyKey == key }) else { return }
         capture.rejection = nil
@@ -198,7 +221,7 @@ struct CaptureOutbox: Sendable {
             // 领到租约后重新读一遍，别的进程可能刚发完，或者已经走完了第一步。
             guard let capture = load(key) else { continue }
             do {
-                report.delivered[key] = try await send(capture, using: sender, owner: owner)
+                report.delivered[key] = try await send(capture, using: sender, owner: owner, workspace: workspace)
             } catch let error as FolioAPIError where error.isPermanentRejection {
                 guard reject(capture, reason: error.message) else {
                     report.stoppedBy = .offline
@@ -217,7 +240,8 @@ struct CaptureOutbox: Sendable {
 
     private struct LeaseLost: Error {}
 
-    private func send(_ queued: QueuedCapture, using sender: some CaptureSending, owner: String) async throws -> Delivery {
+    private func send(_ queued: QueuedCapture, using sender: some CaptureSending, owner: String,
+                      workspace: String) async throws -> Delivery {
         var capture = queued
         var delivery = Delivery()
         var isSettled = false
@@ -225,6 +249,11 @@ struct CaptureOutbox: Sendable {
             let saved = try await sender.deliver(capture)
             delivery.receiptNo = saved.receiptNo
             capture.captureId = saved.id
+            if capture.hasAttachments == true {
+                // 编号记不下来就当没发成，原文留在队列里。幂等键没变，重发不会多出一条。
+                do { try bindings.save(Binding(id: capture.idempotencyKey, captureId: saved.id, workspace: workspace)) }
+                catch { throw FolioAPIError.offline }
+            }
             isSettled = saved.triageState != .raw
             if capture.target != nil, !isSettled {
                 // 第一步可能拖过了租约。续不上，或者文件已经被接手的进程处理掉，就到此为止。
@@ -356,27 +385,78 @@ struct LeaseFolder: Sendable {
 
 /// 同一进程里的补传排队执行，避免两轮同时发送同一条。
 actor OutboxCourier {
+    private struct Trip: Sendable {
+        let cancel: @Sendable () -> Void
+        let finished: @Sendable () async -> Void
+    }
+
     static let shared = OutboxCourier()
-    private var last: Task<CaptureOutbox.Report, Never>?
-    private var running: [UUID: Task<CaptureOutbox.Report, Never>] = [:]
+    /// 附件传得慢，另排一队，不挡文字记录和提醒动作。
+    static let attachments = OutboxCourier()
+
+    private var last: Trip?
+    private var running: [UUID: Trip] = [:]
 
     func flush(_ outbox: CaptureOutbox = .shared, using sender: some CaptureSending, workspace: String) async -> CaptureOutbox.Report {
+        await run { await outbox.flush(using: sender, workspace: workspace) }
+    }
+
+    func run<Report: Sendable>(_ work: @escaping @Sendable () async -> Report) async -> Report {
         let previous = last
-        let task = Task { () -> CaptureOutbox.Report in
-            _ = await previous?.value
-            return await outbox.flush(using: sender, workspace: workspace)
+        let task = Task { () -> Report in
+            await previous?.finished()
+            return await work()
         }
-        let id = UUID()
-        last = task
-        running[id] = task
+        let id = UUID(), trip = Trip(cancel: { task.cancel() }, finished: { _ = await task.value })
+        last = trip
+        running[id] = trip
         defer { running[id] = nil }
         return await task.value
     }
 
     /// 换工作区时停掉还在发的，没发完的留在磁盘上。
     func stop() async {
-        let tasks = Array(running.values)
-        tasks.forEach { $0.cancel() }
-        for task in tasks { _ = await task.value }
+        let trips = Array(running.values)
+        trips.forEach { $0.cancel() }
+        for trip in trips { await trip.finished() }
+    }
+}
+
+/// 一条记录一个 JSON 文件的目录。解不开的移到旁边的 Damaged，不删。
+struct RecordFolder<Record: Codable & Identifiable & Sendable>: Sendable where Record.ID == String {
+    let folder: URL
+
+    func save(_ record: Record) throws {
+        try JSONEncoder().encode(record).write(to: location(record.id), options: FolioGroup.protection)
+    }
+
+    func load(_ id: String) -> Record? {
+        guard let file = try? location(id), let data = try? Data(contentsOf: file) else { return nil }
+        return try? JSONDecoder().decode(Record.self, from: data)
+    }
+
+    func remove(_ id: String) {
+        guard let file = try? location(id) else { return }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    func all() -> [Record] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.pathExtension == "json" }.compactMap { file -> Record? in
+            // 读不到多半是设备还没解锁过，文件留在原处，下次再读。
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            if let record = try? JSONDecoder().decode(Record.self, from: data) { return record }
+            let damaged = folder.deletingLastPathComponent().appending(path: "Damaged", directoryHint: .isDirectory)
+            try? FileManager.default.createDirectory(at: damaged, withIntermediateDirectories: true)
+            let name = "\(file.deletingPathExtension().lastPathComponent)-\(UUID().uuidString.prefix(8)).json"
+            try? FileManager.default.moveItem(at: file, to: damaged.appending(path: name, directoryHint: .notDirectory))
+            return nil
+        }
+    }
+
+    private func location(_ id: String) throws -> URL {
+        guard DeepLink.isIdentifier(id) else { throw CocoaError(.fileWriteInvalidFileName) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appending(path: id + ".json", directoryHint: .notDirectory)
     }
 }

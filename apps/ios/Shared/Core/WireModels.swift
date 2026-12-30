@@ -84,11 +84,110 @@ enum WriteMode: String, Codable, Hashable, Sendable {
     init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: WriteMode.readOnly) }
 }
 
+enum ListTone: String, Codable, CaseIterable, Hashable, Sendable {
+    case ink, vermilion, sage, amber, cobalt, plum
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: ListTone.ink) }
+}
+
+enum ListKind: String, Codable, CaseIterable, Hashable, Sendable {
+    case system, area, project, collection
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: ListKind.area) }
+}
+
+/// 与 `LIST_ICONS` 同名同序。原生图标见 ListStyle.swift。
+enum ListIcon: String, Codable, CaseIterable, Hashable, Sendable {
+    case inbox, compass, rocket, sparkles, wrench
+    case bookOpen = "book-open"
+    case lightbulb, users, heart, lock, folder, layers, code, terminal, flame, bookmark, film, music
+    case shoppingBag = "shopping-bag"
+    case plane, wallet
+    case graduationCap = "graduation-cap"
+    case briefcase, home, star, globe, calendar, cpu
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: ListIcon.folder) }
+}
+
+enum ListAuthor: String, Codable, Hashable, Sendable {
+    case system, human, agent
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: ListAuthor.agent) }
+}
+
 struct ListBucket: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let slug: String
     let name: String
+    let icon: ListIcon
+    let tone: ListTone
+    let kind: ListKind
+    let description: String
+    let isStarter: Bool
+    let pinned: Bool
     let aiHidden: Bool
+    let archivedAt: String?
+    let authoredBy: ListAuthor
+    let sortRank: String
+    let itemCount: Int?
+    let createdAt: String?
+    let updatedAt: String?
+
+    /// 1.0 存在手机里的快照只有前四项，升级后要照样读得出来。
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        id = try box.decode(String.self, forKey: .id)
+        slug = try box.decode(String.self, forKey: .slug)
+        name = try box.decode(String.self, forKey: .name)
+        aiHidden = try box.decode(Bool.self, forKey: .aiHidden)
+        icon = try box.decodeIfPresent(ListIcon.self, forKey: .icon) ?? .folder
+        tone = try box.decodeIfPresent(ListTone.self, forKey: .tone) ?? .ink
+        kind = try box.decodeIfPresent(ListKind.self, forKey: .kind) ?? .area
+        description = try box.decodeIfPresent(String.self, forKey: .description) ?? ""
+        isStarter = try box.decodeIfPresent(Bool.self, forKey: .isStarter) ?? false
+        pinned = try box.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        archivedAt = try box.decodeIfPresent(String.self, forKey: .archivedAt)
+        authoredBy = try box.decodeIfPresent(ListAuthor.self, forKey: .authoredBy) ?? .system
+        sortRank = try box.decodeIfPresent(String.self, forKey: .sortRank) ?? ""
+        itemCount = try box.decodeIfPresent(Int.self, forKey: .itemCount)
+        createdAt = try box.decodeIfPresent(String.self, forKey: .createdAt)
+        updatedAt = try box.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+
+    var isArchived: Bool { archivedAt != nil }
+    /// 收件箱和私密是固定分组，不能隐藏，也不能归并到别处。
+    var isAnchor: Bool { slug == "inbox" || slug == "private" || kind == .system }
+}
+
+enum AttachmentKind: String, Codable, Hashable, Sendable {
+    case image, audio, file
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: AttachmentKind.file) }
+}
+
+struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
+    let id: String
+    let captureId: String?
+    let itemId: String?
+    private(set) var filename: String
+    let mimeType: String
+    let kind: AttachmentKind
+    let sizeBytes: Int
+    let sha256: String
+    let storageKey: String
+    let visibility: Visibility
+    let encrypted: Bool
+    let durationMs: Int?
+    private(set) var transcript: String?
+    let actorId: String
+    let createdAt: String
+
+    static let concealedName = "私密附件"
+
+    var isPrivate: Bool { visibility == .restricted }
+
+    /// 去掉文件名和转写，只留编号、类型和大小。
+    var concealed: AttachmentRecord {
+        var copy = self
+        copy.filename = Self.concealedName
+        copy.transcript = nil
+        return copy
+    }
 }
 
 struct RawCapture: Codable, Hashable, Identifiable, Sendable {
@@ -155,6 +254,10 @@ struct FolioItem: Codable, Hashable, Identifiable, Sendable {
     var listSlug: String
     var hardDeadlineAt: String?
     var remindAt: String?
+    var remindOrigin: Authorship?
+    var recurrenceRule: String?
+    var recurrenceSeriesId: String?
+    var recurrenceSeq: Int?
     var snoozedUntil: String?
     var waitingOn: String?
     var energyLevel: EnergyLevel?
@@ -276,32 +379,43 @@ struct WorkspaceSettings: Codable, Hashable, Sendable {
     var staleDaysThreshold: Int
     var encryptionEnabled: Bool
     var r2ArchiveConfigured: Bool
+    /// 1.0 的缓存里没有这一项，取不到时按手机所在时区算。
+    var timezone: String?
+
+    var zone: TimeZone { timezone.flatMap { TimeZone(identifier: $0) } ?? .current }
 }
 
 struct ResurfaceBrief: Codable, Hashable, Sendable {
-    let morningCarryover: [FolioItem]
+    /// 服务端最多给十条预览，总数看 `carryoverTotal`。
+    var morningCarryover: [FolioItem]
+    var morningCarryoverCount: Int?
     let staleNudges: [FolioItem]
     let forgottenGems: [FolioItem]
     let unprocessedCapturesCount: Int
     let pendingProposalsCount: Int
     let todayCount: Int
     let todayCapacityLimit: Int
+
+    var carryoverTotal: Int { max(morningCarryoverCount ?? 0, morningCarryover.count) }
 }
 
 struct WorkspaceSnapshot: Codable, Hashable, Sendable {
     let serverTime: String
     let rev: Int
     var settings: WorkspaceSettings
-    let lists: [ListBucket]
+    /// 含已经隐藏的分组，选分组时要自己排除。
+    var lists: [ListBucket]
     let knownTags: [String]
     let rawCaptures: [RawCapture]
     let todayItems: [FolioItem]
     let eveningItems: [FolioItem]
     var pendingProposals: [ChangeProposal]
-    let resurface: ResurfaceBrief
+    var resurface: ResurfaceBrief
     var allItems: [FolioItem]
     var allCaptures: [RawCapture]
     let runs: [AgentRunSummary]
+    /// 最近 200 个附件。
+    var attachments: [AttachmentRecord]?
 
     /// `allItems` 在服务端按排序取前 200 条且包含已关闭条目，新条目可能被截掉。
     /// 今日和今晚另有单独的数组，合并后以 id 去重。
@@ -314,6 +428,19 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
         var seen = Set<String>()
         return (allCaptures + rawCaptures).filter { seen.insert($0.id).inserted }
     }
+
+    /// 私密附件只留编号和类型。写进磁盘的缓存一律用这份，上锁后内存里也换成这份。
+    /// 附件自己、所在条目、来源记录，有一处私密就算。
+    func concealingAttachments() -> WorkspaceSnapshot {
+        guard let attachments else { return self }
+        let parents = Set(mergedItems().filter(\.isPrivate).map(\.id) + mergedCaptures().filter(\.isPrivate).map(\.id))
+        var copy = self
+        copy.attachments = attachments.map { record in
+            let isPrivate = record.isPrivate || [record.itemId, record.captureId].contains { $0.map(parents.contains) == true }
+            return isPrivate ? record.concealed : record
+        }
+        return copy
+    }
 }
 
 struct RealtimeSyncPayload: Codable, Hashable, Sendable {
@@ -324,4 +451,45 @@ struct RealtimeSyncPayload: Codable, Hashable, Sendable {
     let entityType: String
     let entityId: String
     let ts: String
+}
+
+struct UpcomingReminderItem: Codable, Hashable, Identifiable, Sendable {
+    struct Delivery: Codable, Hashable, Sendable {
+        let iosScheduled: Bool
+        let telegramState: String?
+        let telegramError: String?
+    }
+
+    let id: String
+    let title: String
+    let visibility: Visibility
+    let remindAt: String
+    let remindOrigin: Authorship?
+    let recurrenceRule: String?
+    let listSlug: String
+    let etag: String
+    let deliverySummary: Delivery
+
+    var isPrivate: Bool { visibility == .restricted }
+}
+
+struct UpcomingReminders: Codable, Hashable, Sendable {
+    let count: Int
+    let items: [UpcomingReminderItem]
+}
+
+struct PushStatusResponse: Codable, Hashable, Sendable {
+    struct Delivery: Codable, Hashable, Sendable {
+        let channel: String
+        let state: String
+        let attempts: Int
+        let remindAt: String
+        let updatedAt: String
+        let lastError: String?
+    }
+
+    let telegramConfigured: Bool
+    let telegramChatBound: Bool
+    let webhookConfigured: Bool
+    let recentDeliveries: [Delivery]
 }

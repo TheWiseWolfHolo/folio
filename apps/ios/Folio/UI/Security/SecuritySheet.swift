@@ -9,6 +9,7 @@ struct SecuritySheet: View {
     @State private var tokenProblem: String?
     @State private var backupProblem: String?
     @State private var revokeTarget: CapabilityTokenRecord?
+    @State private var editTarget: CapabilityTokenRecord?
     @State private var isBackingUp = false
     @State private var isUnpairing = false
     @State private var unpairProblem: String?
@@ -21,6 +22,7 @@ struct SecuritySheet: View {
                     agentSection
                     capacitySection
                     privacySection
+                    PushSection()
                     tokenSection
                     backupSection
                     UpdateSection()
@@ -38,6 +40,9 @@ struct SecuritySheet: View {
         }
         .task { await loadTokens() }
         .task { await loadBackups() }
+        .sheet(item: $editTarget) { token in
+            TokenEditor(token: token) { await loadTokens() }.folioOverlays()
+        }
         .confirmationDialog("停用「\(revokeTarget?.name ?? "")」？",
                             isPresented: Binding(get: { revokeTarget != nil }, set: { if !$0 { revokeTarget = nil } }),
                             titleVisibility: .visible, presenting: revokeTarget) { token in
@@ -51,7 +56,7 @@ struct SecuritySheet: View {
             Button("只清除这台手机", role: .destructive) { Task { await unpair(revoking: false) } }
             Button("取消", role: .cancel) {}
         } message: {
-            Text(model.pendingCaptures.isEmpty ? "工作区里的内容不受影响。" : "还有 \(model.pendingCaptures.count) 条记录没上传，会留在手机里，重新连回这个工作区后补传。")
+            Text(waiting == "没有" ? "工作区里的内容不受影响。" : "还有 \(waiting)没上传，会留在手机里，重新连回这个工作区后补传。")
         }
         .alert("没有解除成功", isPresented: $unpairProblem.isPresent) {
             Button("知道了", role: .cancel) {}
@@ -70,8 +75,9 @@ struct SecuritySheet: View {
                 }
             }
             if let synced = model.syncedAt { LabeledContent("上次同步", value: Labels.moment(synced)) }
-            LabeledContent("等待上传", value: model.pendingCaptures.isEmpty ? "没有" : "\(model.pendingCaptures.count) 条")
+            LabeledContent("等待上传", value: waiting)
             if !model.rejectedCaptures.isEmpty { LabeledContent("未送达", value: "\(model.rejectedCaptures.count) 条") }
+            if !model.rejectedAttachments.isEmpty { LabeledContent("没传上去的附件", value: "\(model.rejectedAttachments.count) 个") }
             ForEach(model.foreignCaptures.sorted { $0.key < $1.key }, id: \.key) { workspace, count in
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(count) 条属于另一个工作区").foregroundStyle(Palette.ink)
@@ -81,12 +87,18 @@ struct SecuritySheet: View {
             if model.damagedCaptures > 0 {
                 Text("\(model.damagedCaptures) 个记录文件损坏，解不开。文件还留在手机里，没有删。").font(.footnote).foregroundStyle(Palette.signalText)
             }
-            if !model.pendingCaptures.isEmpty { Button("现在上传") { Task { await model.flush() } } }
+            if waiting != "没有" { Button("现在上传") { Task { await model.flush() } } }
             if !FolioGroup.isShared {
                 Text("安装包没带共享容器权限，分享和小组件暂时读不到工作区。重新签名时要保留 App Group。")
                     .font(.footnote).foregroundStyle(Palette.signalText)
             }
         }
+    }
+
+    private var waiting: String {
+        let parts = [model.pendingCaptures.isEmpty ? nil : "\(model.pendingCaptures.count) 条记录",
+                     model.pendingAttachments.isEmpty ? nil : "\(model.pendingAttachments.count) 个附件"].compactMap { $0 }
+        return parts.isEmpty ? "没有" : parts.joined(separator: "，")
     }
 
     private var connection: String {
@@ -154,11 +166,16 @@ struct SecuritySheet: View {
             ForEach(activeTokens) { token in
                 let isMine = token.keyId == model.credential?.keyId
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(token.name).foregroundStyle(Palette.ink)
-                        Text(tokenDetail(token)).font(.caption).foregroundStyle(Palette.muted)
+                    Button { editTarget = token } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(token.name).foregroundStyle(Palette.ink)
+                            Text(tokenDetail(token)).font(.caption).foregroundStyle(Palette.muted)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    Spacer(minLength: 8)
+                    .buttonStyle(.plain)
+                    .accessibilityHint("编辑名称、权限、上限和有效期")
                     if isMine {
                         Text("这台手机").font(.caption).foregroundStyle(Palette.sage)
                     } else {
@@ -170,11 +187,12 @@ struct SecuritySheet: View {
                     }
                 }
             }
-        } header: { Text("有效令牌") }
+        } header: { Text("有效令牌") } footer: { Text("点一枚令牌可以原地改名、改权限和上限，密钥不变。") }
     }
 
     private func tokenDetail(_ token: CapabilityTokenRecord) -> String {
         var parts = [token.kind.label, token.writeMode.label]
+        parts.append("今日 \(token.writesToday)/\(token.dailyWriteLimit)")
         parts.append(token.lastUsedAt.map { Labels.relative($0) + "用过" } ?? "还没用过")
         if let expiry = WireDate.parse(token.expiresAt) {
             parts.append(expiry.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN"))) + " 到期")

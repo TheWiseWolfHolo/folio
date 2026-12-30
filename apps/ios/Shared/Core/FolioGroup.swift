@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// App 与扩展共用的文件目录。
@@ -27,5 +28,10 @@ enum FolioGroup {
         values.isExcludedFromBackup = true
         var target = folder
         try target.setResourceValues(values)
+    }
+
+    /// 工作区地址的指纹。文件名、通知编号这类要区分工作区、又不该写出地址的地方用它。
+    static func fingerprint(_ workspace: String) -> String {
+        SHA256.hash(data: Data(workspace.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 }

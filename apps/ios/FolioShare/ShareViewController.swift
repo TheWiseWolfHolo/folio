@@ -3,6 +3,9 @@ import UIKit
 import UniformTypeIdentifiers
 
 final class ShareViewController: UIViewController {
+    /// 扩展最多用 120 MB 内存。压缩后的静态图每张不到 1 MB，主要拦成堆的大动图。
+    private static let imageBudget = 40 * 1024 * 1024
+
     override func viewDidLoad() {
         super.viewDidLoad()
         let host = UIHostingController(rootView: ShareView(load: { [weak self] in
@@ -25,7 +28,16 @@ final class ShareViewController: UIViewController {
         for item in inputs.compactMap({ $0 as? NSExtensionItem }) {
             if content.title == nil { content.title = item.attributedTitle?.string ?? item.attributedContentText?.string }
             for provider in item.attachments ?? [] {
-                if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                // 截图和相册给的是图片，有些 App 同时附带文件网址，图片要排在前面判断。
+                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                    content.imageCount += 1
+                    guard content.images.count < AttachmentDraft.maxCount else { continue }
+                    let fallback = "图片 \(content.imageCount)"
+                    let used = content.images.reduce(0) { $0 + $1.data.count }
+                    if let image = await loadImage(provider, fallback: fallback), used + image.data.count <= imageBudget {
+                        content.images.append(image)
+                    }
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                     if content.url == nil, let url = await loadURL(provider), url.scheme == "https" || url.scheme == "http" {
                         content.url = url.absoluteString
                     }
@@ -43,6 +55,38 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    /// 一次只处理一张，压缩完就放掉原图，不超过扩展的内存上限。
+    private nonisolated static func loadImage(_ provider: NSItemProvider, fallback: String) async -> AttachmentDraft? {
+        let name = provider.suggestedName ?? fallback
+        let fromFile: AttachmentDraft? = await withCheckedContinuation { continuation in
+            _ = provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { file, _ in
+                // 临时文件在回调结束后就没了，要在这里缩完。直接从文件缩，原图不进内存。
+                continuation.resume(returning: autoreleasepool { file.flatMap { AttachmentDraft.image(file: $0, name: name) } })
+            }
+        }
+        if let fromFile { return fromFile }
+        // 系统截图编辑界面只给内存里的图片，没有文件。
+        return await withCheckedContinuation { continuation in
+            guard provider.canLoadObject(ofClass: UIImage.self) else { return continuation.resume(returning: nil) }
+            _ = provider.loadObject(ofClass: UIImage.self) { image, _ in
+                continuation.resume(returning: autoreleasepool {
+                    (image as? UIImage).flatMap(Self.shrunk).flatMap { AttachmentDraft.image($0, name: name) }
+                })
+            }
+        }
+    }
+
+    /// 先画成小图再编码，不给原尺寸的图另编一份。
+    private nonisolated static func shrunk(_ image: UIImage) -> Data? {
+        let width = image.size.width * image.scale, height = image.size.height * image.scale
+        guard width >= 1, height >= 1 else { return nil }
+        let ratio = min(1, CGFloat(ImageShrinker.longestSide) / max(width, height))
+        let size = CGSize(width: max(1, (width * ratio).rounded()), height: max(1, (height * ratio).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+    }
+
     private nonisolated static func loadText(_ provider: NSItemProvider) async -> String? {
         await withCheckedContinuation { continuation in
             _ = provider.loadObject(ofClass: String.self) { text, _ in continuation.resume(returning: text) }
@@ -54,6 +98,9 @@ struct SharedContent: Sendable {
     var title: String?
     var url: String?
     var text: String?
+    var images: [AttachmentDraft] = []
+    /// 分享过来的图片总数，和 `images` 的差就是没读出来的。
+    var imageCount = 0
 
     var body: String {
         var parts: [String] = []
@@ -67,5 +114,13 @@ struct SharedContent: Sendable {
         return parts.joined(separator: "\n")
     }
 
-    var kind: CaptureKind { text == nil ? (url == nil ? .text : .link) : (url == nil ? .text : .clip) }
+    /// 只有图片没有文字时，原文写这句。
+    var imageCaption: String { images.count == 1 ? "分享的图片：\(images[0].filename)" : "分享的 \(images.count) 张图片" }
+
+    var kind: CaptureKind {
+        if !images.isEmpty { return .image }
+        return textKind
+    }
+
+    private var textKind: CaptureKind { text == nil ? (url == nil ? .text : .link) : (url == nil ? .text : .clip) }
 }

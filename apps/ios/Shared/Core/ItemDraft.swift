@@ -3,7 +3,7 @@ import Foundation
 /// 发给 `PATCH /api/v1/items/:id` 的字段，只含要改的。
 struct ItemPatch: Equatable, Sendable {
     enum Key: String, Sendable {
-        case title, bodyMd, firstStep, status, horizon, listSlug, hardDeadlineAt
+        case title, bodyMd, firstStep, status, horizon, listSlug, hardDeadlineAt, remindAt, recurrenceRule
         case energyLevel, effortMin, visibility, tags, wontDoReason
     }
 
@@ -36,6 +36,22 @@ protocol ItemEditing: Sendable {
 
 extension FolioAPI: ItemEditing {}
 
+/// 完成周期条目后要告诉本人下一期已经生成，这里记下服务端给的编号。
+actor OccurrenceRecorder: ItemEditing {
+    private let api: FolioAPI
+    private(set) var next: String?
+
+    init(_ api: FolioAPI) { self.api = api }
+
+    func item(_ id: String) async throws -> FolioItem { try await api.item(id) }
+
+    func updateItem(_ id: String, patch: ItemPatch, etag: String) async throws -> FolioItem {
+        let reply = try await api.editItem(id, patch: patch, etag: etag)
+        next = reply.nextOccurrenceItemId
+        return reply.item
+    }
+}
+
 enum ItemEditOutcome: Equatable, Sendable {
     case saved(FolioItem)
     /// 别处已经改过同一处，这里没有写入，带回最新内容。
@@ -58,7 +74,7 @@ extension ItemEditing {
 /// 详情页的编辑稿。服务端内容变了以后做三方合并：没碰过的字段跟随服务端，碰过的字段保留输入。
 struct ItemDraft: Equatable, Sendable {
     enum Field: String, CaseIterable, Sendable {
-        case title, firstStep, bodyMd, horizon, listSlug, energyLevel, effortMin, hardDeadlineAt, tags, visibility
+        case title, firstStep, bodyMd, horizon, listSlug, energyLevel, effortMin, hardDeadlineAt, remindAt, recurrenceRule, tags, visibility
 
         var key: ItemPatch.Key {
             switch self {
@@ -70,6 +86,8 @@ struct ItemDraft: Equatable, Sendable {
             case .energyLevel: .energyLevel
             case .effortMin: .effortMin
             case .hardDeadlineAt: .hardDeadlineAt
+            case .remindAt: .remindAt
+            case .recurrenceRule: .recurrenceRule
             case .tags: .tags
             case .visibility: .visibility
             }
@@ -85,6 +103,8 @@ struct ItemDraft: Equatable, Sendable {
     var energyLevel: EnergyLevel?
     var effortMin: Int?
     var hardDeadlineAt: String?
+    var remindAt: String?
+    var recurrenceRule: String?
     var tags: [String]
     var visibility: Visibility
 
@@ -98,6 +118,8 @@ struct ItemDraft: Equatable, Sendable {
         energyLevel = item.energyLevel
         effortMin = item.effortMin
         hardDeadlineAt = item.hardDeadlineAt
+        remindAt = item.remindAt
+        recurrenceRule = item.recurrenceRule
         tags = item.tags
         visibility = item.visibility
     }
@@ -108,6 +130,11 @@ struct ItemDraft: Equatable, Sendable {
             && firstStep.utf16.count <= 500 && bodyMd.utf16.count <= 100_000
             && (effortMin.map { (1...600).contains($0) } ?? true)
     }
+
+    /// 刚打开私密、服务端还不知道。这时往外发的任何内容都要连同私密一起发。
+    var isTurningPrivate: Bool { !base.isPrivate && visibility == .restricted }
+    /// 新加的内容按哪种存。打开私密马上算，关掉私密要等服务端存下才算。
+    var isPrivate: Bool { base.isPrivate || visibility == .restricted }
 
     var touched: [Field] { Field.allCases.filter { value($0) != ItemDraft(base).value($0) } }
     var isDirty: Bool { !touched.isEmpty }
@@ -149,6 +176,15 @@ struct ItemDraft: Equatable, Sendable {
         self = merged
     }
 
+    /// 只取指定字段的改动，备注失去焦点时单独存它用。其余没存的输入不受影响。
+    /// 刚打开私密时把可见性和清单一并带上，不会让这些内容先以公开的样子存上去。
+    func keeping(only fields: [Field]) -> ItemDraft {
+        let fields = isTurningPrivate ? fields + [.visibility, .listSlug] : fields
+        var draft = ItemDraft(base)
+        for field in touched where fields.contains(field) { draft.copy(field, from: self) }
+        return draft
+    }
+
     /// 放弃指定字段的输入，采用当前服务端版本。
     mutating func acceptTheirs(_ fields: [Field]) {
         let theirs = ItemDraft(base)
@@ -167,6 +203,8 @@ struct ItemDraft: Equatable, Sendable {
         case .energyLevel: return JSONValue(energyLevel?.rawValue)
         case .effortMin: return JSONValue(effortMin)
         case .hardDeadlineAt: return JSONValue(hardDeadlineAt)
+        case .remindAt: return JSONValue(remindAt)
+        case .recurrenceRule: return JSONValue(recurrenceRule)
         case .tags: return .array(tags.map(JSONValue.string))
         case .visibility: return .string(visibility.rawValue)
         }
@@ -182,6 +220,8 @@ struct ItemDraft: Equatable, Sendable {
         case .energyLevel: energyLevel = other.energyLevel
         case .effortMin: effortMin = other.effortMin
         case .hardDeadlineAt: hardDeadlineAt = other.hardDeadlineAt
+        case .remindAt: remindAt = other.remindAt
+        case .recurrenceRule: recurrenceRule = other.recurrenceRule
         case .tags: tags = other.tags
         case .visibility: visibility = other.visibility
         }

@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "3"
     CODE_SIGN_STYLE: Automatic
     TARGETED_DEVICE_FAMILY: "1,2"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -44,7 +44,8 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSSupportsLiveActivities: true
         NSCameraUsageDescription: 扫描 Folio 网页「安全」页里的二维码，与你的工作区配对。
-        NSMicrophoneUsageDescription: 听写时用话筒把你说的话转成文字，记进 Folio。
+        NSMicrophoneUsageDescription: 听写时把你说的话转成文字，录音时把声音存成附件，都只记进你的 Folio。
+        NSPhotoLibraryUsageDescription: 把你选中的照片或截图作为附件存进 Folio。
         NSSpeechRecognitionUsageDescription: 把你说的话转成文字，存进收件箱。
         NSFaceIDUsageDescription: 验证是你本人后，才显示私密条目。
         NSAppTransportSecurity:
@@ -139,6 +140,7 @@ targets:
           NSExtensionAttributes:
             NSExtensionActivationRule:
               NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsImageWithMaxCount: 10
               NSExtensionActivationSupportsWebURLWithMaxCount: 1
               NSExtensionActivationSupportsWebPageWithMaxCount: 1
     entitlements:

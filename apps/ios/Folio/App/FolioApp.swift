@@ -1,6 +1,7 @@
 import AppIntents
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @main
 struct FolioApp: App {
@@ -49,6 +50,14 @@ private enum HomeShortcut: String {
 
 @MainActor
 private final class FolioAppDelegate: NSObject, UIApplicationDelegate {
+    /// 必须在启动完成前接上，不然点通知按钮唤起 App 时会漏掉那一下。
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        ReminderCenter.registerCategories()
+        UNUserNotificationCenter.current().delegate = NotificationResponder.shared
+        return true
+    }
+
     func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let config = UISceneConfiguration(name: nil, sessionRole: session.role)

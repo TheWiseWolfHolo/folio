@@ -45,6 +45,11 @@ enum FolioAPIError: Error, Equatable, Sendable {
         "insufficient_scope": "这枚令牌权限不够",
         "proposal_not_pending": "这条修改建议已经处理过了",
         "already_triaged": "这条已经整理过了",
+        "storage_unavailable": "服务端还没有配置附件存储",
+        "telegram_unconfigured": "服务端还没有配置 Telegram",
+        "telegram_unavailable": "Telegram 没有收下，稍后再试",
+        "invalid_snooze": "提醒时间已过，或者这一条已经关闭",
+        "forbidden_scope": "这类令牌不能拿到所选权限",
         "conflict": "操作冲突，请重试"
     ]
 
@@ -54,6 +59,7 @@ enum FolioAPIError: Error, Equatable, Sendable {
         case .offline: return "连不上服务器，检查一下网络"
         case .unexpectedResponse: return "服务器返回的内容不对，稍后再试"
         case .server(let status, let type, let message):
+            if status == 413 { return "文件太大，单个附件最多 15 MB" }
             if let label = Self.labels[type] { return label }
             if status == 401 { return "登录已失效，请重新配对" }
             if status >= 500 { return "服务端出错，稍后再试" }
@@ -90,6 +96,33 @@ struct TriageResult: Decodable, Sendable {
     let runId: String
     let capture: RawCapture
     let createdItems: [FolioItem]
+}
+
+/// 完成周期条目时，服务端会一并给出下一期的编号。
+struct ItemEditReply: Decodable, Sendable {
+    let item: FolioItem
+    let nextOccurrenceItemId: String?
+}
+
+struct ListMergeReceipt: Decodable, Sendable {
+    let movedCount: Int
+    let archivedSource: Bool
+}
+
+struct CarryoverReceipt: Decodable, Sendable {
+    let count: Int
+    let items: [FolioItem]
+}
+
+enum CarryoverAction: String, Sendable {
+    case keepToday = "keep_today"
+    case deferSoon = "defer_soon"
+    case deferSomeday = "defer_someday"
+}
+
+struct ReminderAck: Codable, Hashable, Sendable {
+    let itemId: String
+    let remindAt: String
 }
 
 struct RollbackResult: Decodable, Sendable {
@@ -164,6 +197,8 @@ struct FolioAPI: Sendable {
 
     /// 单次请求的总时长要短于离线队列的租约。
     static let sharedSession = makeSession(requestTimeout: 20, resourceTimeout: 40)
+    /// 附件最大 15 MB，慢网下要多给些时间，同样短于附件队列的租约。
+    static let transferSession = makeSession(requestTimeout: 60, resourceTimeout: 300)
 
     /// 不存 Cookie，也不落缓存。
     static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
@@ -226,13 +261,18 @@ struct FolioAPI: Sendable {
     private func send<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: JSONValue? = nil,
                                     headers: [String: String] = [:]) async throws -> T {
         let request = try self.request(method, path, query: query, body: body, headers: headers)
+        let (data, status) = try await exchange(request, over: session)
+        return try Self.decode(T.self, status: status, data: data)
+    }
+
+    private func exchange(_ request: URLRequest, over session: URLSession) async throws -> (Data, Int) {
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(for: request, delegate: RedirectRefuser()) }
         catch let error as URLError where error.code == .cancelled { throw CancellationError() }
         catch is CancellationError { throw CancellationError() }
         catch { throw FolioAPIError.offline }
         guard let http = response as? HTTPURLResponse else { throw FolioAPIError.unexpectedResponse(status: 0) }
-        return try Self.decode(T.self, status: http.statusCode, data: data)
+        return (data, http.statusCode)
     }
 
     private static func segment(_ id: String) -> String {
@@ -260,9 +300,11 @@ struct FolioAPI: Sendable {
     }
 
     func updateItem(_ id: String, patch: ItemPatch, etag: String) async throws -> FolioItem {
-        struct Reply: Decodable { let item: FolioItem }
-        let reply: Reply = try await send("PATCH", "/items/" + Self.segment(id), body: patch.body, headers: ["If-Match": etag])
-        return reply.item
+        try await editItem(id, patch: patch, etag: etag).item
+    }
+
+    func editItem(_ id: String, patch: ItemPatch, etag: String) async throws -> ItemEditReply {
+        try await send("PATCH", "/items/" + Self.segment(id), body: patch.body, headers: ["If-Match": etag])
     }
 
     func addStep(to itemId: String, title: String, isStarter: Bool) async throws -> FolioItem {
@@ -320,6 +362,103 @@ struct FolioAPI: Sendable {
         struct Reply: Decodable { let revoked: Bool }
         let reply: Reply = try await send("DELETE", "/tokens/" + Self.segment(id))
         return reply.revoked
+    }
+
+    func updateToken(_ id: String, patch: [String: JSONValue]) async throws -> CapabilityTokenRecord {
+        struct Reply: Decodable { let record: CapabilityTokenRecord }
+        let reply: Reply = try await send("PATCH", "/tokens/" + Self.segment(id), body: .object(patch))
+        return reply.record
+    }
+
+    // MARK: 分组
+
+    func lists(includeArchived: Bool = true) async throws -> [ListBucket] {
+        struct Reply: Decodable { let lists: [ListBucket] }
+        let reply: Reply = try await send("GET", "/lists", query: includeArchived ? [URLQueryItem(name: "includeArchived", value: "1")] : [])
+        return reply.lists
+    }
+
+    func createList(_ draft: ListDraft) async throws -> ListBucket {
+        struct Reply: Decodable { let list: ListBucket }
+        let reply: Reply = try await send("POST", "/lists", body: draft.creation)
+        return reply.list
+    }
+
+    func updateList(_ slug: String, patch: [String: JSONValue]) async throws -> ListBucket {
+        struct Reply: Decodable { let list: ListBucket }
+        let reply: Reply = try await send("PATCH", "/lists/" + Self.segment(slug), body: .object(patch))
+        return reply.list
+    }
+
+    func mergeList(_ slug: String, into target: String) async throws -> ListMergeReceipt {
+        try await send("POST", "/lists/" + Self.segment(slug) + "/merge",
+                       body: .object(["targetSlug": .string(target), "archiveSource": .bool(true)]))
+    }
+
+    // MARK: 附件
+
+    func attachments(itemId: String? = nil, captureId: String? = nil) async throws -> [AttachmentRecord] {
+        struct Reply: Decodable { let attachments: [AttachmentRecord] }
+        let query = [itemId.map { URLQueryItem(name: "itemId", value: $0) }, captureId.map { URLQueryItem(name: "captureId", value: $0) }]
+        let reply: Reply = try await send("GET", "/attachments", query: query.compactMap { $0 })
+        return reply.attachments
+    }
+
+    func uploadAttachment(_ form: MultipartForm) async throws -> AttachmentRecord {
+        struct Reply: Decodable { let attachment: AttachmentRecord }
+        var request = try self.request("POST", "/attachments", headers: ["Content-Type": form.contentType])
+        request.httpBody = form.body
+        let (data, status) = try await exchange(request, over: Self.transferSession)
+        return try Self.decode(Reply.self, status: status, data: data).attachment
+    }
+
+    /// 附件原文。失败时服务端回的是 JSON 错误，走同一套解析。
+    func attachmentData(_ id: String) async throws -> Data {
+        struct Nothing: Decodable {}
+        let request = try self.request("GET", "/attachments/" + Self.segment(id) + "/blob", headers: ["Accept": "*/*"])
+        let (data, status) = try await exchange(request, over: Self.transferSession)
+        guard (200..<300).contains(status) else {
+            _ = try Self.decode(Nothing.self, status: status, data: data)
+            throw FolioAPIError.unexpectedResponse(status: status)
+        }
+        return data
+    }
+
+    func deleteAttachment(_ id: String) async throws {
+        struct Reply: Decodable { let deleted: Bool }
+        let _: Reply = try await send("DELETE", "/attachments/" + Self.segment(id))
+    }
+
+    // MARK: 提醒与收口
+
+    func upcomingReminders(limit: Int = 64) async throws -> UpcomingReminders {
+        try await send("GET", "/reminders/upcoming", query: [URLQueryItem(name: "limit", value: String(limit))])
+    }
+
+    /// 整份替换这台设备已排好的提醒，空数组表示一条都没有。
+    func acknowledgeReminders(deviceId: String, scheduled: [ReminderAck]) async throws {
+        struct Reply: Decodable { let count: Int }
+        let entries = scheduled.map { JSONValue.object(["itemId": .string($0.itemId), "remindAt": .string($0.remindAt)]) }
+        let _: Reply = try await send("POST", "/reminders/acks", body: .object(["deviceId": .string(deviceId), "scheduled": .array(entries)]))
+    }
+
+    func snoozeReminder(_ itemId: String, _ snooze: ReminderSnooze) async throws -> FolioItem {
+        struct Reply: Decodable { let item: FolioItem }
+        let reply: Reply = try await send("POST", "/reminders/" + Self.segment(itemId) + "/snooze", body: snooze.body)
+        return reply.item
+    }
+
+    func carryover(_ action: CarryoverAction, itemIds: [String]? = nil) async throws -> CarryoverReceipt {
+        var body: [String: JSONValue] = ["action": .string(action.rawValue)]
+        if let itemIds { body["itemIds"] = .array(itemIds.map(JSONValue.string)) }
+        return try await send("POST", "/items/carryover", body: .object(body))
+    }
+
+    func pushStatus() async throws -> PushStatusResponse { try await send("GET", "/push/status") }
+
+    func sendTestPush() async throws {
+        struct Reply: Decodable { let ok: Bool }
+        let _: Reply = try await send("POST", "/push/test")
     }
 
     func updateSettings(_ patch: [String: JSONValue]) async throws -> WorkspaceSettings {
