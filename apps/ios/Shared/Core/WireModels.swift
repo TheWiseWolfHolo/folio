@@ -111,8 +111,71 @@ enum ListAuthor: String, Codable, Hashable, Sendable {
     init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: ListAuthor.agent) }
 }
 
+/// 条目为什么会出现在今天。
+enum TodayReason: String, Codable, Hashable, Sendable {
+    case planned
+    case reminderToday = "reminder_today"
+    case dueToday = "due_today"
+    case duePast = "due_past"
+    case unknown
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: TodayReason.unknown) }
+}
+
+enum ScheduleBasis: String, Codable, Hashable, Sendable {
+    case reminder, deadline
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: ScheduleBasis.deadline) }
+}
+
+enum SurfaceMode: String, Codable, Hashable, Sendable {
+    case normal
+    case forecastOnly = "forecast_only"
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: SurfaceMode.normal) }
+}
+
+struct ItemSchedule: Codable, Hashable, Sendable {
+    var basis: ScheduleBasis
+    var anchorDate: String
+    var timeZone: String
+    var leadDays: Int?
+    var reminderLocalTime: String?
+    var surfaceMode: SurfaceMode?
+}
+
+enum BillingSettle: String, Codable, CaseIterable, Hashable, Sendable {
+    case auto, manual
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: BillingSettle.manual) }
+}
+
+enum BillingMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case notify
+    case forecastOnly = "forecast_only"
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: BillingMode.notify) }
+}
+
+/// 条目上的续费账单。金额保留服务端的十进制字符串，算的时候才转 `Decimal`。
+struct ItemBilling: Codable, Hashable, Sendable {
+    var amount: String
+    var currency: String
+    var paymentAlias: String
+    var settle: BillingSettle
+    var mode: BillingMode
+}
+
+/// 清单的上一层，只有一级。
+struct ListGroup: Codable, Hashable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let sortRank: String
+    let version: Int
+    let createdAt: String?
+    let updatedAt: String?
+}
+
 struct ListBucket: Codable, Hashable, Identifiable, Sendable {
     let id: String
+    /// 所在分组，为空就在最外层。
+    var groupId: String?
+    let version: Int?
     let slug: String
     let name: String
     let icon: ListIcon
@@ -135,6 +198,8 @@ struct ListBucket: Codable, Hashable, Identifiable, Sendable {
         id = try box.decode(String.self, forKey: .id)
         slug = try box.decode(String.self, forKey: .slug)
         name = try box.decode(String.self, forKey: .name)
+        groupId = try box.decodeIfPresent(String.self, forKey: .groupId)
+        version = try box.decodeIfPresent(Int.self, forKey: .version)
         aiHidden = try box.decode(Bool.self, forKey: .aiHidden)
         icon = try box.decodeIfPresent(ListIcon.self, forKey: .icon) ?? .folder
         tone = try box.decodeIfPresent(ListTone.self, forKey: .tone) ?? .ink
@@ -151,7 +216,7 @@ struct ListBucket: Codable, Hashable, Identifiable, Sendable {
     }
 
     var isArchived: Bool { archivedAt != nil }
-    /// 收件箱和私密是固定分组，不能隐藏，也不能归并到别处。
+    /// 收件箱和私密是固定清单，不能隐藏、改名、排序，也不能归并到别处。
     var isAnchor: Bool { slug == "inbox" || slug == "private" || kind == .system }
 }
 
@@ -313,6 +378,8 @@ struct FolioItem: Codable, Hashable, Identifiable, Sendable {
     var horizon: Horizon
     var listSlug: String
     var hardDeadlineAt: String?
+    var schedule: ItemSchedule?
+    var billing: ItemBilling?
     var remindAt: String?
     var remindOrigin: Authorship?
     var recurrenceRule: String?
@@ -352,6 +419,24 @@ struct FolioItem: Codable, Hashable, Identifiable, Sendable {
     var visibleSteps: [MicroStep] { (steps ?? []).filter { $0.acceptanceState != .dismissed } }
     var allTags: [String] { tags + aiTags.filter { !tags.contains($0) } }
 
+    /// 只记账、不提醒的条目不进今日和今晚。
+    var isForecastOnly: Bool { schedule?.surfaceMode == .forecastOnly }
+
+    /// 私密的，或者所在清单对 Agent 隐藏。`hidden` 是那些清单的代号。
+    func isSealed(in hidden: Set<String>) -> Bool { isPrivate || hidden.contains(listSlug) }
+
+    /// 受保护的条目去掉整份账单。金额、币种、付款方式一个都不留。
+    func withholdingBilling(in hidden: Set<String>) -> FolioItem {
+        isSealed(in: hidden) ? withoutBilling : self
+    }
+
+    var withoutBilling: FolioItem {
+        guard billing != nil else { return self }
+        var copy = self
+        copy.billing = nil
+        return copy
+    }
+
     /// 遮蔽私密条目里由附件自动生成的标题和原话摘录。
     func concealing(filenames: [String]) -> FolioItem {
         var copy = self
@@ -363,12 +448,31 @@ struct FolioItem: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+fileprivate extension JSONValue {
+    static func removingBilling(_ fields: [String: JSONValue]) -> [String: JSONValue] {
+        fields.filter { $0.key != "billing" }.mapValues { $0.withoutBilling }
+    }
+
+    var withoutBilling: JSONValue {
+        switch self {
+        case .object(let fields): .object(Self.removingBilling(fields))
+        case .array(let values): .array(values.map { $0.withoutBilling })
+        default: self
+        }
+    }
+}
+
 struct ProposalOperation: Codable, Hashable, Sendable {
     let op: String
     let itemId: String
     let ifMatchEtag: String
     let patch: [String: JSONValue]
     let beforeSnapshot: [String: JSONValue]?
+
+    var withoutBilling: ProposalOperation {
+        ProposalOperation(op: op, itemId: itemId, ifMatchEtag: ifMatchEtag, patch: JSONValue.removingBilling(patch),
+                          beforeSnapshot: beforeSnapshot.map(JSONValue.removingBilling))
+    }
 }
 
 struct ChangeProposal: Codable, Hashable, Identifiable, Sendable {
@@ -382,6 +486,21 @@ struct ChangeProposal: Codable, Hashable, Identifiable, Sendable {
     let operations: [ProposalOperation]
     let createdAt: String
     let resolvedAt: String?
+
+    /// 涉及的条目不在 `open` 里（私密、隐藏清单，或者根本查不到）时，去掉建议里带的账单。
+    func withholdingBilling(unlessIn open: Set<String>, hidden: Set<String>) -> ChangeProposal {
+        func protected(_ fields: [String: JSONValue]) -> Bool {
+            fields["visibility"] == .string("private") || fields["listSlug"]?.stringValue.map(hidden.contains) == true
+        }
+        func redact(_ operation: ProposalOperation) -> ProposalOperation {
+            guard open.contains(operation.itemId), !protected(operation.patch),
+                  operation.beforeSnapshot.map(protected) != true else { return operation.withoutBilling }
+            return operation
+        }
+        return ChangeProposal(id: id, runId: runId, actorId: actorId, tokenId: tokenId, status: status, serverDiffSummary: serverDiffSummary,
+                              agentReason: agentReason, operations: operations.map(redact),
+                              createdAt: createdAt, resolvedAt: resolvedAt)
+    }
 }
 
 struct AuditEvent: Codable, Hashable, Identifiable, Sendable {
@@ -396,8 +515,8 @@ struct AuditEvent: Codable, Hashable, Identifiable, Sendable {
     let entityType: String
     let entityId: String
     let op: String
-    let before: [String: JSONValue]?
-    let after: [String: JSONValue]
+    var before: [String: JSONValue]?
+    var after: [String: JSONValue]
     let reason: String?
     let revertsRunId: String?
     let createdAt: String
@@ -418,7 +537,7 @@ struct AgentRunSummary: Codable, Hashable, Identifiable, Sendable {
     let sourceCaptureIds: [String]
     let reverted: Bool
     let revertedAt: String?
-    let events: [AuditEvent]
+    var events: [AuditEvent]
 
     var id: String { runId }
 }
@@ -473,25 +592,32 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
     let serverTime: String
     let rev: Int
     var settings: WorkspaceSettings
-    /// 含已经隐藏的分组，选分组时要自己排除。
+    /// 含已经隐藏的清单，选清单时要自己排除。
     var lists: [ListBucket]
+    var listGroups: [ListGroup]?
+    /// 工作区时区里的今天，以及下一天从什么时刻开始。
+    var workspaceDate: String?
+    var nextDayAt: String?
     let knownTags: [String]
     var rawCaptures: [RawCapture]
     var todayItems: [FolioItem]
     var eveningItems: [FolioItem]
+    /// 没排进今日、但日子到了的。1.x 的缓存里没有。
+    var dueTodayItems: [FolioItem]?
+    var todayReasonsById: [String: [TodayReason]]?
     var pendingProposals: [ChangeProposal]
     var resurface: ResurfaceBrief
     var allItems: [FolioItem]
     var allCaptures: [RawCapture]
-    let runs: [AgentRunSummary]
+    var runs: [AgentRunSummary]
     /// 最近 200 个附件。
     var attachments: [AttachmentRecord]?
 
     /// `allItems` 在服务端按排序取前 200 条且包含已关闭条目，新条目可能被截掉。
-    /// 今日和今晚另有单独的数组，合并后以 id 去重。
+    /// 今日、今晚和到日子的另有单独的数组，合并后以 id 去重。
     func mergedItems(extra: [FolioItem] = []) -> [FolioItem] {
         var seen = Set<String>()
-        return (allItems + todayItems + eveningItems + extra).filter { seen.insert($0.id).inserted }
+        return (allItems + todayItems + eveningItems + (dueTodayItems ?? []) + extra).filter { seen.insert($0.id).inserted }
     }
 
     func mergedCaptures() -> [RawCapture] {
@@ -499,7 +625,18 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
         return (allCaptures + rawCaptures).filter { seen.insert($0.id).inserted }
     }
 
-    /// 遮蔽 `extraItems` 中的私密条目附件文件名，供持久化 `CachedWorkspace` 与 `concealingAttachments()` 共用。
+    /// 对 Agent 隐藏的清单。私密清单不在名单里也算。
+    var hiddenSlugs: Set<String> { Set(lists.filter(\.aiHidden).map(\.slug)).union(["private"]) }
+
+    /// 同一条可能有新旧两份。任一份受保护时，另一份也不能保留账单或出现在小组件。
+    func sealedItemIDs(extra: [FolioItem] = []) -> Set<String> {
+        let hidden = hiddenSlugs
+        let copies = [allItems, todayItems, eveningItems, dueTodayItems ?? [], extra,
+                      resurface.morningCarryover, resurface.staleNudges, resurface.forgottenGems]
+        return Set(copies.joined().filter { $0.isSealed(in: hidden) }.map(\.id))
+    }
+
+    /// 遮蔽 `extraItems` 中的私密条目账单和附件文件名，供持久化 `CachedWorkspace` 与 `concealingAttachments()` 共用。
     func concealing(extraItems: [FolioItem]) -> [FolioItem] {
         var captureNames: [String: [String]] = [:]
         var itemNames: [String: [String]] = [:]
@@ -511,14 +648,16 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
                 if let itemId = record.itemId { itemNames[itemId, default: []].append(record.filename) }
             }
         }
-        return extraItems.map { item in
+        let sealed = sealedItemIDs(extra: extraItems)
+        return extraItems.map { original in
+            let item = sealed.contains(original.id) ? original.withoutBilling : original
             let names = (itemNames[item.id] ?? []) + (item.sourceCaptureId.flatMap { captureNames[$0] } ?? [])
             guard item.isPrivate || !names.isEmpty else { return item }
             return item.concealing(filenames: names)
         }
     }
 
-    /// 私密附件只留编号和类型。写进磁盘的缓存一律用这份，上锁后内存里也换成这份。
+    /// 私密附件只留编号和类型，私密条目去掉账单。写进磁盘的缓存一律用这份，上锁后内存里也换成这份。
     /// 附件自己、所在条目（含截断后单独取回的 `extraItems`）、来源记录有一处私密就算；对应记录与条目里带有的文件名或自动占位也一并遮掉。
     func concealingAttachments(extraItems: [FolioItem] = []) -> WorkspaceSnapshot {
         let parents = Set(mergedItems(extra: extraItems).filter(\.isPrivate).map(\.id) + mergedCaptures().filter(\.isPrivate).map(\.id))
@@ -539,7 +678,9 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
             guard capture.isPrivate || captureNames[capture.id] != nil else { return capture }
             return capture.concealing(filenames: captureNames[capture.id] ?? [])
         }
-        func conceal(_ item: FolioItem) -> FolioItem {
+        let sealed = sealedItemIDs(extra: extraItems)
+        func conceal(_ original: FolioItem) -> FolioItem {
+            let item = sealed.contains(original.id) ? original.withoutBilling : original
             let names = (itemNames[item.id] ?? []) + (item.sourceCaptureId.flatMap { captureNames[$0] } ?? [])
             guard item.isPrivate || !names.isEmpty else { return item }
             return item.concealing(filenames: names)
@@ -549,9 +690,21 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
         copy.allItems = copy.allItems.map(conceal)
         copy.todayItems = copy.todayItems.map(conceal)
         copy.eveningItems = copy.eveningItems.map(conceal)
+        copy.dueTodayItems = copy.dueTodayItems?.map(conceal)
         copy.resurface.morningCarryover = copy.resurface.morningCarryover.map(conceal)
         copy.resurface.staleNudges = copy.resurface.staleNudges.map(conceal)
         copy.resurface.forgottenGems = copy.resurface.forgottenGems.map(conceal)
+        let open = Set(mergedItems(extra: extraItems).map(\.id)).subtracting(sealed)
+        copy.pendingProposals = copy.pendingProposals.map { $0.withholdingBilling(unlessIn: open, hidden: hiddenSlugs) }
+        // 历史记录里可能嵌套提案或旧版本，当前条目的可见性无法代表当时的状态。
+        for run in copy.runs.indices {
+            for index in copy.runs[run].events.indices {
+                var event = copy.runs[run].events[index]
+                event.before = event.before.map(JSONValue.removingBilling)
+                event.after = JSONValue.removingBilling(event.after)
+                copy.runs[run].events[index] = event
+            }
+        }
         return copy
     }
 }
@@ -605,4 +758,91 @@ struct PushStatusResponse: Codable, Hashable, Sendable {
     let telegramChatBound: Bool
     let webhookConfigured: Bool
     let recentDeliveries: [Delivery]
+}
+
+/// 日程里的一行。`projected` 是按重复规则推算出来的后几期，点它回到原条目。
+struct AgendaEntry: Decodable, Hashable, Identifiable, Sendable {
+    let itemId: String
+    let title: String
+    let listSlug: String
+    let recurrenceSeriesId: String?
+    let hardDeadlineAt: String?
+    let remindAt: String?
+    let date: String
+    let projected: Bool
+
+    var id: String { itemId + "@" + date }
+}
+
+/// 今日和过期条目的详情由工作区快照提供，日程只留它们的编号，避免多存一份私密内容。
+struct AgendaResponse: Decodable, Equatable, Sendable {
+    struct ItemReference: Decodable, Equatable, Sendable {
+        let id: String
+    }
+
+    let workspaceDate: String
+    let nextDayAt: String
+    let todayItems: [ItemReference]
+    let dueTodayItems: [ItemReference]
+    let todayReasonsById: [String: [TodayReason]]
+    let overdueItems: [ItemReference]
+    let windowDays: Int
+    let windowEndDate: String
+    let upcoming: [AgendaEntry]
+}
+
+struct BillingForecastEntry: Decodable, Hashable, Identifiable, Sendable {
+    let itemId: String
+    let recurrenceSeriesId: String?
+    let title: String
+    let listSlug: String
+    let hardDeadlineAt: String?
+    let remindAt: String?
+    let date: String
+    let projected: Bool
+    let chargeDate: String
+    let amount: String
+    let currency: String
+    let paymentAlias: String
+    let settle: BillingSettle
+    let mode: BillingMode
+
+    var id: String { itemId + "@" + date }
+}
+
+struct BillingCard: Decodable, Hashable, Identifiable, Sendable {
+    let paymentAlias: String
+    let autoTotals: [String: String]
+    let manualTotals: [String: String]
+    let totals: [String: String]
+    let items: [BillingForecastEntry]
+
+    var id: String { paymentAlias }
+}
+
+struct SilentReference: Decodable, Hashable, Identifiable, Sendable {
+    let itemId: String
+    let title: String
+    let amount: String
+    let currency: String
+    let paymentAlias: String
+    let settle: BillingSettle
+    let mode: BillingMode
+    let recurrenceRule: String?
+    let hardDeadlineAt: String?
+    let monthlyCost: String?
+
+    var id: String { itemId }
+}
+
+/// 只实现 `Decodable`，编译器保证它写不进任何快照文件。
+struct BillingSummaryResponse: Decodable, Equatable, Sendable {
+    let workspaceDate: String
+    let windowDays: Int
+    let windowEndDate: String
+    let byCard: [BillingCard]
+    let overallTotals: [String: String]
+    let silentReferences: [SilentReference]
+    let todayAutoCount: Int
+    let unscheduledCount: Int
 }

@@ -4,12 +4,17 @@ import Foundation
 struct ItemPatch: Equatable, Sendable {
     enum Key: String, Sendable {
         case title, bodyMd, firstStep, status, horizon, listSlug, hardDeadlineAt, remindAt, recurrenceRule
-        case energyLevel, effortMin, visibility, tags, wontDoReason
+        case energyLevel, effortMin, visibility, tags, wontDoReason, billing
     }
 
     private(set) var fields: [String: JSONValue] = [:]
     var isEmpty: Bool { fields.isEmpty }
     var body: JSONValue { .object(fields) }
+
+    var reopensItem: Bool {
+        guard let raw = self[.status]?.stringValue, let status = ItemStatus(rawValue: raw) else { return false }
+        return !status.isClosed
+    }
 
     init() {}
 
@@ -74,7 +79,7 @@ extension ItemEditing {
 /// 详情页的编辑稿。服务端内容变了以后做三方合并：没碰过的字段跟随服务端，碰过的字段保留输入。
 struct ItemDraft: Equatable, Sendable {
     enum Field: String, CaseIterable, Sendable {
-        case title, firstStep, bodyMd, horizon, listSlug, energyLevel, effortMin, hardDeadlineAt, remindAt, recurrenceRule, tags, visibility
+        case title, firstStep, bodyMd, horizon, listSlug, energyLevel, effortMin, hardDeadlineAt, remindAt, recurrenceRule, billing, tags, visibility
 
         var key: ItemPatch.Key {
             switch self {
@@ -88,6 +93,7 @@ struct ItemDraft: Equatable, Sendable {
             case .hardDeadlineAt: .hardDeadlineAt
             case .remindAt: .remindAt
             case .recurrenceRule: .recurrenceRule
+            case .billing: .billing
             case .tags: .tags
             case .visibility: .visibility
             }
@@ -105,6 +111,8 @@ struct ItemDraft: Equatable, Sendable {
     var hardDeadlineAt: String?
     var remindAt: String?
     var recurrenceRule: String?
+    /// 正在填的账单，可能还没填完整。
+    var billing: ItemBilling?
     var tags: [String]
     var visibility: Visibility
 
@@ -120,6 +128,7 @@ struct ItemDraft: Equatable, Sendable {
         hardDeadlineAt = item.hardDeadlineAt
         remindAt = item.remindAt
         recurrenceRule = item.recurrenceRule
+        billing = item.billing
         tags = item.tags
         visibility = item.visibility
     }
@@ -128,7 +137,7 @@ struct ItemDraft: Equatable, Sendable {
     var isValid: Bool {
         !trimmedTitle.isEmpty && trimmedTitle.utf16.count <= 500
             && firstStep.utf16.count <= 500 && bodyMd.utf16.count <= 100_000
-            && (effortMin.map { (1...600).contains($0) } ?? true)
+            && (effortMin.map { (1...600).contains($0) } ?? true) && billing?.problem == nil
     }
 
     /// 刚打开私密、服务端还不知道。这时往外发的任何内容都要连同私密一起发。
@@ -149,6 +158,16 @@ struct ItemDraft: Equatable, Sendable {
     mutating func setPrivate(_ isPrivate: Bool) {
         visibility = isPrivate ? .restricted : .standard
         if isPrivate { listSlug = "private" } else if listSlug == "private" { listSlug = "inbox" }
+    }
+
+    func isSealed(in hidden: Set<String>) -> Bool {
+        isPrivate || hidden.contains(base.listSlug) || hidden.contains(listSlug)
+    }
+
+    /// 上锁时同时移除旧值和输入，避免解锁后把脱敏误当成删除账单的操作。
+    mutating func withholdBilling() {
+        base.billing = nil
+        billing = nil
     }
 
     mutating func addTag(_ raw: String) {
@@ -215,6 +234,7 @@ struct ItemDraft: Equatable, Sendable {
         case .hardDeadlineAt: return JSONValue(hardDeadlineAt)
         case .remindAt: return JSONValue(remindAt)
         case .recurrenceRule: return JSONValue(recurrenceRule)
+        case .billing: return billing?.json ?? .null
         case .tags: return .array(tags.map(JSONValue.string))
         case .visibility: return .string(visibility.rawValue)
         }
@@ -232,6 +252,7 @@ struct ItemDraft: Equatable, Sendable {
         case .hardDeadlineAt: hardDeadlineAt = other.hardDeadlineAt
         case .remindAt: remindAt = other.remindAt
         case .recurrenceRule: recurrenceRule = other.recurrenceRule
+        case .billing: billing = other.billing
         case .tags: tags = other.tags
         case .visibility: visibility = other.visibility
         }

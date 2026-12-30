@@ -6,9 +6,16 @@ struct ItemRow: View {
     let item: FolioItem
     var showsHorizon = false
     var showsList = true
+    /// 「到日子了」里说明它为什么在这儿。
+    var reason: TodayReason?
 
     private var isDone: Bool { item.status.isClosed }
     private var isMasked: Bool { model.isMasked(item) }
+    private var reasonText: String? {
+        guard let reason else { return nil }
+        if reason == .dueToday, let settle = item.billing?.settle { return settle == .auto ? "今天自动扣" : "今天续费" }
+        return reason.label
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 4) {
@@ -65,6 +72,9 @@ struct ItemRow: View {
             }
         }
         .contextMenu {
+            if item.isRenewable, !isMasked {
+                Button { model.present(.renew(item.id)) } label: { Label("已续费…", systemImage: "arrow.clockwise") }
+            }
             if !isDone {
                 Button { model.startFocus(item) } label: { Label("开始专注", systemImage: "timer") }
                 Menu {
@@ -92,10 +102,13 @@ struct ItemRow: View {
             if showsHorizon, !isDone { Chip(text: item.horizon.label, symbol: item.horizon.symbol) }
             if !isMasked {
                 if item.status == .active { Chip(text: "进行中", color: Palette.signalText) }
-                if let deadline = item.hardDeadlineAt { Chip(text: Labels.deadline(deadline), color: Palette.ink2) }
-                if !isDone, let reminder = item.remindAt, let date = WireDate.parse(reminder), date > Date() {
-                    Chip(text: ReminderAssurance.moment(date), symbol: "bell")
+                if let reasonText { Chip(text: reasonText, color: Palette.tone(.amber)) }
+                if let deadline = item.hardDeadlineAt, reason != .dueToday { Chip(text: Labels.deadline(deadline), color: Palette.ink2) }
+                if !isDone, let reminder = Labels.reminder(item.remindAt) {
+                    Chip(text: reminder.text, symbol: reminder.isPast ? "bell.badge" : "bell",
+                         color: reminder.isPast ? Palette.tone(.amber) : Palette.muted)
                 }
+                if let billing = item.billing { Chip(text: billing.amountText, symbol: "creditcard") }
                 if let rule = RecurrenceRule(item.recurrenceRule) {
                     Chip(text: rule.compactLabel, symbol: "repeat").accessibilityLabel("重复：" + rule.label)
                 }

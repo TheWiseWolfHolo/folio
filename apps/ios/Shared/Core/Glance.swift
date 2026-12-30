@@ -9,6 +9,8 @@ struct Glance: Codable, Equatable, Sendable {
         let effortMin: Int?
         let isNow: Bool
         var isDone: Bool
+        /// 没排进今日、但日子到了的。
+        var isDue: Bool?
     }
 
     var savedAt: Date
@@ -19,15 +21,20 @@ struct Glance: Codable, Equatable, Sendable {
     var proposalCount: Int
     var capacity: Int
 
-    init(_ snapshot: WorkspaceSnapshot, now: Date = Date()) {
+    init(_ snapshot: WorkspaceSnapshot, now: Date = Date(), extra: [FolioItem] = []) {
         let items = snapshot.mergedItems()
         let today = TodayPlan.open(items)
+        let sealed = snapshot.sealedItemIDs(extra: extra)
+        // 到日子的私密条目连条数都不算进来，不透露今天有私密的事到期。账单一概不进这份文件。
+        let due = TodayPlan.due(snapshot, among: items).filter { !sealed.contains($0.id) }
+        let dueIds = Set(due.map(\.id))
         savedAt = now
-        entries = today.filter { !$0.isPrivate }.prefix(6).map {
-            Entry(id: $0.id, title: String($0.title.prefix(120)), firstStep: $0.firstStep.map { String($0.prefix(120)) },
-                  effortMin: $0.effortMin, isNow: $0.horizon == .now, isDone: false)
-        }
-        openCount = today.count
+        entries = (today.filter { $0.horizon == .now } + due + today.filter { $0.horizon != .now })
+            .filter { !sealed.contains($0.id) }.prefix(6).map {
+                Entry(id: $0.id, title: String($0.title.prefix(120)), firstStep: $0.firstStep.map { String($0.prefix(120)) },
+                      effortMin: $0.effortMin, isNow: $0.horizon == .now, isDone: false, isDue: dueIds.contains($0.id) ? true : nil)
+            }
+        openCount = today.count + due.count
         doneCount = TodayPlan.done(items, on: now).count
         inboxCount = snapshot.resurface.unprocessedCapturesCount
         proposalCount = snapshot.resurface.pendingProposalsCount
@@ -54,12 +61,24 @@ struct Glance: Codable, Equatable, Sendable {
 
 enum TodayPlan {
     static func open(_ items: [FolioItem]) -> [FolioItem] {
-        let today = items.filter { !$0.status.isClosed && ($0.horizon == .now || $0.horizon == .today) }
+        let today = items.filter { !$0.status.isClosed && !$0.isForecastOnly && ($0.horizon == .now || $0.horizon == .today) }
         return today.filter { $0.horizon == .now } + today.filter { $0.horizon != .now }
     }
 
     static func evening(_ items: [FolioItem]) -> [FolioItem] {
-        items.filter { !$0.status.isClosed && $0.horizon == .evening }
+        items.filter { !$0.status.isClosed && !$0.isForecastOnly && $0.horizon == .evening }
+    }
+
+    /// 服务端算好的「到日子了」。以手上最新的条目为准，做完的和已经排进今日的不重复列，推迟到以后再提醒的排在后面。
+    static func due(_ snapshot: WorkspaceSnapshot?, among items: [FolioItem]) -> [FolioItem] {
+        guard let due = snapshot?.dueTodayItems, !due.isEmpty else { return [] }
+        let latest = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        let items = due.filter { seen.insert($0.id).inserted }.map { latest[$0.id] ?? $0 }
+            .filter { !$0.status.isClosed && !$0.isForecastOnly && $0.horizon != .now && $0.horizon != .today }
+        guard let tomorrow = WireDate.parse(snapshot?.nextDayAt) else { return items }
+        let isPostponed = { (item: FolioItem) in WireDate.parse(item.remindAt).map { $0 >= tomorrow } ?? false }
+        return items.filter { !isPostponed($0) } + items.filter(isPostponed)
     }
 
     static func done(_ items: [FolioItem], on day: Date = Date(), calendar: Calendar = .current) -> [FolioItem] {
@@ -80,16 +99,17 @@ enum TodayPlan {
         item.effortMin.map { $0 <= 15 } == true || item.energyLevel == .low
     }
 
-    /// 按分组归拢，分组顺序跟服务端走，组内顺序不变。私密条目一律归到「私密」，不透露它原来在哪一组。
-    static func groups(_ items: [FolioItem], in lists: [ListBucket]) -> [ListGroup] {
+    /// 按清单归拢，清单顺序跟服务端走，组内顺序不变。私密条目一律归到「私密」，不透露它原来在哪一组。
+    static func groups(_ items: [FolioItem], in lists: [ListBucket]) -> [ItemGroup] {
         let order = Dictionary(lists.enumerated().map { ($1.slug, $0) }, uniquingKeysWith: { first, _ in first })
         return Dictionary(grouping: items) { $0.isPrivate ? "private" : $0.listSlug }
-            .map { slug, items in ListGroup(slug: slug, list: lists.first { $0.slug == slug }, items: items) }
+            .map { slug, items in ItemGroup(slug: slug, list: lists.first { $0.slug == slug }, items: items) }
             .sorted { (order[$0.slug] ?? .max, $0.slug) < (order[$1.slug] ?? .max, $1.slug) }
     }
 }
 
-struct ListGroup: Identifiable, Equatable, Sendable {
+/// 归到同一张清单下的条目。
+struct ItemGroup: Identifiable, Equatable, Sendable {
     let slug: String
     let list: ListBucket?
     let items: [FolioItem]

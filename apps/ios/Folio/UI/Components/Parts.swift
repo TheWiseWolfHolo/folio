@@ -44,10 +44,10 @@ struct SectionTitle: View {
     }
 }
 
-/// 分组标题：图标、矿物色点和一行说明。
+/// 清单标题：图标、矿物色点和一行说明。
 struct ListHeader: View {
     @Environment(AppModel.self) private var model
-    let group: ListGroup
+    let group: ItemGroup
 
     var body: some View {
         let tone = Palette.tone(group.list?.tone ?? .ink)
