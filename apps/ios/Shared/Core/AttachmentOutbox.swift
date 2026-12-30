@@ -25,11 +25,21 @@ struct AttachmentDraft: Equatable, Identifiable, Sendable {
         kind = mimeType.hasPrefix("image/") ? .image : mimeType.hasPrefix("audio/") ? .audio : .file
     }
 
-    /// 与服务端清理文件名的规则相同，另外去掉其余控制字符。留开头 120 个字，后缀名不影响类型，类型另有字段。
+    /// 与服务端清理文件名的规则对齐：去掉控制字符与非法路径符，截断到 180 个 UTF-16 码元，空名回退 `attachment`。
     static func cleaned(_ filename: String) -> String {
         let clean = filename.replacingOccurrences(of: "[\\p{Cc}/\\\\<>:\"|?*]+", with: "_", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return clean.isEmpty ? "附件" : String(clean.prefix(120))
+        guard !clean.isEmpty else { return "attachment" }
+        guard clean.utf16.count > 180 else { return clean }
+        var result = ""
+        var units = 0
+        for character in clean {
+            let width = character.utf16.count
+            if units + width > 180 { break }
+            result.append(character)
+            units += width
+        }
+        return result.isEmpty ? "attachment" : result
     }
 
     /// 动图保留原样，其余图片压成 JPEG。读不出图像时返回空。
@@ -131,7 +141,7 @@ struct MultipartForm: Sendable {
 
 /// 附件的离线队列。内容和说明各一个文件，说明写成了才算入队。主 App 和分享扩展共用。
 struct AttachmentOutbox: Sendable {
-    enum Failure: Error { case empty, tooLarge }
+    enum Failure: Error { case empty, tooLarge, unpaired }
 
     struct Report: Equatable, Sendable {
         var delivered: [String: AttachmentRecord] = [:]
@@ -167,6 +177,7 @@ struct AttachmentOutbox: Sendable {
         guard draft.data.count <= AttachmentDraft.maxBytes else { throw Failure.tooLarge }
         let captureKey: String? = if case .capture(let key) = owner { key } else { nil }
         let itemId: String? = if case .item(let id) = owner { id } else { nil }
+        if itemId != nil && workspace == nil { throw Failure.unpaired }
         let digest = SHA256.hash(data: draft.data).map { String(format: "%02x", $0) }.joined()
         if let known = pendingFolder.all().first(where: {
             $0.sha256 == digest && $0.captureKey == captureKey && $0.itemId == itemId && $0.workspace == workspace && ($0.isPrivate || !isPrivate)
@@ -239,7 +250,16 @@ struct AttachmentOutbox: Sendable {
         for attachment in pendingFolder.all() {
             guard let key = attachment.captureKey, !captures.isTracking(key),
                   let created = WireDate.parse(attachment.createdAt), now.timeIntervalSince(created) > 60 else { continue }
-            let capture = QueuedCapture(rawText: "附件：" + attachment.filename, kind: attachment.kind == .image ? .image : .file,
+            let caption: String = if attachment.isPrivate {
+                switch attachment.kind {
+                case .image: "私密图片"
+                case .audio: "私密录音"
+                case .file: "私密附件"
+                }
+            } else {
+                "附件：" + attachment.filename
+            }
+            let capture = QueuedCapture(rawText: caption, kind: attachment.kind == .image ? .image : .file,
                                         sourceChannel: "ios", isPrivate: attachment.isPrivate, capturedAt: created,
                                         idempotencyKey: key, hasAttachments: true)
             try? captures.enqueue(capture, workspace: attachment.workspace)

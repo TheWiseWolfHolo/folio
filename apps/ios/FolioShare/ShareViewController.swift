@@ -114,8 +114,13 @@ struct SharedContent: Sendable {
         return parts.joined(separator: "\n")
     }
 
-    /// 只有图片没有文字时，原文写这句。
-    var imageCaption: String { images.count == 1 ? "分享的图片：\(images[0].filename)" : "分享的 \(images.count) 张图片" }
+    /// 只有图片没有文字时，原文写这句。私密分享不把文件名放进记录正文。
+    func imageCaption(isPrivate: Bool = false) -> String {
+        if isPrivate {
+            return images.count == 1 ? "私密图片" : "\(images.count) 张私密图片"
+        }
+        return images.count == 1 ? "分享的图片：\(images[0].filename)" : "分享的 \(images.count) 张图片"
+    }
 
     var kind: CaptureKind {
         if !images.isEmpty { return .image }

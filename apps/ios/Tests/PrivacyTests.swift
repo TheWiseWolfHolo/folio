@@ -149,4 +149,89 @@ final class PrivacyTests: XCTestCase {
         try mirror.clear()
         XCTAssertThrowsError(try check("https://a.example"), "中途解除了配对")
     }
+
+    // MARK: 审计回归
+
+    func testRebaseStopsWhenRemoteDowngradesPrivateItemToPublic() throws {
+        let secret = try Fixture.item {
+            $0.visibility = .restricted
+            $0.listSlug = "private"
+            $0.etag = "\"v2\""
+        }
+        var draft = ItemDraft(secret)
+        draft.bodyMd = "敏感病历备注"
+
+        var publicRemote = secret
+        publicRemote.visibility = .standard
+        publicRemote.listSlug = "inbox"
+        publicRemote.etag = "\"v3\""
+
+        let conflicts = draft.rebase(onto: publicRemote)
+        XCTAssertTrue(conflicts.contains(.visibility), "别处降为公开时不能静默把敏感备注写回公开条目")
+        XCTAssertTrue(conflicts.contains(.listSlug))
+        XCTAssertTrue(draft.isPrivate)
+        XCTAssertEqual(draft.visibility, .restricted)
+        XCTAssertEqual(draft.listSlug, "private")
+        XCTAssertEqual(draft.bodyMd, "敏感病历备注")
+
+        draft.acceptTheirs(conflicts)
+        XCTAssertEqual(draft.visibility, .standard)
+        XCTAssertEqual(draft.listSlug, "inbox")
+    }
+
+    func testRebaseAllowsAgreedDeclassification() throws {
+        let secret = try Fixture.item {
+            $0.visibility = .restricted
+            $0.listSlug = "private"
+        }
+        var draft = ItemDraft(secret)
+        draft.setPrivate(false)
+        draft.bodyMd = "打算公开的笔记"
+
+        var publicRemote = secret
+        publicRemote.visibility = .standard
+        publicRemote.listSlug = "inbox"
+        XCTAssertTrue(draft.rebase(onto: publicRemote).isEmpty)
+    }
+
+    func testPrivateAttachmentCaptionsNeverExposeFilename() throws {
+        let pdf = AttachmentDraft(filename: "肿瘤检查结果.pdf", mimeType: "application/pdf", data: Data("pdf".utf8))
+        let img = AttachmentDraft(filename: "体检报告.jpg", mimeType: "image/jpeg", data: Data("img".utf8))
+        let voice = AttachmentDraft(filename: "复诊录音.m4a", mimeType: "audio/mp4", data: Data("aud".utf8))
+
+        XCTAssertFalse(AttachmentTray.caption([pdf], isPrivate: true).contains("肿瘤"))
+        XCTAssertFalse(AttachmentTray.caption([img], isPrivate: true).contains("体检"))
+        XCTAssertFalse(AttachmentTray.caption([voice], isPrivate: true).contains("复诊"))
+        XCTAssertFalse(AttachmentTray.caption([pdf, img], isPrivate: true).contains("肿瘤"))
+        XCTAssertTrue(AttachmentTray.caption([pdf], isPrivate: false).contains("肿瘤检查结果.pdf"))
+    }
+
+    func testSnapshotConcealsPrivateAttachmentNameInCaptureText() throws {
+        let raw = try Fixture.decode(WorkspaceSnapshot.self, "snapshot")
+        let secret = try XCTUnwrap(raw.attachments?.first { $0.isPrivate && $0.captureId != nil })
+        let captureId = try XCTUnwrap(secret.captureId)
+        let data = try JSONEncoder().encode(raw)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func injectFilename(_ key: String) {
+            guard var list = json[key] as? [[String: Any]] else { return }
+            for idx in list.indices where (list[idx]["id"] as? String) == captureId {
+                list[idx]["rawText"] = "附件：" + secret.filename
+                list[idx]["polishedText"] = "来源：" + secret.filename
+            }
+            json[key] = list
+        }
+        injectFilename("rawCaptures")
+        injectFilename("allCaptures")
+        let dirty = try JSONDecoder().decode(WorkspaceSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+        let safe = dirty.concealingAttachments()
+        let encoded = String(decoding: try JSONEncoder().encode(safe), as: UTF8.self)
+        XCTAssertFalse(encoded.contains(secret.filename), "记录正文里带有的私密附件名也绝不能写进 snapshot.json")
+    }
+
+    func testLockedMemoryOnlyDraftStillConfirmsBeforeClosing() {
+        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: true, isLocked: true, hasMemoryOnlyDraft: true))
+        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: false, isLocked: true, hasMemoryOnlyDraft: true))
+        XCTAssertFalse(CaptureSheet.shouldConfirmClose(hasAttachments: false, isLocked: true, hasMemoryOnlyDraft: false))
+        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: true, isLocked: false, hasMemoryOnlyDraft: false))
+    }
 }

@@ -955,4 +955,39 @@ test('audit regressions: HTTP 429 retry_after, 24h stale floor, 0-byte attachmen
   };
   await assert.rejects(() => worker.scheduled({}, brokenEnv, { waitUntil() {} }));
   assert.ok([...writes.keys()].some(k => k.endsWith('.enc.json')));
+
+  // Snooze endpoint enforces optional If-Match header so offline snoozes never overwrite newer reschedules
+  const pepper = randomHex(32);
+  const pat2 = await createCapabilityToken(db, pepper, { name: 'Snooze PAT', kind: 'pat', scopes: [...ALL_SCOPES] });
+  const snoozeApp = createFolioApp({ engine, tokenPepper: pepper, sessionSecret: randomHex(32), telegram });
+  const target = await engine.createItem(OWNER_PRINCIPAL, {
+    title: 'snooze etag guard',
+    remindAt: new Date(now + 3_600_000).toISOString(),
+  });
+  const newerTime = new Date(now + 7_200_000).toISOString();
+  await engine.updateItem(OWNER_PRINCIPAL, target.id, { remindAt: newerTime, ifMatchEtag: target.etag });
+  const staleRes = await snoozeApp.request(`https://todo.test/api/v1/reminders/${target.id}/snooze`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + pat2.plaintextToken,
+      'Content-Type': 'application/json',
+      'If-Match': target.etag,
+    },
+    body: JSON.stringify({ remindAt: new Date(now + 5_400_000).toISOString() }),
+  });
+  assert.equal(staleRes.status, 412);
+  const afterStale = await engine.getItemDetail(OWNER_PRINCIPAL, target.id);
+  assert.equal(afterStale.remindAt, newerTime);
+  const freshTime = new Date(now + 10_800_000).toISOString();
+  const freshRes = await snoozeApp.request(`https://todo.test/api/v1/reminders/${target.id}/snooze`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + pat2.plaintextToken,
+      'Content-Type': 'application/json',
+      'If-Match': afterStale.etag,
+    },
+    body: JSON.stringify({ remindAt: freshTime }),
+  });
+  assert.equal(freshRes.status, 200);
+  assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, target.id)).remindAt, freshTime);
 });

@@ -442,9 +442,10 @@ struct FolioAPI: Sendable {
         let _: Reply = try await send("POST", "/reminders/acks", body: .object(["deviceId": .string(deviceId), "scheduled": .array(entries)]))
     }
 
-    func snoozeReminder(_ itemId: String, _ snooze: ReminderSnooze) async throws -> FolioItem {
+    func snoozeReminder(_ itemId: String, _ snooze: ReminderSnooze, etag: String? = nil) async throws -> FolioItem {
         struct Reply: Decodable { let item: FolioItem }
-        let reply: Reply = try await send("POST", "/reminders/" + Self.segment(itemId) + "/snooze", body: snooze.body)
+        let headers = etag.map { ["If-Match": $0] } ?? [:]
+        let reply: Reply = try await send("POST", "/reminders/" + Self.segment(itemId) + "/snooze", body: snooze.body, headers: headers)
         return reply.item
     }
 

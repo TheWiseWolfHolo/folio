@@ -24,14 +24,22 @@ struct CaptureSheet: View {
     @State private var isAbandoning = false
     /// 草稿的附件读不回来，只能丢掉附件接着写。
     @State private var isDraftDamaged = false
+    /// 打开面板时的工作区代次，切工作区后晚到的选图或录音不能再并进来。
+    @State private var openedEpoch: Int?
     @FocusState private var isTyping: Bool
 
     private var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var isBlank: Bool { isEmpty && attachments.isEmpty }
+    /// 上锁后磁盘写盘失败、只留在内存里的草稿，关掉会直接丢失。
+    private var hasMemoryOnlyDraft: Bool { isLocked && (!attachments.isEmpty || !isEmpty) }
     private var hints: CaptureHints { CaptureHints(text) }
     private var isEffectivelyPrivate: Bool { isPrivate || hints.isPrivate }
     private var draftFile: SnapshotFile<CaptureDraft>? { model.credential.map { CaptureDraft.file(workspace: $0.workspace) } }
     private var draftAttachments: DraftAttachments? { model.credential.map { DraftAttachments(workspace: $0.workspace) } }
+
+    nonisolated static func shouldConfirmClose(hasAttachments: Bool, isLocked: Bool, hasMemoryOnlyDraft: Bool) -> Bool {
+        hasMemoryOnlyDraft || (!isLocked && hasAttachments)
+    }
 
     var body: some View {
         NavigationStack {
@@ -54,22 +62,38 @@ struct CaptureSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        // 带着附件时先问一句，不让一划就关。
-        .interactiveDismissDisabled(!attachments.isEmpty || recorder.isRecording)
-        .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles, limit: AttachmentDraft.maxCount - attachments.count) { drafts, refusal in
+        // 带着附件或内存里还有没落盘的草稿时先问一句，不让一划就关。
+        .interactiveDismissDisabled(!attachments.isEmpty || recorder.isRecording || hasMemoryOnlyDraft)
+        .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles, limit: AttachmentDraft.maxCount - attachments.count, epoch: model.epoch) { drafts, refusal in
+            guard openedEpoch == nil || openedEpoch == model.epoch else { return }
             problem = refusal
             add(drafts)
         }
-        .confirmationDialog("附件还没存", isPresented: $isAbandoning, titleVisibility: .visible) {
-            Button("存下") { Task { await save() } }
-            Button("留作草稿") { if keepDraft() { dismiss() } }
-            Button("不要附件", role: .destructive) {
-                attachments = []
-                if keepDraft() { dismiss() }
+        .confirmationDialog(hasMemoryOnlyDraft ? "未落盘的私密草稿还没存" : "附件还没存", isPresented: $isAbandoning, titleVisibility: .visible) {
+            if hasMemoryOnlyDraft {
+                Button("存进收件箱") { if stashDraft() { dismiss() } }
+                Button("验证后接着写") { Task { await unlockDraft() } }
+                Button("放弃未存内容", role: .destructive) {
+                    text = ""
+                    before = ""
+                    attachments = []
+                    dismiss()
+                }
+                Button("先不关", role: .cancel) {}
+            } else {
+                Button("存下") { Task { await save() } }
+                Button("留作草稿") { if keepDraft() { dismiss() } }
+                Button("不要附件", role: .destructive) {
+                    attachments = []
+                    if keepDraft() { dismiss() }
+                }
+                Button("继续编辑", role: .cancel) {}
             }
-            Button("继续编辑", role: .cancel) {}
-        } message: { Text("留作草稿时，文字和附件都在这台手机里，下次打开接着写。") }
+        } message: {
+            Text(hasMemoryOnlyDraft ? "手机存储刚才写不进去，这份内容只在内存里，直接关掉会丢失。" : "留作草稿时，文字和附件都在这台手机里，下次打开接着写。")
+        }
         .task { await begin() }
+        .onChange(of: model.epoch) { recorder.cancel() }
         .onChange(of: seed) { _, next in
             if let target = next.target { self.target = target }
             if next.dictate, !isLocked, !speech.isRecording { Task { await dictate() } }
@@ -116,10 +140,12 @@ struct CaptureSheet: View {
 
     private var lockedDraft: some View {
         VStack(alignment: .leading, spacing: 4) {
-            QuietNote(title: "有一条没写完的私密草稿", detail: problem ?? gate.problem, actionLabel: "验证后接着写") {
+            QuietNote(title: "有一条没写完的私密草稿",
+                      detail: problem ?? (hasMemoryOnlyDraft ? "刚才没写进手机存储，内容还留在内存里，先别直接关闭" : gate.problem),
+                      actionLabel: "验证后接着写") {
                 Task { await unlockDraft() }
             }
-            Button("把它存进收件箱，另写一条") { stashDraft() }.buttonStyle(.glass)
+            Button("把它存进收件箱，另写一条") { _ = stashDraft() }.buttonStyle(.glass)
             if isDraftDamaged {
                 Button("丢掉附件，只接着写文字", role: .destructive) { Task { await unlockDraft(droppingFiles: true) } }.buttonStyle(.glass)
             }
@@ -194,6 +220,7 @@ struct CaptureSheet: View {
     // MARK: 动作
 
     private func begin() async {
+        openedEpoch = model.epoch
         if let target = seed.target { self.target = target }
         if isBlank {
             let draft = draftFile?.load()
@@ -247,25 +274,27 @@ struct CaptureSheet: View {
 
     /// 选图和录音可能在上锁之后才交回来，这时直接并进磁盘上的草稿。
     private func add(_ drafts: [AttachmentDraft]) {
-        guard !drafts.isEmpty else { return }
+        guard !drafts.isEmpty, openedEpoch == nil || openedEpoch == model.epoch else { return }
         if isLocked, let draftAttachments, let stored = try? draftAttachments.load(),
            (try? draftAttachments.save(Array((stored + drafts).prefix(AttachmentDraft.maxCount)))) != nil { return }
         attachments += drafts.prefix(max(0, AttachmentDraft.maxCount - attachments.count))
     }
 
     /// 不看内容也能腾出面板。草稿按私密存好，写不进去就原样留着。
-    private func stashDraft() {
+    @discardableResult
+    private func stashDraft() -> Bool {
         let content = isEmpty ? draftFile?.load()?.text ?? "" : text
         do {
             let stored = try draftAttachments?.load() ?? [], known = Set(stored.map(\.id))
             let files = Array((stored + attachments.filter { !known.contains($0.id) }).prefix(AttachmentDraft.maxCount))
             if !content.isEmpty || !files.isEmpty {
-                try model.capture(QueuedCapture(rawText: content.isEmpty ? AttachmentTray.caption(files) : content, sourceChannel: "ios",
+                try model.capture(QueuedCapture(rawText: content.isEmpty ? AttachmentTray.caption(files, isPrivate: true) : content, sourceChannel: "ios",
                                                 isPrivate: true, hasAttachments: !files.isEmpty), attachments: files)
             }
         } catch {
             problem = "草稿没能存进收件箱，还在原处"
-            return Haptics.warning()
+            Haptics.warning()
+            return false
         }
         clearDraft()
         isDraftDamaged = false
@@ -277,6 +306,7 @@ struct CaptureSheet: View {
         problem = nil
         isLocked = false
         isTyping = true
+        return true
     }
 
     private func dictate() async {
@@ -294,17 +324,26 @@ struct CaptureSheet: View {
     private func close() async {
         await speech.stop()
         recorder.stop()
-        if attachments.isEmpty || isLocked { dismiss() } else { isAbandoning = true }
+        if Self.shouldConfirmClose(hasAttachments: !attachments.isEmpty, isLocked: isLocked, hasMemoryOnlyDraft: hasMemoryOnlyDraft) {
+            isAbandoning = true
+        } else {
+            dismiss()
+        }
     }
 
     /// 听写和录音都要用话筒，同时只开一个。
     private func record() {
+        let anchor = openedEpoch ?? model.epoch
+        if openedEpoch == nil { openedEpoch = anchor }
         Task {
             await speech.stop()
             isTyping = false
             problem = nil
             Haptics.tap()
-            await recorder.start { add([$0]) }
+            await recorder.start { draft in
+                guard anchor == model.epoch else { return }
+                add([draft])
+            }
         }
     }
 
@@ -319,7 +358,7 @@ struct CaptureSheet: View {
         recorder.stop()
         guard !isBlank, !isLocked else { return }
         let hints = self.hints
-        let content = isEmpty ? AttachmentTray.caption(attachments) : text
+        let content = isEmpty ? AttachmentTray.caption(attachments, isPrivate: isEffectivelyPrivate) : text
         let onlyFiles: CaptureKind = attachments.contains { $0.kind == .image } ? .image : attachments.contains { $0.kind == .audio } ? .voice : .file
         let isLink = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)).map { $0.scheme == "https" || $0.scheme == "http" } ?? false
         let kind: CaptureKind = isEmpty ? onlyFiles : usedVoice ? .voice : isLink ? .link : .text
@@ -380,9 +419,19 @@ struct CaptureSheet: View {
 struct AttachmentTray: View {
     @Binding var drafts: [AttachmentDraft]
 
-    /// 只有附件没写字时，原文用这句说明。
-    static func caption(_ drafts: [AttachmentDraft]) -> String {
+    /// 只有附件没写字时，原文用这句说明。私密记录绝不把附件文件名写入正文。
+    nonisolated static func caption(_ drafts: [AttachmentDraft], isPrivate: Bool = false) -> String {
         guard let first = drafts.first else { return "" }
+        if isPrivate {
+            if drafts.count == 1 {
+                switch first.kind {
+                case .image: return "私密图片"
+                case .audio: return "私密录音"
+                case .file: return "私密附件"
+                }
+            }
+            return drafts.allSatisfy { $0.kind == .image } ? "\(drafts.count) 张私密图片" : "\(drafts.count) 个私密附件"
+        }
         if drafts.count == 1 { return "附件：" + first.filename }
         return "\(drafts.count) 个附件：" + drafts.map(\.filename).joined(separator: "、")
     }

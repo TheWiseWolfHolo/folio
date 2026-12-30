@@ -13,6 +13,8 @@ struct AttachmentSection: View {
     @State private var recorder = VoiceRecorder()
     @State private var isPickingPhotos = false
     @State private var isPickingFiles = false
+    /// 打开这个详情页时连着的工作区与代次，异步选图、选文件或录音完成后只能落回这里。
+    @State private var pinned: (workspace: String, epoch: Int)?
 
     private var records: [AttachmentRecord] { fetched ?? model.attachments(itemId: item.id, captureId: item.sourceCaptureId) }
     private var waiting: [QueuedAttachment] {
@@ -36,21 +38,39 @@ struct AttachmentSection: View {
             ForEach(waiting) { QueuedAttachmentRow(attachment: $0) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles) { drafts, refusal in
+        .onAppear {
+            if pinned == nil, let workspace = model.credential?.workspace {
+                pinned = (workspace, model.epoch)
+            }
+        }
+        .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles, epoch: model.epoch) { drafts, refusal in
+            guard let pinned, pinned.epoch == model.epoch else { return }
             problem = refusal
-            if !drafts.isEmpty { _ = model.attach(drafts, to: item, isPrivate: isPrivate()) }
+            if !drafts.isEmpty {
+                _ = model.attach(drafts, to: item, isPrivate: isPrivate(), expectedWorkspace: pinned.workspace, expectedEpoch: pinned.epoch)
+            }
         }
         .task(id: LoadKey(changes: model.attachmentChanges, generation: model.vault.generation, isActive: model.isActive, isOpen: gate.isOpen)) {
             await load()
         }
         // 上锁或退到后台时，取回来的文件名和转写一起放掉。
         .onChange(of: model.vault.generation) { fetched = nil }
+        .onChange(of: model.epoch) { recorder.cancel() }
         .onChange(of: phase) { _, next in if next == .background { recorder.stop() } }
-        .onDisappear { recorder.stop() }
+        .onDisappear {
+            if pinned?.epoch != model.epoch { recorder.cancel() } else { recorder.stop() }
+        }
     }
 
     private func record() {
-        Task { await recorder.start { draft in _ = model.attach([draft], to: item, isPrivate: isPrivate()) } }
+        let anchor = pinned ?? model.credential.map { ($0.workspace, model.epoch) }
+        guard let anchor else { return }
+        if pinned == nil { pinned = anchor }
+        Task {
+            await recorder.start { draft in
+                _ = model.attach([draft], to: item, isPrivate: isPrivate(), expectedWorkspace: anchor.workspace, expectedEpoch: anchor.epoch)
+            }
+        }
     }
 
     private struct LoadKey: Hashable {

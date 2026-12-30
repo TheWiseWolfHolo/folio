@@ -57,7 +57,7 @@ struct QueuedReminderAction: Codable, Equatable, Identifiable, Sendable {
     static func isSame(_ first: String?, _ second: String?) -> Bool {
         if first == nil, second == nil { return true }
         guard let first = WireDate.parse(first), let second = WireDate.parse(second) else { return false }
-        return abs(first.timeIntervalSince(second)) < 1
+        return Int64((first.timeIntervalSince1970 * 1000).rounded()) == Int64((second.timeIntervalSince1970 * 1000).rounded())
     }
 }
 
@@ -65,14 +65,16 @@ protocol ReminderActing: Sendable {
     func item(_ id: String) async throws -> FolioItem
     /// 带着刚核对过的版本去写，期间又变了就会得到 412。
     func complete(_ item: FolioItem) async throws -> FolioItem
-    func snooze(_ itemId: String, to remindAt: String) async throws -> FolioItem
+    func snooze(_ item: FolioItem, to remindAt: String) async throws -> FolioItem
 }
 
 extension FolioAPI: ReminderActing {
     func complete(_ item: FolioItem) async throws -> FolioItem {
         try await updateItem(item.id, patch: ItemPatch(status: .done), etag: item.etag)
     }
-    func snooze(_ itemId: String, to remindAt: String) async throws -> FolioItem { try await snoozeReminder(itemId, .at(remindAt)) }
+    func snooze(_ item: FolioItem, to remindAt: String) async throws -> FolioItem {
+        try await snoozeReminder(item.id, .at(remindAt), etag: item.etag)
+    }
 }
 
 /// 通知按钮的离线队列。先落盘再发送，断网或超时都留着，下次联网补执行。
@@ -144,7 +146,7 @@ struct ReminderActionOutbox: Sendable {
             if let outcome = action.settled(by: item, now: now) { return outcome }
             do {
                 if action.kind == .snooze, let remindAt = action.remindAt {
-                    _ = try await sender.snooze(item.id, to: remindAt)
+                    _ = try await sender.snooze(item, to: remindAt)
                 } else {
                     _ = try await sender.complete(item)
                 }

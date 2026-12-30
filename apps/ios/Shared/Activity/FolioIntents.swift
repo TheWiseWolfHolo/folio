@@ -100,7 +100,9 @@ struct ToggleTaskCompleteIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        let item = try await HeadlessActions.setDone(done, itemId: itemId, using: HeadlessActions.api())
+        guard let credential = CredentialMirror.shared.load() else { throw FolioAPIError.notPaired }
+        let item = try await HeadlessActions.completeFromWidget(done: done, itemId: itemId, workspace: credential.workspace,
+                                                                using: FolioAPI(credential))
         if var glance = SharedFiles.glance.load() {
             glance.mark(itemId, done: item.status.isClosed)
             try? SharedFiles.glance.save(glance)

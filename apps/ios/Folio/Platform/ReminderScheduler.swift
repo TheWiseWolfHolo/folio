@@ -35,8 +35,7 @@ final class ReminderScheduler {
     @ObservationIgnored private var placements: [String: (entry: ReminderPlan.Entry, zone: String)] = [:]
 
     func isScheduled(_ itemId: String, at remindAt: String) -> Bool {
-        guard let mine = WireDate.parse(scheduled[itemId]), let wanted = WireDate.parse(remindAt) else { return false }
-        return abs(mine.timeIntervalSince(wanted)) < 1
+        QueuedReminderAction.isSame(scheduled[itemId], remindAt)
     }
 
     /// 内容没变、刚同步过就跳过。`force` 用在回到前台、刚给了权限这类时候。
@@ -71,11 +70,20 @@ final class ReminderScheduler {
 
             let plan = ReminderPlan(permission == .allowed ? upcoming.items : [], workspace: context.workspace, known: context.items, lists: context.lists,
                                     snoozes: ReminderActionOutbox.shared.pending(for: context.workspace), placed: pending.compactMap(\.entry))
-            let entries = plan.entries.filter { !isWithdrawn($0.itemId, since: mark) }
-            let wanted = Dictionary(entries.map { ($0.id, ReminderCenter.Pending($0, zone: context.zone.identifier)) },
+            let withdrawnItems = Set(withdrawals.compactMap { $0.value > mark ? $0.key : nil })
+            // 同步途中本机刚排上的通知（如刚点的离线推迟）比旧名单更新，绝不能被这次同步删掉。
+            let preserved: [String: ReminderCenter.Pending] = permission == .allowed ? Dictionary(
+                placements.values
+                    .filter { $0.entry.workspace == context.workspace && withdrawnItems.contains($0.entry.itemId) }
+                    .map { ($0.entry.id, ReminderCenter.Pending($0.entry, zone: $0.zone)) },
+                uniquingKeysWith: { _, newer in newer }
+            ) : [:]
+            let entries = ReminderPlan.entriesKeepingPreserved(from: plan.entries, excludedItemIds: withdrawnItems, preservedCount: preserved.count)
+            var wanted = Dictionary(entries.map { ($0.id, ReminderCenter.Pending($0, zone: context.zone.identifier)) },
                                     uniquingKeysWith: { first, _ in first })
-            // 内容变了的也先撤再加。加不成时宁可少一条，不留着旧标题。
-            ReminderCenter.removePending(pending.filter { wanted[$0.id] != $0 }.map(\.id))
+            for (id, item) in preserved { wanted[id] = item }
+            // 内容变了的先撤再加，但不动已被本机新排期接管的通知 ID。
+            ReminderCenter.removePending(pending.filter { preserved[$0.id] == nil && wanted[$0.id] != $0 }.map(\.id))
             let kept = Set(pending.filter { wanted[$0.id] == $0 }.map(\.id))
             for entry in entries where !kept.contains(entry.id) && !isWithdrawn(entry.itemId, since: mark) {
                 try? await ReminderCenter.add(entry, zone: context.zone.identifier)
@@ -85,18 +93,28 @@ final class ReminderScheduler {
                 if isWithdrawn(entry.itemId, since: mark), let newer = placements[entry.itemId] { await place(newer.entry, zone: newer.zone) }
                 guard started == generation else { return }
             }
-            // 只认系统里确实存在的，排失败的不算。
-            let placed = Set(await ReminderCenter.pending().filter { wanted[$0.id] == $0 }.map(\.id))
+            // 只认系统里确实存在的，排失败或已被移除的不算。
+            let currentPending = await ReminderCenter.pending()
             guard started == generation else { return }
-            let settled = entries.filter { placed.contains($0.id) && !isWithdrawn($0.itemId, since: mark) }
-            scheduled = scheduled.filter { placements[$0.key] != nil && isWithdrawn($0.key, since: mark) }
-                .merging(settled.map { ($0.itemId, $0.remindAt) }, uniquingKeysWith: { newer, _ in newer })
-            let acks = plan.confirmed.filter { scheduled[$0.itemId] == $0.remindAt }.map(\.ack)
+            let actualById = Dictionary(currentPending.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+            let settled = entries.filter { actualById[$0.id] == wanted[$0.id] && !isWithdrawn($0.itemId, since: mark) }
+            var nextScheduled: [String: String] = [:]
+            if permission == .allowed {
+                for (itemId, placedInfo) in placements where placedInfo.entry.workspace == context.workspace && isWithdrawn(itemId, since: mark) {
+                    let expected = ReminderCenter.Pending(placedInfo.entry, zone: placedInfo.zone)
+                    if actualById[placedInfo.entry.id] == expected {
+                        nextScheduled[itemId] = placedInfo.entry.remindAt
+                    }
+                }
+            }
+            for entry in settled { nextScheduled[entry.itemId] = entry.remindAt }
+            scheduled = nextScheduled
+            let acks = plan.confirmed.filter { !isWithdrawn($0.itemId, since: mark) && scheduled[$0.itemId] == $0.remindAt }.map(\.ack)
             try await context.api.acknowledgeReminders(deviceId: Self.deviceId(for: context.workspace), scheduled: acks)
             guard started == generation else { return }
             // 同步途中又有条目变了，这一轮不算数，下次照常重来。
             synced = lastWithdrawal == mark ? (context.rev, Date()) : nil
-            let missing = entries.filter { !placed.contains($0.id) && !isWithdrawn($0.itemId, since: mark) }.count
+            let missing = entries.filter { actualById[$0.id] != wanted[$0.id] && !isWithdrawn($0.itemId, since: mark) }.count
             problem = missing == 0 ? nil : "有 \(missing) 条提醒没能排进系统"
         } catch is CancellationError {
         } catch {

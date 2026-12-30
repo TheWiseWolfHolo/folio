@@ -38,9 +38,15 @@ private actor ReminderServer: ReminderActing {
         return stored
     }
 
-    func snooze(_ itemId: String, to remindAt: String) throws -> FolioItem {
+    func snooze(_ item: FolioItem, to remindAt: String) throws -> FolioItem {
         if let failure { throw failure }
-        calls.append("snooze " + itemId)
+        if let interruption {
+            interruption(&stored)
+            stored.etag = "\"changed\""
+            self.interruption = nil
+        }
+        guard item.etag == stored.etag else { throw FolioAPIError.server(status: 412, type: "precondition_failed", message: "") }
+        calls.append("snooze " + item.id)
         stored.remindAt = remindAt
         if losesReply {
             losesReply = false
@@ -460,5 +466,76 @@ final class ReminderTests: XCTestCase {
         }
         XCTAssertEqual(Set(outbox.pending(for: home).map(\.itemId)), ["itm_1", "itm_2"])
         XCTAssertEqual(outbox.pending(for: elsewhere).count, 1)
+    }
+
+    // MARK: 审计回归
+
+    func testSubSecondRescheduleRejectsStaleOfflineComplete() async throws {
+        XCTAssertFalse(QueuedReminderAction.isSame("2027-01-15T08:00:00.000Z", "2027-01-15T08:00:00.900Z"))
+        XCTAssertTrue(QueuedReminderAction.isSame("2027-01-15T08:00:00.000Z", "2027-01-15T16:00:00+08:00"))
+        let item = try Fixture.item { $0.remindAt = "2027-01-15T08:00:00.900Z" }
+        let server = ReminderServer(item)
+        try outbox.enqueue(.complete(item.id, workspace: home, sourceRemindAt: "2027-01-15T08:00:00.000Z", now: now))
+        let report = await outbox.flush(using: server, workspace: home, now: now)
+        let calls = await server.calls
+        XCTAssertEqual(Array(report.settled.values), [.dropped("提醒时间在别处改过")])
+        XCTAssertEqual(calls, [])
+    }
+
+    func testConflictWhileSnoozingDropsStaleActionInsteadOfOverwriting() async throws {
+        let item = try Fixture.item { $0.remindAt = "2027-01-15T08:00:00.000Z" }
+        let server = ReminderServer(item)
+        await server.interruptNextWrite { $0.remindAt = "2027-01-15T11:00:00.000Z" }
+        try outbox.enqueue(.snooze(item.id, to: now.addingTimeInterval(3600), workspace: home, sourceRemindAt: item.remindAt, now: now))
+        let report = await outbox.flush(using: server, workspace: home, now: now)
+        let saved = try await server.item(item.id), calls = await server.calls
+        XCTAssertEqual(Array(report.settled.values), [.dropped("提醒时间在别处改过")])
+        XCTAssertEqual(calls, [])
+        XCTAssertEqual(saved.remindAt, "2027-01-15T11:00:00.000Z")
+    }
+
+    func testMayRestoreRefusesAmbiguousErrorsAndPrivacySwitches() {
+        var makePrivate = ItemPatch()
+        makePrivate[.visibility] = .string("private")
+        XCTAssertFalse(ReminderPlan.mayRestore(patch: makePrivate, after: FolioAPIError.offline))
+        XCTAssertFalse(ReminderPlan.mayRestore(patch: makePrivate, after: FolioAPIError.server(status: 400, type: "validation_error", message: "")))
+
+        var movePrivate = ItemPatch()
+        movePrivate[.listSlug] = .string("private")
+        XCTAssertFalse(ReminderPlan.mayRestore(patch: movePrivate, after: FolioAPIError.server(status: 400, type: "validation_error", message: "")))
+
+        let close = ItemPatch(status: .done)
+        XCTAssertFalse(ReminderPlan.mayRestore(patch: close, after: FolioAPIError.offline))
+        XCTAssertFalse(ReminderPlan.mayRestore(patch: close, after: FolioAPIError.server(status: 503, type: "internal_error", message: "")))
+        XCTAssertFalse(ReminderPlan.mayRestore(patch: close, after: FolioAPIError.server(status: 412, type: "etag_mismatch", message: "")))
+        XCTAssertFalse(ReminderPlan.mayRestore(patch: close, after: FolioAPIError.server(status: 404, type: "not_found", message: "")))
+        XCTAssertTrue(ReminderPlan.mayRestore(patch: close, after: FolioAPIError.server(status: 400, type: "validation_error", message: "")))
+    }
+
+    func testWidgetCompletionWithdrawsLocalReminder() async throws {
+        actor WidgetEditor: ItemEditing {
+            var stored: FolioItem
+            init(_ item: FolioItem) { stored = item }
+            func item(_ id: String) async throws -> FolioItem { stored }
+            func updateItem(_ id: String, patch: ItemPatch, etag: String) async throws -> FolioItem {
+                if patch[.status] == .string("done") { stored.status = .done }
+                return stored
+            }
+        }
+        final class Box { var ids: [String] = [] }
+        let item = try Fixture.item { $0.remindAt = "2030-01-01T12:00:00.000Z" }
+        let box = Box()
+        let updated = try await HeadlessActions.completeFromWidget(done: true, itemId: item.id, workspace: home,
+                                                                   using: WidgetEditor(item)) { box.ids.append($0) }
+        XCTAssertEqual(updated.status, .done)
+        XCTAssertEqual(box.ids, [ReminderPlan.identifier(for: item.id, workspace: home)])
+    }
+
+    func testEntriesKeepingPreservedRespectsSixtyCap() {
+        let items = (1...60).map { entry(String(format: "itm_%02d", $0), after: Double($0) * 60) }
+        let kept = ReminderPlan.entriesKeepingPreserved(from: items, excludedItemIds: ["itm_01"], preservedCount: 2)
+        XCTAssertEqual(kept.count, 58)
+        XCTAssertFalse(kept.contains { $0.itemId == "itm_01" })
+        XCTAssertEqual(kept.first?.itemId, "itm_02")
     }
 }

@@ -521,12 +521,14 @@ final class AppModel {
 
     // MARK: 附件
 
-    /// 先写进磁盘再上传。写不进去时返回假，内容留在界面上。
+    /// 先写进磁盘再上传。写不进去或已经换了工作区时返回假。
     /// `isPrivate` 看编辑稿此刻的状态，刚打开私密、还没存下的也算。
-    func attach(_ drafts: [AttachmentDraft], to item: FolioItem, isPrivate: Bool) -> Bool {
+    func attach(_ drafts: [AttachmentDraft], to item: FolioItem, isPrivate: Bool,
+                expectedWorkspace: String, expectedEpoch: Int) -> Bool {
+        guard epoch == expectedEpoch, let workspace = credential?.workspace, workspace == expectedWorkspace else { return false }
         do {
             for draft in drafts {
-                try AttachmentOutbox.shared.enqueue(draft, owner: .item(item.id), isPrivate: isPrivate || item.isPrivate, workspace: credential?.workspace)
+                try AttachmentOutbox.shared.enqueue(draft, owner: .item(item.id), isPrivate: isPrivate || item.isPrivate, workspace: workspace)
             }
         } catch {
             say("手机存储写不进去，附件没有存下", .problem)
@@ -817,7 +819,7 @@ final class AppModel {
             return nil
         case .failure(let error):
             replace(original)
-            restoreReminder(original.id)
+            if ReminderPlan.mayRestore(patch: patch, after: error) { restoreReminder(original.id) }
             fail(error)
             return nil
         }
@@ -827,16 +829,17 @@ final class AppModel {
     func save(_ id: String, patch: ItemPatch, etag: String) async throws -> ItemEditReply {
         guard let api, let workspace = credential?.workspace else { throw FolioAPIError.notPaired }
         // 要转私密、关闭或改提醒，旧通知先撤，不等服务器回应。
-        if patch[.visibility] == .string(Visibility.restricted.rawValue) || patch[.status] != nil || patch[.remindAt] != nil {
-            reminders.withdraw(id, workspace: workspace)
-        }
+        let withdrew = patch[.visibility] == .string(Visibility.restricted.rawValue)
+            || patch[.listSlug] == .string("private")
+            || patch[.status] != nil || patch[.remindAt] != nil
+        if withdrew { reminders.withdraw(id, workspace: workspace) }
         guard let result = await change({ try await api.editItem(id, patch: patch, etag: etag) }) else { throw CancellationError() }
         do {
             let reply = try result.get()
             replace(reply.item)
             return reply
         } catch {
-            restoreReminder(id)
+            if withdrew, ReminderPlan.mayRestore(patch: patch, after: error) { restoreReminder(id) }
             throw error
         }
     }

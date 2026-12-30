@@ -601,7 +601,8 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
       z.object({ preset: z.enum(['1h', 'tonight', 'tomorrow_9am']) }).strict(),
       z.object({ remindAt: ReminderTimeSchema }).strict(),
     ]).parse(await c.req.json());
-    const { item } = await snooze(engine, principal, c.req.param('itemId'), input);
+    const ifMatch = c.req.header('if-match') ?? undefined;
+    const { item } = await snooze(engine, principal, c.req.param('itemId'), input, ifMatch);
     return c.json({ ok: true, item });
   });
 

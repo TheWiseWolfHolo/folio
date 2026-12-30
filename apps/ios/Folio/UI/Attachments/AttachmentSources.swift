@@ -4,12 +4,16 @@ import UniformTypeIdentifiers
 
 /// 选照片和选文件的系统面板，记录面板和详情页共用。图片先压缩再交出来。
 private struct AttachmentSources: ViewModifier {
+    /// 选照片和选文件的系统面板，记录面板和详情页共用。图片先压缩再交出来。
     @Binding var isPickingPhotos: Bool
     @Binding var isPickingFiles: Bool
     let limit: Int
+    /// 工作区切换时递增，取消还在路上的异步导入。
+    let epoch: Int
     /// 第二个参数是没能收下的原因，没有就是空。
     let add: ([AttachmentDraft], String?) -> Void
     @State private var photos: [PhotosPickerItem] = []
+    @State private var tasks: [UUID: Task<Void, Never>] = [:]
 
     func body(content: Content) -> some View {
         content
@@ -17,36 +21,56 @@ private struct AttachmentSources: ViewModifier {
                           matching: .images, preferredItemEncoding: .current)
             .fileImporter(isPresented: $isPickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 guard case .success(let files) = result, !files.isEmpty else { return }
-                Task { await importFiles(files) }
+                start { await importFiles(files) }
             }
             .onChange(of: photos) { _, picked in
                 guard !picked.isEmpty else { return }
                 photos = []
-                Task { await importPhotos(picked) }
+                start { await importPhotos(picked) }
             }
+            .onChange(of: epoch) { cancelAll() }
+            .onDisappear { cancelAll() }
+    }
+
+    private func start(_ work: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        tasks[id] = Task {
+            await work()
+            tasks.removeValue(forKey: id)
+        }
+    }
+
+    private func cancelAll() {
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
     }
 
     private func importPhotos(_ picked: [PhotosPickerItem]) async {
         var drafts: [AttachmentDraft] = []
         for (index, item) in picked.enumerated() {
+            guard !Task.isCancelled else { return }
             guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+            guard !Task.isCancelled else { return }
             let name = picked.count == 1 ? "图片" : "图片 \(index + 1)"
             if let draft = await Task.detached(priority: .userInitiated, operation: { AttachmentDraft.image(data, name: name) }).value {
                 drafts.append(draft)
             }
         }
+        guard !Task.isCancelled else { return }
         add(drafts, drafts.count == picked.count ? nil : "有 \(picked.count - drafts.count) 张照片读不出来")
     }
 
     private func importFiles(_ files: [URL]) async {
         var drafts: [AttachmentDraft] = [], problem = files.count > limit ? "最多再加 \(limit) 个，后面的没有加上" : nil
         for file in files.prefix(limit) {
+            guard !Task.isCancelled else { return }
             switch await Task.detached(priority: .userInitiated, operation: { Self.read(file) }).value {
             case .success(let draft): drafts.append(draft)
             case .failure(.tooLarge): problem = "「\(file.lastPathComponent)」超过 15 MB，放不进来"
             case .failure(.unreadable): problem = "「\(file.lastPathComponent)」读不出来"
             }
         }
+        guard !Task.isCancelled else { return }
         add(drafts, problem)
     }
 
@@ -70,9 +94,9 @@ private struct AttachmentSources: ViewModifier {
 }
 
 extension View {
-    func attachmentSources(photos: Binding<Bool>, files: Binding<Bool>, limit: Int = AttachmentDraft.maxCount,
+    func attachmentSources(photos: Binding<Bool>, files: Binding<Bool>, limit: Int = AttachmentDraft.maxCount, epoch: Int = 0,
                            add: @escaping ([AttachmentDraft], String?) -> Void) -> some View {
-        modifier(AttachmentSources(isPickingPhotos: photos, isPickingFiles: files, limit: limit, add: add))
+        modifier(AttachmentSources(isPickingPhotos: photos, isPickingFiles: files, limit: limit, epoch: epoch, add: add))
     }
 }
 

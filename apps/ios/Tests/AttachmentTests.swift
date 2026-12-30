@@ -258,6 +258,12 @@ final class AttachmentTests: XCTestCase {
         XCTAssertEqual(adopted.map(\.idempotencyKey), ["ios-lost"])
         XCTAssertEqual(adopted.first?.visibility, .restricted)
         XCTAssertEqual(adopted.first?.hasAttachments, true)
+        XCTAssertFalse(adopted.first?.rawText.contains("截图") == true, "私密孤立附件补建记录时不能把文件名写进正文")
+    }
+
+    func testItemAttachmentRefusesNilWorkspace() {
+        XCTAssertThrowsError(try outbox.enqueue(photo("体检单.jpg"), owner: .item("itm_1"), isPrivate: true, workspace: nil))
+        XCTAssertTrue(outbox.pending(for: home).isEmpty)
     }
 
     // MARK: 内容
@@ -279,10 +285,12 @@ final class AttachmentTests: XCTestCase {
 
     func testFilenameCannotEscapeOrInject() {
         XCTAssertEqual(AttachmentDraft(filename: "../../a\r\nb.png", mimeType: "image/png", data: Data([1])).filename, ".._.._a_b.png")
-        XCTAssertEqual(AttachmentDraft(filename: "", mimeType: "text/plain", data: Data([1])).filename, "附件")
+        XCTAssertEqual(AttachmentDraft(filename: "", mimeType: "text/plain", data: Data([1])).filename, "attachment")
         XCTAssertEqual(AttachmentDraft.cleaned("合同<终稿>\"v2\"?*.pdf"), "合同_终稿_v2_.pdf")
+        let medium = String(repeating: "a", count: 130) + ".pdf"
+        XCTAssertEqual(AttachmentDraft.cleaned(medium), medium, "134 码元在服务端 180 上限以内，完整保留")
         let long = AttachmentDraft.cleaned(String(repeating: "长", count: 200) + ".pdf")
-        XCTAssertEqual(long, String(repeating: "长", count: 120), "留开头，不留末尾")
+        XCTAssertEqual(long, String(repeating: "长", count: 180), "与服务端 180 UTF-16 码元上限对齐")
     }
 
     func testImageIsShrunkStraightFromTheFile() throws {

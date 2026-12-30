@@ -136,6 +136,17 @@ enum HeadlessActions {
         }
     }
 
+    /// 小组件勾选完成后立刻清理对应工作区的本地提醒，不等主 App 重新打开。
+    @discardableResult
+    static func completeFromWidget(done: Bool, itemId: String, workspace: String, using editor: some ItemEditing,
+                                   withdraw: (String) -> Void = ReminderPlan.withdrawLocal(identifier:)) async throws -> FolioItem {
+        let item = try await setDone(done, itemId: itemId, using: editor)
+        if item.status.isClosed {
+            withdraw(ReminderPlan.identifier(for: item.id, workspace: workspace))
+        }
+        return item
+    }
+
     enum CaptureOutcome: Equatable, Sendable {
         case saved(CaptureOutbox.Delivery)
         case queued

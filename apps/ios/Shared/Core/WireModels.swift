@@ -194,8 +194,8 @@ struct RawCapture: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let receiptNo: Int
     let kind: CaptureKind
-    let rawText: String
-    let polishedText: String?
+    private(set) var rawText: String
+    private(set) var polishedText: String?
     let sourceChannel: String
     let sourceContext: String?
     let sourceUri: String?
@@ -211,6 +211,21 @@ struct RawCapture: Codable, Hashable, Identifiable, Sendable {
 
     var isPrivate: Bool { visibility == .restricted }
     var receiptLabel: String { "#" + String(format: "%03d", receiptNo) }
+
+    /// 把正文中顺带写入的私密附件文件名替换成通用占位，避免写进磁盘缓存。
+    func concealing(filenames: [String]) -> RawCapture {
+        let targets = Array(Set(filenames.filter { !$0.isEmpty && $0 != AttachmentRecord.concealedName }))
+            .sorted { $0.count > $1.count }
+        guard !targets.isEmpty else { return self }
+        var copy = self
+        for name in targets {
+            copy.rawText = copy.rawText.replacingOccurrences(of: name, with: AttachmentRecord.concealedName)
+            if let polished = copy.polishedText {
+                copy.polishedText = polished.replacingOccurrences(of: name, with: AttachmentRecord.concealedName)
+            }
+        }
+        return copy
+    }
 }
 
 struct MicroStep: Codable, Hashable, Identifiable, Sendable {
@@ -288,7 +303,7 @@ struct FolioItem: Codable, Hashable, Identifiable, Sendable {
     var steps: [MicroStep]?
     var annotations: [AgentAnnotation]?
 
-    var isPrivate: Bool { visibility == .restricted }
+    var isPrivate: Bool { visibility == .restricted || listSlug == "private" }
     var visibleSteps: [MicroStep] { (steps ?? []).filter { $0.acceptanceState != .dismissed } }
     var allTags: [String] { tags + aiTags.filter { !tags.contains($0) } }
 }
@@ -406,7 +421,7 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
     /// 含已经隐藏的分组，选分组时要自己排除。
     var lists: [ListBucket]
     let knownTags: [String]
-    let rawCaptures: [RawCapture]
+    var rawCaptures: [RawCapture]
     let todayItems: [FolioItem]
     let eveningItems: [FolioItem]
     var pendingProposals: [ChangeProposal]
@@ -430,14 +445,26 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
     }
 
     /// 私密附件只留编号和类型。写进磁盘的缓存一律用这份，上锁后内存里也换成这份。
-    /// 附件自己、所在条目、来源记录，有一处私密就算。
+    /// 附件自己、所在条目、来源记录，有一处私密就算；对应记录正文里如果带着这些文件名，也一并遮掉。
     func concealingAttachments() -> WorkspaceSnapshot {
         guard let attachments else { return self }
         let parents = Set(mergedItems().filter(\.isPrivate).map(\.id) + mergedCaptures().filter(\.isPrivate).map(\.id))
+        var captureNames: [String: [String]] = [:]
         var copy = self
         copy.attachments = attachments.map { record in
             let isPrivate = record.isPrivate || [record.itemId, record.captureId].contains { $0.map(parents.contains) == true }
+            if isPrivate, let captureId = record.captureId {
+                captureNames[captureId, default: []].append(record.filename)
+            }
             return isPrivate ? record.concealed : record
+        }
+        if !captureNames.isEmpty {
+            copy.rawCaptures = copy.rawCaptures.map { capture in
+                captureNames[capture.id].map { capture.concealing(filenames: $0) } ?? capture
+            }
+            copy.allCaptures = copy.allCaptures.map { capture in
+                captureNames[capture.id].map { capture.concealing(filenames: $0) } ?? capture
+            }
         }
         return copy
     }

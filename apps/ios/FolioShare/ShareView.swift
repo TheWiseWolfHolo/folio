@@ -107,7 +107,7 @@ struct ShareView: View {
         guard canSave else { return }
         stage = .saving
         let host = content.url.flatMap { URL(string: $0)?.host() }
-        let capture = QueuedCapture(rawText: isEmpty ? content.imageCaption : text, kind: content.kind, sourceChannel: "ios_share",
+        let capture = QueuedCapture(rawText: isEmpty ? content.imageCaption(isPrivate: isPrivate) : text, kind: content.kind, sourceChannel: "ios_share",
                                     sourceContext: content.url == nil ? nil : content.title ?? host, sourceUri: content.url,
                                     isPrivate: isPrivate, hasAttachments: !content.images.isEmpty)
         do {

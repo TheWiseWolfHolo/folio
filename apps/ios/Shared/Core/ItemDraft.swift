@@ -134,7 +134,7 @@ struct ItemDraft: Equatable, Sendable {
     /// 刚打开私密、服务端还不知道。这时往外发的任何内容都要连同私密一起发。
     var isTurningPrivate: Bool { !base.isPrivate && visibility == .restricted }
     /// 新加的内容按哪种存。打开私密马上算，关掉私密要等服务端存下才算。
-    var isPrivate: Bool { base.isPrivate || visibility == .restricted }
+    var isPrivate: Bool { base.isPrivate || visibility == .restricted || listSlug == "private" }
 
     var touched: [Field] { Field.allCases.filter { value($0) != ItemDraft(base).value($0) } }
     var isDirty: Bool { !touched.isEmpty }
@@ -162,9 +162,19 @@ struct ItemDraft: Equatable, Sendable {
     mutating func rebase(onto latest: FolioItem) -> [Field] {
         let mine = touched
         let before = ItemDraft(base), theirs = ItemDraft(latest)
-        let conflicts = mine.filter { theirs.value($0) != before.value($0) && theirs.value($0) != value($0) }
+        var conflicts = mine.filter { theirs.value($0) != before.value($0) && theirs.value($0) != value($0) }
         var merged = theirs
         for field in mine { merged.copy(field, from: self) }
+        // 别处把私密条目改回了公开：本机还有未存输入且仍打算保持私密时，不能静默跟着公开。
+        let wantsPrivate = visibility == .restricted || listSlug == "private"
+        if !mine.isEmpty && before.isPrivate && wantsPrivate && !theirs.isPrivate {
+            if !conflicts.contains(.visibility) { conflicts.append(.visibility) }
+            merged.visibility = visibility
+            if listSlug == "private" && theirs.listSlug != "private" {
+                if !conflicts.contains(.listSlug) { conflicts.append(.listSlug) }
+                merged.listSlug = listSlug
+            }
+        }
         self = merged
         return conflicts
     }

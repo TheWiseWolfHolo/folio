@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import UserNotifications
 
 enum ReminderPreset: String, CaseIterable, Codable, Hashable, Sendable {
     case oneHour = "1h"
@@ -99,6 +100,33 @@ struct ReminderPlan: Equatable, Sendable {
         return !snoozes.contains {
             $0.kind == .snooze && $0.itemId == item.id && QueuedReminderAction.isSame($0.remindAt, remindAt) && $0.accepts(item.remindAt)
         }
+    }
+
+    /// 提前撤回本地通知后，只有在服务端明确拒收且不涉及转私密、冲突或已删除时，才能照本地旧条目排回去。
+    /// 网络超时、5xx 或 412 时服务端可能已落盘，绝不能重新排回旧公开标题。
+    static func mayRestore(patch: ItemPatch, after error: Error) -> Bool {
+        if patch[.visibility] == .string(Visibility.restricted.rawValue) || patch[.listSlug] == .string("private") {
+            return false
+        }
+        guard case .server(let status, _, _) = error as? FolioAPIError else { return false }
+        return status == 400 || status == 403 || status == 422
+    }
+
+    /// 供主 App 和小组件共用：当场撤掉待发和已送达的提醒通知。
+    static func withdrawLocal(identifier: String) {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        center.removeDeliveredNotifications(withIdentifiers: [identifier])
+    }
+
+    static func withdrawLocal(itemId: String, workspace: String) {
+        withdrawLocal(identifier: identifier(for: itemId, workspace: workspace))
+    }
+
+    /// 在普通同步里，排除本次开始后被撤回或由本地临时排好的条目，并把本地保留条数算进 60 条上限。
+    static func entriesKeepingPreserved(from entries: [Entry], excludedItemIds: Set<String>, preservedCount: Int) -> [Entry] {
+        let budget = max(0, limit - max(0, preservedCount))
+        return Array(entries.filter { !excludedItemIds.contains($0.itemId) }.prefix(budget))
     }
 
     /// 单独给一个条目排，用本机已知的内容。已关闭、没设提醒或已经过点的返回空，有没送达的推迟就按推迟后的时间。

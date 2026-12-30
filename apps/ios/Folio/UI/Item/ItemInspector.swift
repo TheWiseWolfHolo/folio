@@ -48,7 +48,7 @@ struct ItemInspector: View {
         .presentationDetents([.large])
         .interactiveDismissDisabled(draft?.isDirty == true)
         .task { await load() }
-        .onChange(of: draft?.isTurningPrivate) { _, isTurning in if isTurning == true { Task { await goPrivate() } } }
+        .onChange(of: draft?.isTurningPrivate) { _, isTurning in if isTurning == true, conflicts.isEmpty { Task { await goPrivate() } } }
         .confirmationDialog("改动还没存", isPresented: $isLeaving, titleVisibility: .visible) {
             if conflicts.isEmpty, !isLocked { Button("存下再关") { Task { if await save() { dismiss() } } } }
             Button("放弃改动", role: .destructive) { dismiss() }
@@ -401,7 +401,7 @@ struct ItemInspector: View {
         func scoped(_ draft: ItemDraft) -> ItemDraft { fields.map { draft.keeping(only: $0) } ?? draft }
         // 备注正在自动存的时候点了「存」，等它存完再继续，不把这一下丢掉。
         while isSaving { try? await Task.sleep(for: .milliseconds(50)) }
-        guard conflicts.isEmpty, var current = draft.map { scoped($0) }, current.isValid else { return false }
+        guard conflicts.isEmpty, var current = draft.map({ scoped($0) }), current.isValid else { return false }
         isSaving = true
         problem = nil
         defer { isSaving = false }
@@ -426,7 +426,7 @@ struct ItemInspector: View {
                     return false
                 }
                 let clashes = draft?.rebase(onto: latest) ?? []
-                guard clashes.isEmpty, let rebased = draft.map { scoped($0) } else {
+                guard clashes.isEmpty, let rebased = draft.map({ scoped($0) }) else {
                     conflicts = clashes
                     Haptics.warning()
                     return false
