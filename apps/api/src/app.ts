@@ -16,12 +16,13 @@ import {
   OWNER_PRINCIPAL,
   ReminderTimeSchema,
   revokeCapabilityToken,
+  sha256Hex,
   signSessionCookie,
-  updateCapabilityToken,
   verifyCloudflareAccessJwt,
   verifyOwnerPassphrase,
   verifySessionCookie,
   type AuthPrincipal,
+  type ByteRange,
   type Horizon,
   type ItemKind,
   type ItemStatus,
@@ -41,7 +42,9 @@ export interface ReleaseObjectResult {
 }
 
 export interface ReleasesBucketStore {
-  get(key: string): Promise<ReleaseObjectResult | null>;
+  /** Ranged reads return only the requested bytes. size always denotes the complete object. */
+  get(key: string, opts?: { range: ByteRange }): Promise<ReleaseObjectResult | null>;
+  head?(key: string): Promise<{ size: number; etag: string; contentType?: string } | null>;
 }
 
 export interface FolioAppDeps {
@@ -151,6 +154,91 @@ function isSameOriginCheck(c: Context, opts: { requireOrigin: boolean; allowDevL
   }
 }
 
+function matchesEtag(value: string | undefined, etag: string): boolean {
+  if (!value) return false;
+  if (value.trim() === '*') return true;
+  const tags = value.match(/(?:W\/)?"[^"]*"/gi);
+  return tags?.some(tag => tag.replace(/^W\//i, '') === etag.replace(/^W\//i, '')) ?? false;
+}
+
+function parseRange(value: string, size: number): ByteRange | null {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(value.trim());
+  if (!match || size <= 0) return null;
+  if (!match[1]) {
+    const length = Math.min(Number(match[2]), size);
+    return length > 0 ? { offset: size - length, length } : null;
+  }
+  const offset = Number(match[1]);
+  const end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+  return offset <= end ? { offset, length: end - offset + 1 } : null;
+}
+
+async function download(
+  c: Context, headers: Headers, size: number, etag: string,
+  read: (range?: ByteRange) => Promise<ReleaseObjectResult['body']>, allowRange = true
+) {
+  headers.set('ETag', etag);
+  if (allowRange) headers.set('Accept-Ranges', 'bytes');
+  const value = allowRange ? c.req.header('Range') : undefined;
+  if (value === undefined && matchesEtag(c.req.header('If-None-Match'), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  const range = value === undefined ? undefined : parseRange(value, size);
+  if (range === null) {
+    headers.set('Content-Range', `bytes */${size}`);
+    headers.set('Cache-Control', 'no-store');
+    return new Response(null, { status: 416, headers });
+  }
+  if (range) headers.set('Content-Range', `bytes ${range.offset}-${range.offset + range.length - 1}/${size}`);
+  headers.set('Content-Length', String(range?.length ?? size));
+  const body = await read(range);
+  return new Response(body as ConstructorParameters<typeof Response>[0], { status: range ? 206 : 200, headers });
+}
+
+async function releaseResponse(c: Context, store: ReleasesBucketStore, key: string, filename?: string) {
+  const missing = () => new FolioError({
+    message: filename ? 'Update package not found.' : 'No release published yet for this platform.',
+    type: 'not_found', httpStatus: 404, exitCode: 3,
+  });
+  const headers = new Headers({
+    'Cache-Control': filename ? 'private, max-age=31536000, immutable' : 'no-store, no-cache, must-revalidate',
+    'Content-Type': filename ? 'application/octet-stream' : 'application/json; charset=utf-8',
+  });
+  if (filename) headers.set('Content-Disposition', `attachment; filename="${filename}"`);
+  const quote = (tag: string) => /^(?:W\/)?"[^"]*"$/.test(tag) ? tag : `"${tag}"`;
+
+  // R2 can answer validators and unsatisfiable ranges without opening the body.
+  if (store.head && (c.req.header('If-None-Match') !== undefined || (filename && c.req.header('Range') !== undefined))) {
+    const meta = await store.head(key);
+    if (!meta) throw missing();
+    if (filename && meta.contentType) headers.set('Content-Type', meta.contentType);
+    return download(c, headers, meta.size, quote(meta.etag), async range => {
+      const obj = await store.get(key, range ? { range } : undefined);
+      if (!obj) throw missing();
+      if (obj.etag && quote(obj.etag) !== quote(meta.etag)) {
+        if (obj.body instanceof ReadableStream) await obj.body.cancel();
+        throw new FolioError({ message: 'Release changed during download.', type: 'etag_mismatch', httpStatus: 412, exitCode: 5 });
+      }
+      return obj.body;
+    }, !!filename);
+  }
+
+  const obj = await store.get(key);
+  if (!obj) throw missing();
+  if (filename && obj.contentType) headers.set('Content-Type', obj.contentType);
+  if (obj.body instanceof ReadableStream && obj.etag && obj.size !== undefined && c.req.header('Range') === undefined) {
+    const response = await download(c, headers, obj.size, quote(obj.etag), async () => obj.body, !!filename);
+    if (response.status === 304) await obj.body.cancel();
+    return response;
+  }
+  // Legacy stores only supply get(key). Derive missing metadata from the full in-memory object.
+  const bytes = obj.body instanceof Uint8Array ? obj.body
+    : new Uint8Array(obj.body instanceof ArrayBuffer ? obj.body : await new Response(obj.body).arrayBuffer());
+  const etag = quote(obj.etag ?? await sha256Hex(bytes));
+  return download(c, headers, bytes.byteLength, etag,
+    async range => range ? bytes.subarray(range.offset, range.offset + range.length) : bytes, !!filename);
+}
+
 export function createFolioApp(deps: FolioAppDeps): Hono {
   const app = new Hono();
   const { engine, tokenPepper, sessionSecret } = deps;
@@ -209,7 +297,9 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
         });
       }
       const rawToken = authHeader.slice(7).trim();
-      return authenticateBearerToken(engine.db, tokenPepper, rawToken, { surface: opts.surface ?? 'http' });
+      return authenticateBearerToken(engine.db, tokenPepper, rawToken, {
+        surface: opts.surface ?? 'http', waitUntil: deps.waitUntil,
+      });
     }
 
     // Never allow cookie auth on /mcp (MCP must authenticate with explicit Bearer capability token)
@@ -488,28 +578,12 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
 
   app.get('/api/v1/snapshot', async (c) => {
     const principal = await resolvePrincipal(c);
-    const snap = await engine.getContextSnapshot(principal!);
-    const isOwner = isOwnerPrincipal(principal!);
-    const [allLists, allItems, allCaptures, runs, attachments] = await Promise.all([
-      isOwner ? engine.listLists(principal!, { includeArchived: true }) : Promise.resolve(snap.lists),
-      engine.queryItems(principal!, { limit: 200, includeChildren: true }),
-      isOwner || principal!.scopes.has('capture:read')
-        ? engine.listCaptures(principal!, { limit: 100 })
-        : Promise.resolve([]),
-      isOwner || principal!.scopes.has('tasks:read')
-        ? engine.listAgentRuns(principal!, 30)
-        : Promise.resolve([]),
-      engine.listAttachments(principal!, { limit: 200 }),
-    ]);
-    return c.json({
-      ok: true,
-      ...snap,
-      lists: allLists,
-      allItems,
-      allCaptures,
-      runs,
-      attachments,
-    });
+    const validator = c.req.header('If-None-Match');
+    const { etag, snapshot } = await engine.getWorkspaceSnapshot(
+      principal!, validator ? tag => matchesEtag(validator, tag) : undefined);
+    c.header('Cache-Control', 'private, no-cache');
+    c.header('ETag', etag);
+    return snapshot ? c.json({ ok: true, ...snapshot }) : c.body(null, 304);
   });
 
   app.get('/api/v1/search', async (c) => {
@@ -822,22 +896,8 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     const principal = await resolvePrincipal(c);
     assertHumanOnly(principal!, 'tokens:admin');
     const tokenId = c.req.param('id');
-    const body = (await c.req.json()) as { scopes?: string[]; [k: string]: unknown };
-    if (!isOwnerPrincipal(principal!)) {
-      const existingList = await listCapabilityTokens(engine.db);
-      const target = existingList.find((t) => t.id === tokenId || t.keyId === tokenId);
-      const requested = Array.isArray(body.scopes) ? body.scopes : [];
-      const escalated = requested.filter((s) => !principal!.scopes.has(s as never));
-      if (target?.kind === 'pat' || escalated.length > 0) {
-        throw new FolioError({
-          message: 'Cannot grant privileges broader than the issuing principal.',
-          type: 'privilege_escalation_blocked',
-          httpStatus: 403,
-          exitCode: 4,
-        });
-      }
-    }
-    const record = await updateCapabilityToken(engine.db, tokenId, body);
+    const body = await c.req.json();
+    const record = await engine.updateToken(principal!, tokenId, body);
     return c.json({ ok: true, record });
   });
 
@@ -904,16 +964,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     if (!deps.releasesStore) {
       throw new FolioError({ message: 'No release update source configured.', type: 'not_found', httpStatus: 404, exitCode: 3 });
     }
-    const obj = await deps.releasesStore.get(`${platform}/latest.json`);
-    if (!obj) {
-      throw new FolioError({ message: 'No release published yet for this platform.', type: 'not_found', httpStatus: 404, exitCode: 3 });
-    }
-    const headers = new Headers();
-    headers.set('Content-Type', 'application/json; charset=utf-8');
-    headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
-    if (typeof obj.size === 'number') headers.set('Content-Length', String(obj.size));
-    if (obj.etag) headers.set('ETag', obj.etag);
-    return new Response(obj.body as ConstructorParameters<typeof Response>[0], { status: 200, headers });
+    return releaseResponse(c, deps.releasesStore, `${platform}/latest.json`);
   });
 
   app.get('/api/v1/updates/:platform/packages/:filename', async (c) => {
@@ -941,17 +992,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     if (!deps.releasesStore) {
       throw new FolioError({ message: 'No release update source configured.', type: 'not_found', httpStatus: 404, exitCode: 3 });
     }
-    const obj = await deps.releasesStore.get(`${platform}/packages/${filename}`);
-    if (!obj) {
-      throw new FolioError({ message: 'Update package not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
-    }
-    const headers = new Headers();
-    headers.set('Content-Type', obj.contentType || 'application/octet-stream');
-    headers.set('Cache-Control', 'private, max-age=300');
-    headers.set('Content-Disposition', `attachment; filename="${filename}"`);
-    if (typeof obj.size === 'number') headers.set('Content-Length', String(obj.size));
-    if (obj.etag) headers.set('ETag', obj.etag);
-    return new Response(obj.body as ConstructorParameters<typeof Response>[0], { status: 200, headers });
+    return releaseResponse(c, deps.releasesStore, `${platform}/packages/${filename}`, filename);
   });
 
   // ==================== BINARY R2 ATTACHMENTS (IMAGES, AUDIO NOTES, FILES) ====================
@@ -1056,22 +1097,27 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
 
   app.get('/api/v1/attachments/:id/blob', async (c) => {
     const principal = await resolvePrincipal(c);
-    const { record, bytes } = await engine.getAttachmentBlob(principal!, c.req.param('id'));
+    const { record, read } = await engine.openAttachmentBlob(principal!, c.req.param('id'));
     const headers = new Headers();
     const baseMime = record.mimeType.split(';')[0]!.trim().toLowerCase();
     const isSafeInline = SAFE_INLINE_MIMES.has(baseMime);
     headers.set('Content-Type', isSafeInline ? baseMime : 'application/octet-stream');
     headers.set('X-Content-Type-Options', 'nosniff');
     headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
-    headers.set('Cache-Control', record.encrypted ? 'private, no-store' : 'private, max-age=3600');
     const asciiFallback = record.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_') || 'attachment';
     const encodedName = encodeURIComponent(record.filename).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
     headers.set(
       'Content-Disposition',
       `${isSafeInline ? 'inline' : 'attachment'}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
     );
-    headers.set('Content-Length', String(bytes.byteLength));
-    return new Response(bytes as unknown as ConstructorParameters<typeof Response>[0], { status: 200, headers });
+    if (record.encrypted) {
+      headers.set('Cache-Control', 'private, no-store');
+      headers.set('Pragma', 'no-cache');
+      headers.set('Content-Length', String(record.sizeBytes));
+      return new Response(await read() as ConstructorParameters<typeof Response>[0], { status: 200, headers });
+    }
+    headers.set('Cache-Control', 'private, max-age=86400, immutable');
+    return download(c, headers, record.sizeBytes, `"${record.sha256}"`, read);
   });
 
   app.delete('/api/v1/attachments/:id', async (c) => {

@@ -842,6 +842,131 @@ test('encrypted backup includes complete attachment inventory and verified count
   assert.equal(restored.items[0].steps[0].title, 'step');
 });
 
+test('queryItems hydrates 200 items with two ordered child reads, including encrypted and empty children', async t => {
+  const h = await createTestHarness();
+  t.after(h.cleanup);
+  const { engine, db } = h;
+  const owner = OWNER_PRINCIPAL;
+  const expected = [];
+  for (const visibility of ['standard', 'private']) {
+    const item = await engine.createItem(owner, {
+      title: visibility, visibility, steps: [{ title: visibility + ' 1' }, { title: visibility + ' 2' }],
+    });
+    await engine.annotateItem(owner, { itemId: item.id, annotationContent: 'first ' + visibility });
+    await engine.annotateItem(owner, { itemId: item.id, annotationContent: 'second ' + visibility });
+    expected.push(await engine.getItemDetail(owner, item.id));
+  }
+  await db.batch(Array.from({ length: 198 }, (_, i) => ({
+    sql: `INSERT INTO items(id,kind,title,sort_rank,etag,created_by_actor_id,created_at,moved_at,updated_at)
+          VALUES(?1,'task','empty','000','etag','act_owner',?2,?2,?2)`, params: ['empty' + i, new Date().toISOString()],
+  })));
+  const reads = t.mock.method(db, 'all');
+  const items = await engine.queryItems(owner, { includeChildren: true, limit: 200 });
+  assert.equal(items.length, 200);
+  assert.equal(reads.mock.callCount(), 3);
+  for (const table of ['steps', 'annotations']) {
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0].includes('FROM ' + table + ' ')).length, 1);
+  }
+  for (const detail of expected) assert.deepEqual(items.find(item => item.id === detail.id), detail);
+  assert.equal(items.filter(item => !item.steps.length && !item.annotations.length).length, 198);
+});
+
+test('token usage is asynchronous and throttled for 60 seconds, even across parallel requests', async t => {
+  const h = await createTestHarness();
+  t.after(h.cleanup);
+  const { db, pepper } = h;
+  const { plaintextToken, record } = await createCapabilityToken(db, pepper, {
+    name: 'usage', kind: 'agt', scopes: ['tasks:read'],
+  });
+  const pending = [];
+  const auth = () => authenticateBearerToken(db, pepper, plaintextToken, { waitUntil: p => pending.push(p) });
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now);
+  const writes = t.mock.method(db, 'run');
+  await Promise.all([auth(), auth(), auth()]);
+  const results = await Promise.all(pending.splice(0));
+  assert.equal(results.reduce((n, r) => n + r.changes, 0), 1);
+  const firstCount = writes.mock.callCount();
+  clock.mock.mockImplementation(() => now + 60_000);
+  await auth();
+  assert.equal(writes.mock.callCount(), firstCount);
+  assert.equal(pending.length, 0);
+  clock.mock.mockImplementation(() => now + 60_001);
+  await auth();
+  assert.equal(pending.length, 1);
+  await Promise.all(pending.splice(0));
+  const usage = await db.get('SELECT last_used_at FROM tokens WHERE id = ?1', [record.id]);
+  assert.equal(Date.parse(usage.last_used_at), now + 60_001);
+  clock.mock.mockImplementation(() => now + 120_002);
+  const deferred = Promise.withResolvers();
+  writes.mock.mockImplementation(() => deferred.promise);
+  const warning = t.mock.method(console, 'warn', () => {});
+  assert.equal((await auth()).tokenId, record.id);
+  deferred.reject(new Error('usage write failed'));
+  await Promise.all(pending);
+  assert.equal(warning.mock.callCount(), 1);
+});
+
+test('schema version stamps only complete upgrades and skips all DDL on warm starts', async t => {
+  const db = new NodeSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  await db.run(`CREATE TABLE lists(id TEXT PRIMARY KEY, slug TEXT UNIQUE, name TEXT, ai_hidden INTEGER,
+    sort_rank TEXT, created_at TEXT, updated_at TEXT)`);
+  await db.run("INSERT INTO lists VALUES ('old','legacy','kept',0,'1','2020','2020')");
+  assert.equal((await db.get('PRAGMA user_version')).user_version, 0);
+  await runMigrations(db);
+  const version = (await db.get('PRAGMA user_version')).user_version;
+  assert.ok(version > 0);
+  assert.deepEqual(await db.get("SELECT name,icon,pinned,authored_by FROM lists WHERE id='old'"),
+    { name: 'kept', icon: 'folder', pinned: 0, authored_by: 'system' });
+  assert.ok(await db.get("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_audit_reverts'"));
+  const reads = t.mock.method(db, 'get');
+  const all = t.mock.method(db, 'all');
+  const batches = t.mock.method(db, 'batch');
+  const writes = t.mock.method(db, 'run');
+  await runMigrations(db);
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(all.mock.callCount() + batches.mock.callCount() + writes.mock.callCount(), 0);
+  await db.run('ALTER TABLE lists DROP COLUMN pinned');
+  await db.run('ALTER TABLE items DROP COLUMN recurrence_rule');
+  await runMigrations(db);
+  assert.equal((await db.get("SELECT pinned FROM lists WHERE id='old'")).pinned, 0);
+  assert.ok((await db.all('PRAGMA table_info(items)')).some(row => row.name === 'recurrence_rule'));
+  const empty = new NodeSqliteAdapter(':memory:');
+  t.after(() => empty.close());
+  await empty.run('PRAGMA user_version = ' + version);
+  await runMigrations(empty);
+  assert.ok(await empty.get("SELECT 1 FROM settings WHERE key='workspace_rev'"));
+});
+
+test('D1 avoids PRAGMA user_version writes, retains a completed schema marker and propagates unrelated failures', async t => {
+  const db = new NodeSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const d1 = {
+    dialect: 'cloudflare-d1',
+    async batch(stmts) {
+      for (const s of stmts) {
+        if (/pragma\s+user_version/i.test(s.sql)) throw new Error('D1 forbids PRAGMA user_version writes');
+      }
+      return db.batch(stmts);
+    },
+    run: db.run.bind(db),
+    all: db.all.bind(db),
+    async get(sql, params) {
+      if (/pragma_user_version/i.test(sql)) throw new Error('D1 should not query pragma_user_version');
+      return db.get(sql, params);
+    },
+  };
+  await runMigrations(d1);
+  const reads = t.mock.method(d1, 'get');
+  const batches = t.mock.method(d1, 'batch');
+  await runMigrations(d1);
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(batches.mock.callCount(), 0);
+  assert.ok(await db.get("SELECT 1 FROM settings WHERE key='schema_version'"));
+  await assert.rejects(runMigrations({ ...d1, async get() { throw new Error('D1 unavailable'); } }), /D1 unavailable/);
+});
+
 test('migration keeps legacy reminders human-owned and cancels outstanding deliveries on close, edit or delete', async t => {
   const db = new NodeSqliteAdapter(':memory:');
   t.after(() => db.close());

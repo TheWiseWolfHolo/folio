@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   ALL_SCOPES,
+  CloudflareR2BindingAdapter,
   createCapabilityToken,
   FolioEngine,
   hashOwnerPassphrase,
@@ -520,6 +521,8 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
       headers: { Cookie: cookieHeader },
     });
     assert.equal(ownerBlobRes.status, 200);
+    assert.equal(ownerBlobRes.headers.get('cache-control'), 'private, no-store');
+    assert.equal(ownerBlobRes.headers.get('pragma'), 'no-cache');
     const decryptedBytes = new Uint8Array(await ownerBlobRes.arrayBuffer());
     assert.deepEqual(Array.from(decryptedBytes), [0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
 
@@ -634,8 +637,211 @@ async function reminderFixture(t) {
     }
     return Response.json({ ok: true, result: { message_id: calls.length } });
   });
-  return { db, engine, telegram, bot, request, webhook, calls, fetchMock, wakeups, agent: agent.plaintextToken };
+  return { db, engine, app, tokenPepper, pat: pat.plaintextToken, telegram, bot, request, webhook, calls, fetchMock, wakeups, agent: agent.plaintextToken };
 }
+
+test('snapshot shares settings, lists, active items and children, validates scope before conditional reads', async t => {
+  const { app, engine, db, pat, agent, tokenPepper } = await reminderFixture(t);
+  const owner = OWNER_PRINCIPAL;
+  const get = (etag, token = pat) => app.request('https://todo.test/api/v1/snapshot', {
+    headers: { Authorization: 'Bearer ' + token, ...(etag ? { 'If-None-Match': etag } : {}) },
+  });
+  const item = await engine.createItem(owner, { title: 'private', listSlug: 'private', horizon: 'now', steps: [{ title: 'one' }] });
+  const { list } = await engine.createList(owner, { name: 'archived group' });
+  await engine.updateList(owner, list.slug, { archived: true });
+  await db.batch(Array.from({ length: 205 }, (_, i) => ({
+    sql: `INSERT INTO items(id,kind,title,status,horizon,sort_rank,etag,created_by_actor_id,created_at,moved_at,updated_at)
+          VALUES(?1,'task','other','open','evening','000','etag','act_owner',?2,?2,?2)`, params: ['other' + i, new Date().toISOString()],
+  })));
+  const all = t.mock.method(db, 'all');
+  const first = t.mock.method(db, 'get');
+  const res = await get();
+  assert.equal(res.status, 200);
+  const etag = res.headers.get('etag');
+  assert.match(etag, /^"snap:\d+:\d{4}-\d{2}-\d{2}:[a-f0-9]+"$/);
+  assert.equal(res.headers.get('cache-control'), 'private, no-cache');
+  const snap = await res.json();
+  assert.ok(snap.lists.some(l => l.id === list.id && l.archivedAt));
+  assert.equal(snap.todayItems[0].steps[0].title, 'one');
+  assert.equal(snap.todayItems[0].id, item.id);
+  assert.equal(snap.eveningItems.length, 50);
+  assert.equal(snap.allItems.length, 200);
+  assert.ok(!snap.allItems.some(i => i.id === item.id));
+  assert.equal(snap.resurface.todayCount, 0);
+  const reads = () => [...first.mock.calls, ...all.mock.calls].map(call => call.arguments[0]);
+  for (const table of ['settings', 'lists', 'steps', 'annotations']) {
+    assert.equal(reads().filter(sql => sql.includes('FROM ' + table)).length, 1, table);
+  }
+  assert.equal(reads().filter(sql => sql.includes('FROM items WHERE status IN') && !sql.includes('horizon =')).length, 1);
+  all.mock.resetCalls();
+  first.mock.resetCalls();
+  const hit = await get('"other", W/' + etag);
+  assert.equal(hit.status, 304);
+  assert.equal(hit.body, null);
+  assert.equal(hit.headers.get('etag'), etag);
+  assert.equal(hit.headers.get('cache-control'), 'private, no-cache');
+  assert.equal(reads().length, 2);
+  assert.match(all.mock.calls[0].arguments[0], /FROM settings .*workspace_rev.*timezone/);
+  const restricted = await get(etag, agent);
+  assert.equal(restricted.status, 200);
+  assert.notEqual(restricted.headers.get('etag'), etag);
+  assert.equal((await restricted.json()).todayItems.length, 0);
+  const actor = await db.get("SELECT id FROM tokens WHERE name='Agent'");
+  const restrictedTag = restricted.headers.get('etag');
+  await engine.updateToken(owner, actor.id, { name: 'renamed', allowedLists: ['ai'] });
+  const scoped = await get(restrictedTag, agent);
+  assert.equal(scoped.status, 200);
+  assert.equal((await scoped.json()).allItems.length, 0);
+  assert.notEqual((await get(etag)).headers.get('etag'), etag);
+  const cap = await createCapabilityToken(db, tokenPepper, { name: 'capture', kind: 'cap', scopes: ['capture:append'] });
+  assert.equal((await get('*', cap.plaintextToken)).status, 403);
+  const beforeSettings = (await get()).headers.get('etag');
+  await engine.updateSettings(owner, { todayCapacityLimit: 7 });
+  const changed = await get(beforeSettings);
+  assert.equal(changed.status, 200);
+  assert.notEqual(changed.headers.get('etag'), beforeSettings);
+  assert.equal((await changed.json()).settings.todayCapacityLimit, 7);
+});
+
+test('snapshot invalidates for writes including conflicting proposals, reminders, archiving and local midnight', async t => {
+  const { engine } = await reminderFixture(t);
+  const owner = OWNER_PRINCIPAL;
+  const tag = () => engine.getSnapshotEtag(owner);
+  const write = async operation => {
+    const before = await tag();
+    const result = await operation();
+    assert.notEqual(await tag(), before);
+    return result;
+  };
+  const { list } = await write(() => engine.createList(owner, { name: 'mutable' }));
+  await write(() => engine.updateList(owner, list.slug, { archived: true }));
+  await write(() => engine.appendCapture(owner, { kind: 'text', rawText: 'capture', sourceChannel: 'test' }));
+  const item = await write(() => engine.createItem(owner, { title: 'task' }));
+  const proposal = await write(() => engine.createProposal(owner, {
+    operations: [{ op: 'update_item', itemId: item.id, ifMatchEtag: item.etag, patch: { effortMin: 5 } }],
+  }));
+  await write(() => engine.updateItem(owner, item.id, { remindAt: new Date(Date.now() + 60_000).toISOString() }));
+  await write(() => assert.rejects(engine.approveProposal(owner, proposal.id), /conflicted/));
+  const att = await write(() => engine.createAttachment(owner, {
+    itemId: item.id, bytes: new Uint8Array([1]), filename: 'a', mimeType: 'audio/mpeg',
+  }));
+  await write(() => engine.deleteAttachment(owner, att.id));
+  await write(() => engine.updateItem(owner, item.id, { status: 'archived' }));
+  await write(() => engine.updateSettings(owner, { timezone: 'America/New_York' }));
+  const clock = t.mock.method(Date, 'now', () => Date.parse('2026-12-31T04:59:59Z'));
+  const before = await tag();
+  clock.mock.mockImplementation(() => Date.parse('2026-12-31T05:00:00Z'));
+  assert.notEqual(await tag(), before);
+});
+
+test('update manifest and packages support weak validators and single byte ranges on a get-only store', async t => {
+  const { engine, tokenPepper, pat, agent } = await reminderFixture(t);
+  const app = createFolioApp({ engine, tokenPepper, sessionSecret: randomHex(32),
+    releasesStore: { async get() { return { body: new TextEncoder().encode('0123456789') }; } } });
+  const get = (path, headers = {}, token = pat) => app.request('https://todo.test/api/v1/updates/ios/' + path, {
+    headers: { Authorization: 'Bearer ' + token, ...headers },
+  });
+  const pkg = 'packages/folio-ios-v1.2-b2.ipa';
+  for (const path of ['latest.json', pkg]) {
+    const full = await get(path);
+    assert.equal(full.status, 200);
+    assert.equal(await full.text(), '0123456789');
+    const etag = full.headers.get('etag');
+    assert.match(etag, /^"[a-f0-9]{64}"$/);
+    if (path === pkg) assert.equal(full.headers.get('accept-ranges'), 'bytes');
+    const cache = path === pkg ? 'private, max-age=31536000, immutable' : 'no-store, no-cache, must-revalidate';
+    assert.equal(full.headers.get('cache-control'), cache);
+    const hit = await get(path, { 'If-None-Match': 'W/"other", W/' + etag });
+    assert.equal(hit.status, 304);
+    assert.equal(hit.body, null);
+    assert.equal(hit.headers.get('cache-control'), cache);
+    assert.equal(hit.headers.get('etag'), etag);
+    assert.equal((await get(path, { 'If-None-Match': '*' }, agent)).status, 403);
+  }
+  for (const [range, expected, contentRange] of [
+    ['2-4', '234', '2-4'], ['7-', '789', '7-9'], ['-2', '89', '8-9'], ['9-999', '9', '9-9'], ['-20', '0123456789', '0-9'],
+  ]) {
+    const res = await get(pkg, { Range: 'bytes=' + range });
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get('content-range'), 'bytes ' + contentRange + '/10');
+    assert.equal(res.headers.get('content-length'), String(expected.length));
+    assert.equal(res.headers.get('accept-ranges'), 'bytes');
+    assert.equal(await res.text(), expected);
+  }
+  for (const range of ['bytes=-0', 'bytes=10-', 'bytes=4-2', 'bytes=0-1,3-4', 'bytes=-', 'items=0-2', 'bytes=xyz']) {
+    const res = await get(pkg, { Range: range });
+    assert.equal(res.status, 416);
+    assert.equal(res.headers.get('content-range'), 'bytes */10');
+    assert.equal(res.body, null);
+  }
+});
+
+test('R2 attachments stream public ranges, validate after permissions, and authenticate complete private ciphertext', async t => {
+  const { db, tokenPepper, pat, agent } = await reminderFixture(t);
+  const objects = new Map();
+  const reads = [];
+  const archive = new CloudflareR2BindingAdapter({
+    async put(key, value) { objects.set(key, value); return { size: value.length, etag: 'stored' }; },
+    async get(key, opts) {
+      reads.push({ key, opts });
+      const bytes = objects.get(key);
+      const range = opts?.range;
+      const data = range ? bytes.slice(range.offset, range.offset + range.length) : bytes;
+      return { body: new Response(data).body, async arrayBuffer() {
+        assert.ok(key.endsWith('.enc'), 'public bytes must stay streamed');
+        return data.slice().buffer;
+      } };
+    },
+  });
+  const engine = new FolioEngine({ db, archive, encryptionKey: randomHex(32) });
+  const app = createFolioApp({ engine, tokenPepper, sessionSecret: randomHex(32) });
+  const get = (att, headers = {}, token = pat) => app.request('https://todo.test/api/v1/attachments/' + att.id + '/blob', {
+    headers: { Authorization: 'Bearer ' + token, ...headers },
+  });
+  const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+  const audio = { bytes, filename: 'note.mp3', mimeType: 'audio/mpeg' };
+  const standard = await engine.createAttachment(OWNER_PRINCIPAL, audio);
+  const full = await get(standard);
+  assert.equal(full.headers.get('cache-control'), 'private, max-age=86400, immutable');
+  assert.equal(full.headers.get('etag'), '"' + standard.sha256 + '"');
+  assert.equal(full.headers.get('accept-ranges'), 'bytes');
+  assert.deepEqual(await full.bytes(), bytes);
+  const partial = await get(standard, { Range: 'bytes=-2' });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('content-range'), 'bytes 3-4/5');
+  assert.equal(partial.headers.get('content-length'), '2');
+  assert.deepEqual(await partial.bytes(), bytes.slice(3));
+  assert.deepEqual(reads[1].opts, { range: { offset: 3, length: 2 } });
+  const conditional = { 'If-None-Match': 'W/' + full.headers.get('etag') };
+  assert.equal((await get(standard, conditional)).status, 304);
+  assert.equal((await get(standard, conditional, agent)).status, 404);
+  assert.equal((await get(standard, { Range: 'bytes=5-' })).status, 416);
+  assert.equal(reads.length, 2);
+  const privateAtt = await engine.createAttachment(OWNER_PRINCIPAL, { ...audio, visibility: 'private' });
+  const privateRes = await get(privateAtt, { ...conditional, Range: 'bytes=1-2' });
+  assert.equal(privateRes.status, 200);
+  assert.equal(privateRes.headers.get('cache-control'), 'private, no-store');
+  assert.equal(privateRes.headers.get('pragma'), 'no-cache');
+  assert.equal(privateRes.headers.get('accept-ranges'), null);
+  assert.deepEqual(await privateRes.bytes(), bytes);
+  assert.equal(reads.at(-1).opts, undefined);
+  const ciphertext = objects.get(reads.at(-1).key);
+  ciphertext[ciphertext.length - 1] ^= 1;
+  assert.equal((await get(privateAtt, conditional)).status, 500);
+});
+
+test('Worker serves static files with security headers without initializing D1', async () => {
+  const env = {
+    get DB() { throw new Error('unexpected D1 initialization'); },
+    ASSETS: { async fetch(req) { return new Response(new URL(req.url).pathname); } },
+  };
+  const res = await worker.fetch(new Request('https://todo.test/assets/app.js'), env);
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(await res.text(), '/assets/app.js');
+  for (const path of ['/api/v1/health', '/mcp']) {
+    await assert.rejects(worker.fetch(new Request('https://todo.test' + path), env), /unexpected D1/);
+  }
+});
 
 test('reminder routes require owner, bypass snapshot limit, replace per-device acks and preserve deadlines', async t => {
   const { db, engine, request, agent, wakeups, calls } = await reminderFixture(t);
@@ -876,6 +1082,29 @@ test('Worker: DO alarm re-arms, waitUntil reschedules writes and daily cron also
   const then = Date.now() + 3600_000;
   await engine.createItem(OWNER_PRINCIPAL, { title: 'future', remindAt: new Date(then).toISOString() });
   const pat = await createCapabilityToken(db, env.FOLIO_TOKEN_PEPPER, { name: 'Device', kind: 'pat', scopes: [...ALL_SCOPES] });
+  const releaseReads = [];
+  env.RELEASES = {
+    async head() { return { size: 7, etag: 'release' }; },
+    async get(key, opts) {
+      releaseReads.push({ key, opts });
+      return { size: 7, etag: 'release', httpEtag: '"release"', body: new Response('234').body };
+    },
+  };
+  const download = headers => worker.fetch(new Request('https://todo.test/api/v1/updates/ios/packages/folio-ios-v2-b1.ipa', {
+    headers: { Authorization: 'Bearer ' + pat.plaintextToken, ...headers },
+  }), env, ctx);
+  const partial = await download({ Range: 'bytes=2-4' });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('etag'), '"release"');
+  assert.equal(partial.headers.get('content-range'), 'bytes 2-4/7');
+  assert.equal(await partial.text(), '234');
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+  assert.equal((await download({ 'If-None-Match': '"release"' })).status, 304);
+  assert.equal((await download({ Range: 'bytes=7-' })).status, 416);
+  assert.deepEqual(releaseReads, [
+    { key: 'ios/packages/folio-ios-v2-b1.ipa', opts: { range: { offset: 2, length: 3 } } },
+  ]);
   const now = Date.now();
   const response = await worker.fetch(new Request('https://todo.test/api/v1/items', {
     method: 'POST', headers: { Authorization: 'Bearer ' + pat.plaintextToken, 'content-type': 'application/json' },

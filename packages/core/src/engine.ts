@@ -1,6 +1,6 @@
 import type { SqlAdapter, SqlParam, SqlStatement } from './db/adapter.js';
 import { nextOccurrence, todayStartMs } from './calendar.js';
-import type { BlobArchiveAdapter } from './archive/adapter.js';
+import type { BlobArchiveAdapter, ByteRange } from './archive/adapter.js';
 import { NoopArchiveAdapter } from './archive/adapter.js';
 import {
   assertAnyReadScope,
@@ -10,6 +10,7 @@ import {
   enforceAgentWriteGuard,
   isOwnerPrincipal,
   OWNER_PRINCIPAL,
+  updateCapabilityToken,
 } from './auth.js';
 import {
   buildSafeFtsQuery,
@@ -100,6 +101,11 @@ interface RawCaptureRow {
   idempotency_key: string;
   captured_at: string;
   created_at: string;
+}
+
+interface SettingRow {
+  key: string;
+  value_json: string;
 }
 
 interface ItemRow {
@@ -568,13 +574,8 @@ export class FolioEngine {
       ]
     );
 
+    // The audit insert and workspace_rev update commit together via trg_audit_workspace_rev.
     const seq = res.lastInsertRowid;
-    await this.db.run(
-      `INSERT INTO settings (key, value_json, updated_at) VALUES ('workspace_rev', ?1, ?2)
-       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      [JSON.stringify(seq), now]
-    );
-
     this.onSyncEvent?.({
       rev: seq,
       actor: opts.principal.displayName,
@@ -623,10 +624,24 @@ export class FolioEngine {
 
   // ==================== SETTINGS & LISTS ====================
 
+  async updateToken(principal: AuthPrincipal, tokenId: string, patch: unknown) {
+    const record = await updateCapabilityToken(this.db, tokenId, patch, principal);
+    // Runs display the current actor name, even for historical events.
+    await this.recordAuditAndBumpRev({
+      principal, entityType: 'token', entityId: record.id, op: 'token.update',
+      before: null, after: { name: record.name },
+    });
+    return record;
+  }
+
   async getSettings(): Promise<WorkspaceSettings> {
     const rows = await this.db.all<{ key: string; value_json: string }>(`SELECT key, value_json FROM settings`);
+    return this.parseSettings(rows).settings;
+  }
+
+  private parseSettings(rows: SettingRow[]) {
     const map = new Map(rows.map((r) => [r.key, JSON.parse(r.value_json) as unknown]));
-    return {
+    const settings: WorkspaceSettings = {
       agentWritesEnabled: Boolean(map.get('agent_writes_enabled') ?? true),
       timezone: String(map.get('timezone') ?? 'Asia/Shanghai'),
       todayCapacityLimit: Number(map.get('today_capacity_limit') ?? 5),
@@ -635,6 +650,23 @@ export class FolioEngine {
       encryptionEnabled: Boolean(this.encryptionKey),
       r2ArchiveConfigured: this.archive.backendName !== 'none',
     };
+    return { settings, rev: Number(map.get('workspace_rev') ?? 0) };
+  }
+
+  private snapshotVersionRows() {
+    return this.db.all<SettingRow>("SELECT key, value_json FROM settings WHERE key IN ('workspace_rev','timezone')");
+  }
+
+  async getSnapshotEtag(principal: AuthPrincipal, state?: { rev: number; settings: WorkspaceSettings }): Promise<string> {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
+    const { rev, settings } = state ?? this.parseSettings(await this.snapshotVersionRows());
+    const date = new Intl.DateTimeFormat('sv-SE', { timeZone: settings.timezone }).format(Date.now());
+    // Runs and proposals can differ even between tokens with identical grants.
+    const scope = await sha256Hex(JSON.stringify([
+      isOwnerPrincipal(principal), principal.tokenId, [...principal.scopes].sort(), [...principal.allowedLists].sort(),
+      settings.timezone, settings.encryptionEnabled, settings.r2ArchiveConfigured,
+    ]));
+    return `"snap:${rev}:${date}:${scope.slice(0, 32)}"`;
   }
 
   async getCurrentRev(): Promise<number> {
@@ -732,27 +764,18 @@ export class FolioEngine {
   ): Promise<ListBucket[]> {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read']);
     const isOwner = isOwnerPrincipal(principal);
-    const rows = await this.db.all<ListRow>(
-      `SELECT * FROM lists
-       ORDER BY
-         CASE WHEN slug = 'inbox' THEN 0 WHEN ai_hidden = 1 THEN 2 ELSE 1 END ASC,
-         pinned DESC,
-         sort_rank ASC`
-    );
-
     const includeArchived = Boolean(opts.includeArchived);
     const includeCounts = opts.includeCounts !== false;
-    const countMap = new Map<string, number>();
-
-    if (includeCounts) {
-      const countSql = isOwner
-        ? `SELECT list_slug, COUNT(*) AS cnt FROM items WHERE status NOT IN ('done','wont_do','archived') GROUP BY list_slug`
-        : `SELECT list_slug, COUNT(*) AS cnt FROM items WHERE visibility = 'standard' AND status NOT IN ('done','wont_do','archived') GROUP BY list_slug`;
-      const countRows = await this.db.all<{ list_slug: string; cnt: number }>(countSql);
-      for (const c of countRows) {
-        countMap.set(c.list_slug, Number(c.cnt));
-      }
-    }
+    const [rows, counts] = await Promise.all([
+      this.db.all<ListRow>(
+        `SELECT * FROM lists
+         ORDER BY CASE WHEN slug = 'inbox' THEN 0 WHEN ai_hidden = 1 THEN 2 ELSE 1 END ASC,
+                  pinned DESC, sort_rank ASC`),
+      includeCounts ? this.db.all<{ list_slug: string; cnt: number }>(
+        `SELECT list_slug, COUNT(*) AS cnt FROM items WHERE status NOT IN ('done','wont_do','archived')
+         ${isOwner ? '' : "AND visibility = 'standard'"} GROUP BY list_slug`) : [],
+    ]);
+    const countMap = new Map(counts.map(row => [row.list_slug, Number(row.cnt)]));
 
     return rows
       .filter((r) => {
@@ -1757,6 +1780,27 @@ export class FolioEngine {
     return this.hydrateItem(row, true);
   }
 
+  private async readItemChildren(rows: ItemRow[]) {
+    const ids = JSON.stringify(rows.map(row => row.id));
+    return Promise.all([
+      this.db.all<StepRow>(
+        'SELECT * FROM steps WHERE item_id IN (SELECT value FROM json_each(?1)) ORDER BY sort_rank, created_at', [ids]),
+      this.db.all<AnnotationRow>(
+        `SELECT * FROM annotations WHERE target_type = 'item' AND target_id IN (SELECT value FROM json_each(?1))
+         ORDER BY created_at DESC`, [ids]),
+    ]);
+  }
+
+  private async hydrateItemsWithChildren(rows: ItemRow[], preloaded?: [StepRow[], AnnotationRow[]]) {
+    if (!rows.length) return [];
+    const [steps, annotations] = preloaded ?? await this.readItemChildren(rows);
+    const children = new Map<string, { steps: StepRow[]; annotations: AnnotationRow[] }>();
+    for (const row of rows) children.set(row.id, { steps: [], annotations: [] });
+    for (const step of steps) children.get(step.item_id)?.steps.push(step);
+    for (const annotation of annotations) children.get(annotation.target_id)?.annotations.push(annotation);
+    return Promise.all(rows.map(row => this.hydrateItem(row, children.get(row.id)!)));
+  }
+
   async queryItems(
     principal: AuthPrincipal,
     filter: {
@@ -1782,24 +1826,27 @@ export class FolioEngine {
       return searchRes.items;
     }
 
-    const isOwner = isOwnerPrincipal(principal);
-    const hiddenLists = isOwner ? new Set<string>() : await this.getHiddenListSlugs();
+    const rows = await this.queryItemRows(principal, filter);
+    const items = filter.includeChildren
+      ? await this.hydrateItemsWithChildren(rows)
+      : await Promise.all(rows.map(row => this.hydrateItem(row)));
+    if (!filter.tag) return items;
+    const needle = filter.tag.toLowerCase();
+    return items.filter(it =>
+      it.tags.some(t => t.toLowerCase() === needle) || it.aiTags.some(t => t.toLowerCase() === needle));
+  }
+
+  private async queryItemRows(principal: AuthPrincipal, filter: NonNullable<Parameters<FolioEngine['queryItems']>[1]>) {
     const limit = sanitizeLimit(filter.limit, 100, 200);
     const where: string[] = [];
     const params: SqlParam[] = [];
     let idx = 1;
 
-    if (!isOwner) {
-      where.push(`visibility = 'standard'`);
-      if (hiddenLists.size > 0) {
-        const placeholders = Array.from(hiddenLists).map(() => `?${idx++}`);
-        where.push(`list_slug NOT IN (${placeholders.join(',')})`);
-        params.push(...hiddenLists);
-      }
+    if (!isOwnerPrincipal(principal)) {
+      where.push("visibility = 'standard'", 'list_slug NOT IN (SELECT slug FROM lists WHERE ai_hidden = 1)');
       if (principal.allowedLists.size > 0) {
-        const placeholders = Array.from(principal.allowedLists).map(() => `?${idx++}`);
-        where.push(`list_slug IN (${placeholders.join(',')})`);
-        params.push(...principal.allowedLists);
+        where.push(`list_slug IN (SELECT value FROM json_each(?${idx++}))`);
+        params.push(JSON.stringify([...principal.allowedLists]));
       }
     } else if (filter.visibility) {
       where.push(`visibility = ?${idx++}`);
@@ -1836,17 +1883,7 @@ export class FolioEngine {
     const sql = `SELECT * FROM items ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY sort_rank ASC, created_at DESC LIMIT ?${idx}`;
     params.push(limit);
 
-    const rows = await this.db.all<ItemRow>(sql, params);
-    let items = await Promise.all(rows.map((r) => this.hydrateItem(r, Boolean(filter.includeChildren))));
-
-    if (filter.tag) {
-      const needle = filter.tag.toLowerCase();
-      items = items.filter(
-        (it) =>
-          it.tags.some((t) => t.toLowerCase() === needle) || it.aiTags.some((t) => t.toLowerCase() === needle)
-      );
-    }
-    return items;
+    return this.db.all<ItemRow>(sql, params);
   }
 
   /**
@@ -2799,30 +2836,14 @@ export class FolioEngine {
           );
     }
 
-    const hiddenLists = isOwner ? new Set<string>() : await this.getHiddenListSlugs();
+    const parsed = rows.map(row => ({ row, ops: JSON.parse(row.operations_json) as ProposalOperation[] }));
+    const visibility = !isOwner && rows.length
+      ? await this.itemVisibility(principal, parsed.flatMap(({ ops }) => ops.map(op => op.itemId)))
+      : new Map<string, boolean>();
     const out: ChangeProposal[] = [];
 
-    for (const r of rows) {
-      const ops = JSON.parse(r.operations_json) as ProposalOperation[];
-      if (!isOwner) {
-        let accessible = true;
-        for (const op of ops) {
-          const itemRow = await this.db.get<{ visibility: Visibility; list_slug: string }>(
-            `SELECT visibility, list_slug FROM items WHERE id = ?1`,
-            [op.itemId]
-          );
-          if (
-            itemRow &&
-            (itemRow.visibility === 'private' ||
-              hiddenLists.has(itemRow.list_slug) ||
-              (principal.allowedLists.size > 0 && !principal.allowedLists.has(itemRow.list_slug)))
-          ) {
-            accessible = false;
-            break;
-          }
-        }
-        if (!accessible) continue;
-      }
+    for (const { row: r, ops } of parsed) {
+      if (ops.some(op => visibility.get(op.itemId) === false)) continue;
       out.push({
         id: r.id,
         runId: r.run_id,
@@ -2859,10 +2880,16 @@ export class FolioEngine {
     for (const op of ops) {
       const target = await this.getItemDetail(OWNER_PRINCIPAL, op.itemId);
       if (op.ifMatchEtag && normalizeEtag(op.ifMatchEtag) !== normalizeEtag(target.etag)) {
-        await this.db.run(`UPDATE proposals SET status = 'conflicted', resolved_at = ?1 WHERE id = ?2`, [
+        const conflict = await this.db.run(`UPDATE proposals SET status = 'conflicted', resolved_at = ?1 WHERE id = ?2 AND status = 'pending'`, [
           new Date().toISOString(),
           proposalId,
         ]);
+        if (conflict.changes) {
+          await this.recordAuditAndBumpRev({
+            principal, runId: row.run_id, entityType: 'proposal', entityId: proposalId, op: 'proposal.conflict',
+            before: { status: 'pending' }, after: { status: 'conflicted' },
+          });
+        }
         throw new FolioError({
           message: `Proposal conflicted: item '${op.itemId}' changed since proposal was created.`,
           type: 'etag_mismatch',
@@ -2984,31 +3011,18 @@ export class FolioEngine {
     assertScope(principal, 'tasks:read');
     const limit = sanitizeLimit(rawLimit, 30, 100);
     const isOwner = isOwnerPrincipal(principal);
-    const rows = isOwner
-      ? await this.db.all<AuditRow & { token_prefix?: string | null }>(
-          `SELECT e.*, a.display_name AS actor_name, a.kind AS actor_kind, t.prefix AS token_prefix
-           FROM audit_events e
-           LEFT JOIN actors a ON a.id = e.actor_id
-           LEFT JOIN tokens t ON t.id = e.token_id
-           WHERE e.run_id IS NOT NULL
-           ORDER BY e.seq DESC
-           LIMIT 300`
-        )
-      : await this.db.all<AuditRow & { token_prefix?: string | null }>(
-          `SELECT e.*, a.display_name AS actor_name, a.kind AS actor_kind, t.prefix AS token_prefix
-           FROM audit_events e
-           LEFT JOIN actors a ON a.id = e.actor_id
-           LEFT JOIN tokens t ON t.id = e.token_id
-           WHERE e.run_id IS NOT NULL AND e.token_id = ?1
-           ORDER BY e.seq DESC
-           LIMIT 300`,
-          [principal.tokenId]
-        );
-
+    const [rows, revertRows] = await Promise.all([
+      this.db.all<AuditRow & { token_prefix?: string | null }>(
+        `SELECT e.*, a.display_name AS actor_name, a.kind AS actor_kind, t.prefix AS token_prefix
+         FROM audit_events e
+         LEFT JOIN actors a ON a.id = e.actor_id
+         LEFT JOIN tokens t ON t.id = e.token_id
+         WHERE e.run_id IS NOT NULL ${isOwner ? '' : 'AND e.token_id = ?1'}
+         ORDER BY e.seq DESC LIMIT 300`, isOwner ? [] : [principal.tokenId]),
+      this.db.all<{ reverts_run_id: string; created_at: string }>(
+        'SELECT reverts_run_id, created_at FROM audit_events WHERE reverts_run_id IS NOT NULL'),
+    ]);
     const revertedSet = new Map<string, string>();
-    const revertRows = await this.db.all<{ reverts_run_id: string; created_at: string }>(
-      `SELECT reverts_run_id, created_at FROM audit_events WHERE reverts_run_id IS NOT NULL`
-    );
     for (const r of revertRows) {
       if (r.reverts_run_id) revertedSet.set(r.reverts_run_id, r.created_at);
     }
@@ -3581,10 +3595,26 @@ export class FolioEngine {
 
   async getResurfaceBrief(principal: AuthPrincipal): Promise<ResurfaceBrief> {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
+    return this.loadResurfaceBrief(principal, this.getSettings(), this.queryItems(principal, { status: 'active_all', limit: 200 }));
+  }
+
+  private async loadResurfaceBrief(
+    principal: AuthPrincipal, settingsPromise: Promise<WorkspaceSettings>, activePromise: Promise<FolioItem[]>
+  ): Promise<ResurfaceBrief> {
     const isOwner = isOwnerPrincipal(principal);
-    const settings = await this.getSettings();
-    const activeItems = await this.queryItems(principal, { status: 'active_all', limit: 200 });
-    const carryover = await this.carryoverRows(principal, settings.timezone, true);
+    const [settings, activeItems, carryover, rawCapRow, propRow] = await Promise.all([
+      settingsPromise,
+      activePromise,
+      settingsPromise.then(settings => this.carryoverRows(principal, settings.timezone, true)),
+      isOwner || principal.scopes.has('capture:read')
+        ? this.db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM raw_captures WHERE triage_state = 'raw'
+            ${isOwner ? '' : "AND visibility = 'standard'"}`)
+        : null,
+      isOwner || principal.scopes.has('proposals:read')
+        ? this.db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM proposals WHERE status = 'pending'
+            ${isOwner ? '' : 'AND token_id = ?1'}`, isOwner ? [] : [principal.tokenId])
+        : null,
+    ]);
     const todayItems = activeItems.filter((i) => i.horizon === 'now' || i.horizon === 'today');
     const morningCarryover = await Promise.all(carryover.map(row => this.hydrateItem(row)));
     const staleNudges = activeItems
@@ -3602,25 +3632,6 @@ export class FolioEngine {
       .sort((a, b) => b.dwellDays - a.dwellDays)
       .slice(0, 3);
 
-    const canReadCaptures = isOwner || principal.scopes.has('capture:read');
-    const rawCapRow = canReadCaptures
-      ? await this.db.get<{ cnt: number }>(
-          isOwner
-            ? `SELECT COUNT(*) AS cnt FROM raw_captures WHERE triage_state = 'raw'`
-            : `SELECT COUNT(*) AS cnt FROM raw_captures WHERE triage_state = 'raw' AND visibility = 'standard'`
-        )
-      : { cnt: 0 };
-
-    const canReadProposals = isOwner || principal.scopes.has('proposals:read');
-    const propRow = canReadProposals
-      ? isOwner
-        ? await this.db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM proposals WHERE status = 'pending'`)
-        : await this.db.get<{ cnt: number }>(
-            `SELECT COUNT(*) AS cnt FROM proposals WHERE status = 'pending' AND token_id = ?1`,
-            [principal.tokenId]
-          )
-      : { cnt: 0 };
-
     return {
       morningCarryover,
       morningCarryoverCount: carryover[0]?.total ?? 0,
@@ -3633,32 +3644,70 @@ export class FolioEngine {
     };
   }
 
-  async getContextSnapshot(principal: AuthPrincipal): Promise<{
-    serverTime: string;
-    rev: number;
-    settings: WorkspaceSettings;
-    lists: ListBucket[];
-    knownTags: string[];
-    rawCaptures: RawCapture[];
-    todayItems: FolioItem[];
-    eveningItems: FolioItem[];
-    pendingProposals: ChangeProposal[];
-    resurface: ResurfaceBrief;
-  }> {
+  private async snapshotItems(principal: AuthPrincipal, full: boolean) {
+    // Each horizon has an independent limit and can contain items beyond the first 200.
+    const [now, today, evening, all] = await Promise.all([
+      this.queryItemRows(principal, { status: 'active_all', horizon: 'now', limit: 20 }),
+      this.queryItemRows(principal, { status: 'active_all', horizon: 'today', limit: 50 }),
+      this.queryItemRows(principal, { status: 'active_all', horizon: 'evening', limit: 50 }),
+      full ? this.queryItemRows(principal, { limit: 200 }) : [],
+    ]);
+    const rows = new Map([...all, ...now, ...today, ...evening].map(row => [row.id, row]));
+    const hydrated = await this.hydrateItemsWithChildren([...rows.values()]);
+    const byId = new Map(hydrated.map(item => [item.id, item]));
+    const itemFor = (row: ItemRow) => byId.get(row.id)!;
+    return {
+      todayItems: [...now, ...today].map(itemFor),
+      eveningItems: evening.map(itemFor),
+      allItems: all.map(itemFor),
+    };
+  }
+
+  async getContextSnapshot(principal: AuthPrincipal) {
+    const { context } = await this.loadContext(principal, false);
+    return context;
+  }
+
+  async getWorkspaceSnapshot(principal: AuthPrincipal, matches?: (etag: string) => boolean) {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
+    let versionRows: SettingRow[] | undefined;
+    let etag: string | undefined;
+    if (matches) {
+      versionRows = await this.snapshotVersionRows();
+      etag = await this.getSnapshotEtag(principal, this.parseSettings(versionRows));
+      if (matches(etag)) return { etag, snapshot: null };
+    }
+    const owner = isOwnerPrincipal(principal);
+    const [{ context, allItems }, allCaptures, runs, attachments] = await Promise.all([
+      this.loadContext(principal, true, versionRows),
+      owner || principal.scopes.has('capture:read') ? this.listCaptures(principal, { limit: 100 }) : [],
+      owner || principal.scopes.has('tasks:read') ? this.listAgentRuns(principal, 30) : [],
+      this.listAttachments(principal, { limit: 200 }),
+    ]);
+    return {
+      etag: etag ?? await this.getSnapshotEtag(principal, context),
+      snapshot: { ...context, allItems, allCaptures, runs, attachments },
+    };
+  }
+
+  private async loadContext(principal: AuthPrincipal, full: boolean, versionRows?: SettingRow[]) {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
     const isOwner = isOwnerPrincipal(principal);
-    const canReadCaptures = isOwner || principal.scopes.has('capture:read');
-    const canReadProposals = isOwner || principal.scopes.has('proposals:read');
-    const [rev, settings, lists, todayItems, eveningItems, allActive, resurface] = await Promise.all([
-      this.getCurrentRev(),
-      this.getSettings(),
-      this.listLists(principal),
-      this.queryItems(principal, { status: 'active_all', horizon: 'today', includeChildren: true, limit: 50 }),
-      this.queryItems(principal, { status: 'active_all', horizon: 'evening', includeChildren: true, limit: 50 }),
-      this.queryItems(principal, { status: 'active_all', limit: 200 }),
-      this.getResurfaceBrief(principal),
-    ]);
-    const nowItems = await this.queryItems(principal, { status: 'active_all', horizon: 'now', includeChildren: true, limit: 20 });
+    const state = this.db.all<SettingRow>(versionRows
+      ? "SELECT key, value_json FROM settings WHERE key NOT IN ('workspace_rev','timezone')"
+      : 'SELECT key, value_json FROM settings')
+      .then(rows => this.parseSettings(versionRows ? [...versionRows, ...rows] : rows));
+    const active = this.queryItems(principal, { status: 'active_all', limit: 200 });
+    const [{ rev, settings }, lists, { todayItems, eveningItems, allItems }, allActive, resurface, rawCaptures, pendingProposals] =
+      await Promise.all([
+        state,
+        this.listLists(principal, { includeArchived: full && isOwner }),
+        this.snapshotItems(principal, full),
+        active,
+        this.loadResurfaceBrief(principal, state.then(s => s.settings), active),
+        isOwner || principal.scopes.has('capture:read') ? this.listCaptures(principal, { triageState: 'raw', limit: 30 }) : [],
+        isOwner || principal.scopes.has('proposals:read') ? this.listProposals(principal, 'pending') : [],
+      ]);
 
     const tagSet = new Set<string>();
     for (const it of allActive) {
@@ -3667,21 +3716,12 @@ export class FolioEngine {
       for (const t of it.aiTags) tagSet.add(t);
     }
 
-    const rawCaptures = canReadCaptures ? await this.listCaptures(principal, { triageState: 'raw', limit: 30 }) : [];
-    const pendingProposals = canReadProposals ? await this.listProposals(principal, 'pending') : [];
-
-    return {
+    const context = {
       serverTime: new Date().toISOString(),
-      rev,
-      settings,
-      lists,
-      knownTags: Array.from(tagSet).sort(),
-      rawCaptures,
-      todayItems: [...nowItems, ...todayItems],
-      eveningItems,
-      pendingProposals,
-      resurface,
+      rev, settings, lists, knownTags: Array.from(tagSet).sort(), rawCaptures,
+      todayItems, eveningItems, pendingProposals, resurface,
     };
+    return { context, allItems };
   }
 
   // ==================== SYNC DELTA & ENCRYPTED R2 BACKUPS ====================
@@ -3758,12 +3798,7 @@ export class FolioEngine {
     ]);
 
     const captures = await Promise.all(rawCaptureRows.map((r) => this.hydrateCapture(r)));
-    // The daily backup must not spend two D1 queries per item.
-    const children = new Map<string, { steps: StepRow[]; annotations: AnnotationRow[] }>();
-    for (const row of itemRows) children.set(row.id, { steps: [], annotations: [] });
-    for (const step of steps) children.get(step.item_id)?.steps.push(step);
-    for (const annotation of annotations) children.get(annotation.target_id)?.annotations.push(annotation);
-    const items = await Promise.all(itemRows.map(r => this.hydrateItem(r, children.get(r.id)!)));
+    const items = await this.hydrateItemsWithChildren(itemRows, [steps, annotations]);
     const stepsCount = items.reduce((acc, it) => acc + (it.steps?.length ?? 0), 0);
 
     const payload = {
@@ -4000,37 +4035,33 @@ export class FolioEngine {
     return this.hydrateAttachment(row!);
   }
 
-  private async isAttachmentVisibleToNonOwner(
-    principal: AuthPrincipal,
-    row: AttachmentRow,
-    hiddenLists: Set<string>
-  ): Promise<boolean> {
-    if (row.visibility === 'private' || row.encrypted === 1) return false;
+  private async itemVisibility(principal: AuthPrincipal, ids: string[]) {
+    const rows = await this.db.all<{ id: string; list_slug: string; visibility: Visibility; ai_hidden: number | null }>(
+      `SELECT i.id, i.list_slug, i.visibility, l.ai_hidden FROM items i LEFT JOIN lists l ON i.list_slug = l.slug
+       WHERE i.id IN (SELECT value FROM json_each(?1))`, [JSON.stringify([...new Set(ids)])]);
+    return new Map(rows.map(row => [row.id, row.visibility === 'standard' && row.ai_hidden !== 1 &&
+      (!principal.allowedLists.size || principal.allowedLists.has(row.list_slug))]));
+  }
+
+  private async visibleAttachments(principal: AuthPrincipal, rows: AttachmentRow[]) {
+    if (isOwnerPrincipal(principal) || !rows.length) return rows;
     const canReadItems =
       principal.scopes.has('tasks:read') || principal.scopes.has('inbox:read') || principal.scopes.has('vault:read');
     const canReadCaptures = principal.scopes.has('capture:read');
-
-    if (row.item_id) {
-      if (!canReadItems) return false;
-      const item = await this.db.get<{ visibility: string; list_slug: string }>(
-        `SELECT visibility, list_slug FROM items WHERE id = ?1`,
-        [row.item_id]
-      );
-      if (!item || item.visibility === 'private' || hiddenLists.has(item.list_slug)) return false;
-      if (principal.allowedLists.size > 0 && !principal.allowedLists.has(item.list_slug)) return false;
-    }
-    if (row.capture_id) {
-      if (!canReadCaptures) return false;
-      const cap = await this.db.get<{ visibility: string }>(
-        `SELECT visibility FROM raw_captures WHERE id = ?1`,
-        [row.capture_id]
-      );
-      if (!cap || cap.visibility === 'private') return false;
-    }
-    if (!row.item_id && !row.capture_id && !canReadCaptures) {
-      return false;
-    }
-    return true;
+    const itemIds = rows.flatMap(row => row.item_id ? [row.item_id] : []);
+    const captureIds = rows.flatMap(row => row.capture_id ? [row.capture_id] : []);
+    const [items, captures] = await Promise.all([
+      canReadItems && itemIds.length ? this.itemVisibility(principal, itemIds) : new Map<string, boolean>(),
+      canReadCaptures && captureIds.length ? this.db.all<{ id: string }>(
+        "SELECT id FROM raw_captures WHERE visibility = 'standard' AND id IN (SELECT value FROM json_each(?1))",
+        [JSON.stringify(captureIds)]) : [],
+    ]);
+    const visibleCaptures = new Set(captures.map(c => c.id));
+    return rows.filter(row =>
+      row.visibility === 'standard' && row.encrypted === 0 &&
+      (!row.item_id || items.get(row.item_id)) &&
+      (!row.capture_id || visibleCaptures.has(row.capture_id)) &&
+      (row.item_id || canReadCaptures));
   }
 
   // Batch the snapshot lookup while applying both parent permissions to dual-linked attachments.
@@ -4079,53 +4110,55 @@ export class FolioEngine {
     const limit = sanitizeLimit(filter.limit, 100, 300);
     const sql = `SELECT * FROM attachments ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT ${limit}`;
     const rows = await this.db.all<AttachmentRow>(sql, params);
-    if (isOwner) {
-      return Promise.all(rows.map((r) => this.hydrateAttachment(r)));
-    }
-    const hiddenLists = await this.getHiddenListSlugs();
-    const visible: AttachmentRow[] = [];
-    for (const r of rows) {
-      if (await this.isAttachmentVisibleToNonOwner(principal, r, hiddenLists)) {
-        visible.push(r);
-      }
-    }
-    return Promise.all(visible.map((r) => this.hydrateAttachment(r)));
+    const visible = await this.visibleAttachments(principal, rows);
+    return Promise.all(visible.map(row => this.hydrateAttachment(row)));
   }
 
-  async getAttachmentBlob(
-    principal: AuthPrincipal,
-    attachmentId: string
-  ): Promise<{ record: AttachmentRecord; bytes: Uint8Array }> {
+  private async attachmentRecord(principal: AuthPrincipal, attachmentId: string) {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read']);
-    const isOwner = isOwnerPrincipal(principal);
-    const row = await this.db.get<AttachmentRow>(`SELECT * FROM attachments WHERE id = ?1`, [attachmentId]);
-    if (!row) {
+    const row = await this.db.get<AttachmentRow>('SELECT * FROM attachments WHERE id = ?1', [attachmentId]);
+    if (!row || !(await this.visibleAttachments(principal, [row])).length) {
       throw new FolioError({ message: 'Attachment not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
     }
-    if (!isOwner) {
-      const hiddenLists = await this.getHiddenListSlugs();
-      if (!(await this.isAttachmentVisibleToNonOwner(principal, row, hiddenLists))) {
-        throw new FolioError({ message: 'Attachment not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    return this.hydrateAttachment(row);
+  }
+
+  private missingAttachment() {
+    return new FolioError({ message: 'Attachment object missing in storage.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+  }
+
+  private async attachmentBytes(record: AttachmentRecord) {
+    const rawBytes = await this.archive.get(record.storageKey);
+    if (!rawBytes) throw this.missingAttachment();
+    if (!record.encrypted) return rawBytes;
+    if (!this.encryptionKey) {
+      throw new FolioError({
+        message: 'FOLIO_ENCRYPTION_KEY is required to decrypt private attachment.',
+        type: 'encryption_key_missing', httpStatus: 400, exitCode: 2,
+      });
+    }
+    return decryptBinaryBlob(this.encryptionKey, rawBytes, `attachment:${record.id}`);
+  }
+
+  async getAttachmentBlob(principal: AuthPrincipal, attachmentId: string) {
+    const record = await this.attachmentRecord(principal, attachmentId);
+    return { record, bytes: await this.attachmentBytes(record) };
+  }
+
+  // Authorize before evaluating HTTP validators. Keep the storage key bound to the authorized row.
+  async openAttachmentBlob(principal: AuthPrincipal, attachmentId: string) {
+    const record = await this.attachmentRecord(principal, attachmentId);
+    const read = async (range?: ByteRange) => {
+      if (record.encrypted) return this.attachmentBytes(record);
+      if (this.archive.getStream) {
+        const body = await this.archive.getStream(record.storageKey, range ? { range } : undefined);
+        if (!body) throw this.missingAttachment();
+        return body;
       }
-    }
-    const record = await this.hydrateAttachment(row);
-    const rawBytes = await this.archive.get(row.storage_key);
-    if (!rawBytes) {
-      throw new FolioError({ message: 'Attachment object missing in storage.', type: 'not_found', httpStatus: 404, exitCode: 3 });
-    }
-    if (record.encrypted) {
-      if (!this.encryptionKey) {
-        throw new FolioError({
-          message: 'FOLIO_ENCRYPTION_KEY is required to decrypt private attachment.',
-          type: 'encryption_key_missing',
-          httpStatus: 400,
-          exitCode: 2,
-        });
-      }
-      const plain = await decryptBinaryBlob(this.encryptionKey, rawBytes, `attachment:${record.id}`);
-      return { record, bytes: plain };
-    }
-    return { record, bytes: rawBytes };
+      const bytes = await this.attachmentBytes(record);
+      return range ? bytes.subarray(range.offset, range.offset + range.length) : bytes;
+    };
+    return { record: { ...record }, read };
   }
 
   async deleteAttachment(principal: AuthPrincipal, attachmentId: string): Promise<{ deleted: boolean }> {

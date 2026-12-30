@@ -1,4 +1,4 @@
-import type { ArchiveObjectMeta, BlobArchiveAdapter } from './adapter.js';
+import type { ArchiveObjectMeta, BlobArchiveAdapter, ByteRange } from './adapter.js';
 import { bytesToHex, hmacSha256Raw, sha256Hex } from '../crypto.js';
 
 /** Minimal Cloudflare Worker R2Bucket binding interface. */
@@ -11,8 +11,15 @@ export interface CloudflareR2Bucket {
       onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string };
     }
   ): Promise<{ etag: string; size: number } | null>;
-  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; etag: string; size: number } | null>;
-  head(key: string): Promise<{ etag: string; size: number; uploaded?: Date; httpMetadata?: { contentType?: string } } | null>;
+  get(key: string, opts?: { range: ByteRange }): Promise<{
+    arrayBuffer(): Promise<ArrayBuffer>;
+    body?: ReadableStream<Uint8Array>;
+    etag: string;
+    httpEtag?: string;
+    size: number;
+    httpMetadata?: { contentType?: string };
+  } | null>;
+  head(key: string): Promise<{ etag: string; httpEtag?: string; size: number; uploaded?: Date; httpMetadata?: { contentType?: string } } | null>;
   delete(key: string): Promise<void>;
   list(options?: { prefix?: string; limit?: number }): Promise<{
     objects: Array<{ key: string; size: number; etag: string; uploaded?: Date }>;
@@ -75,13 +82,19 @@ export class CloudflareR2BindingAdapter implements BlobArchiveAdapter {
     return new Uint8Array(await obj.arrayBuffer());
   }
 
+  async getStream(key: string, opts?: { range: ByteRange }): Promise<ReadableStream<Uint8Array> | null> {
+    const obj = await this.bucket.get(this.fullKey(key), opts);
+    if (!obj) return null;
+    return obj.body ?? new Response(await obj.arrayBuffer()).body;
+  }
+
   async head(key: string): Promise<ArchiveObjectMeta | null> {
     const obj = await this.bucket.head(this.fullKey(key));
     if (!obj) return null;
     return {
       key,
       size: obj.size,
-      etag: obj.etag,
+      etag: obj.httpEtag ?? obj.etag,
       contentType: obj.httpMetadata?.contentType,
       uploadedAt: obj.uploaded?.toISOString(),
     };

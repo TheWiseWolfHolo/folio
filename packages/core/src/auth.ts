@@ -195,8 +195,10 @@ export async function revokeCapabilityToken(db: SqlAdapter, tokenId: string): Pr
 export async function updateCapabilityToken(
   db: SqlAdapter,
   tokenId: string,
-  rawInput: unknown
+  rawInput: unknown,
+  principal?: AuthPrincipal
 ): Promise<CapabilityTokenRecord> {
+  if (principal) assertHumanOnly(principal, 'tokens:admin');
   const input = UpdateTokenInputSchema.parse(rawInput);
   const existing = await db.get<TokenRow>(`SELECT * FROM tokens WHERE id = ?1 OR key_id = ?1`, [tokenId]);
   if (!existing) {
@@ -205,6 +207,14 @@ export async function updateCapabilityToken(
       type: 'not_found',
       httpStatus: 404,
       exitCode: 3,
+    });
+  }
+  if (principal && !isOwnerPrincipal(principal) && (existing.kind === 'pat' || input.scopes?.some(s => !principal.scopes.has(s)))) {
+    throw new FolioError({
+      message: 'Cannot grant privileges broader than the issuing principal.',
+      type: 'privilege_escalation_blocked',
+      httpStatus: 403,
+      exitCode: 4,
     });
   }
   if (existing.revoked_at) {
@@ -291,7 +301,7 @@ export async function authenticateBearerToken(
   db: SqlAdapter,
   pepper: string,
   rawToken: string,
-  opts: { surface?: 'http' | 'mcp' | 'cli' } = {}
+  opts: { surface?: 'http' | 'mcp' | 'cli'; waitUntil?: (promise: Promise<unknown>) => void } = {}
 ): Promise<AuthPrincipal> {
   const parsed = parseAndVerifyTokenSyntax(rawToken);
   if (!parsed) {
@@ -353,8 +363,17 @@ export async function authenticateBearerToken(
     });
   }
 
-  const nowIso = new Date().toISOString();
-  await db.run(`UPDATE tokens SET last_used_at = ?1 WHERE id = ?2`, [nowIso, row.id]);
+  const now = Date.now();
+  if (!row.last_used_at || now - Date.parse(row.last_used_at) > 60_000) {
+    // Parallel requests can observe the same old timestamp. Only the first may replace it.
+    const touch = db.run(
+      'UPDATE tokens SET last_used_at = ?1 WHERE id = ?2 AND last_used_at IS ?3',
+      [new Date(now).toISOString(), row.id, row.last_used_at]
+    ).catch(() => {
+      console.warn('Failed to record token usage');
+    });
+    opts.waitUntil?.(touch);
+  }
 
   const scopes = new Set<Scope>(JSON.parse(row.scopes_json) as Scope[]);
   const allowedLists = new Set<string>(JSON.parse(row.allowed_lists_json) as string[]);

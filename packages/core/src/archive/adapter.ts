@@ -1,3 +1,9 @@
+/** A validated byte interval, relative to the start of the stored object. */
+export interface ByteRange {
+  offset: number;
+  length: number;
+}
+
 export interface ArchiveObjectMeta {
   key: string;
   size: number;
@@ -7,7 +13,7 @@ export interface ArchiveObjectMeta {
 }
 
 /**
- * Narrow 5-method portable archive port.
+ * Portable archive port.
  * Identical layout across Cloudflare R2, S3-compatible stores, WebDAV, and local filesystem/Git:
  *   - captures/YYYY/MM/<captureId>.json   (immutable raw capture receipts)
  *   - mirror/items/<horizon>/<id>.md      (human-readable Markdown mirror for non-private items)
@@ -19,6 +25,7 @@ export interface BlobArchiveAdapter {
   putImmutable(key: string, body: Uint8Array | string, contentType?: string): Promise<{ etag?: string; created: boolean }>;
   put(key: string, body: Uint8Array | string, opts?: { contentType?: string; ifMatchEtag?: string }): Promise<{ etag?: string }>;
   get(key: string): Promise<Uint8Array | null>;
+  getStream?(key: string, opts?: { range: ByteRange }): Promise<ReadableStream<Uint8Array> | null>;
   head(key: string): Promise<ArchiveObjectMeta | null>;
   delete(key: string): Promise<void>;
   listPrefix(prefix: string, limit?: number): Promise<ArchiveObjectMeta[]>;

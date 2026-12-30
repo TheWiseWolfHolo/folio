@@ -242,22 +242,18 @@ async function buildWorkerRuntime(env: CloudflareWorkerEnv, ctx?: ExecutionConte
       : undefined,
     releasesStore: env.RELEASES
       ? {
-          async get(key: string) {
-            const obj = await env.RELEASES!.get(key);
+          async head(key) {
+            const obj = await env.RELEASES!.head(key);
+            return obj && { size: obj.size, etag: obj.httpEtag ?? obj.etag, contentType: obj.httpMetadata?.contentType };
+          },
+          async get(key, opts) {
+            const obj = await env.RELEASES!.get(key, opts);
             if (!obj) return null;
-            const raw = obj as unknown as {
-              body?: ReadableStream<Uint8Array>;
-              arrayBuffer(): Promise<ArrayBuffer>;
-              size?: number;
-              httpMetadata?: { contentType?: string };
-              httpEtag?: string;
-            };
-            const body = raw.body ?? (await raw.arrayBuffer());
             return {
-              body,
-              size: typeof raw.size === 'number' ? raw.size : undefined,
-              contentType: raw.httpMetadata?.contentType,
-              etag: raw.httpEtag,
+              body: obj.body ?? await obj.arrayBuffer(),
+              size: obj.size,
+              contentType: obj.httpMetadata?.contentType,
+              etag: obj.httpEtag ?? obj.etag,
             };
           },
         }
@@ -285,18 +281,11 @@ function withSecurityHeaders(res: Response): Response {
 export default {
   async fetch(request: Request, env: CloudflareWorkerEnv, ctx?: ExecutionContextLike): Promise<Response> {
     const url = new URL(request.url);
+    if (env.ASSETS && !url.pathname.startsWith('/api/') && url.pathname !== '/mcp') {
+      return withSecurityHeaders(await env.ASSETS.fetch(request));
+    }
     const { db, app } = await buildWorkerRuntime(env, ctx);
     await ensureMigrated(db);
-
-    // ALL /api/* (including /api/v1/ws) and /mcp pass through Hono auth + CSRF/Origin guards first!
-    if (url.pathname.startsWith('/api/') || url.pathname === '/mcp') {
-      return app.fetch(request);
-    }
-
-    if (env.ASSETS) {
-      const assetRes = await env.ASSETS.fetch(request);
-      return withSecurityHeaders(assetRes);
-    }
     return app.fetch(request);
   },
 

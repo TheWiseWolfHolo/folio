@@ -251,6 +251,13 @@ export const SCHEMA_STATEMENTS: string[] = [
 
   `CREATE INDEX IF NOT EXISTS idx_audit_run ON audit_events(run_id, seq DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_events(entity_type, entity_id, seq DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_reverts ON audit_events(reverts_run_id) WHERE reverts_run_id IS NOT NULL`,
+  `CREATE TRIGGER IF NOT EXISTS trg_audit_workspace_rev AFTER INSERT ON audit_events
+   BEGIN
+     INSERT INTO settings(key, value_json, updated_at) VALUES('workspace_rev', NEW.seq, NEW.created_at)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+       WHERE CAST(settings.value_json AS INTEGER) < NEW.seq;
+   END`,
 
   `CREATE TABLE IF NOT EXISTS idempotency_keys (
     idem_key TEXT PRIMARY KEY,
@@ -293,7 +300,32 @@ export const SCHEMA_STATEMENTS: string[] = [
   )`,
 ];
 
+// Bump whenever DDL, additive columns or starter data changes. Only stamp a completed migration.
+const SCHEMA_VERSION = 1;
+
 export async function runMigrations(db: SqlAdapter): Promise<void> {
+  const schemaGuard = `(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('items','lists','settings')) = 3
+       AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_audit_reverts')
+       AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_audit_workspace_rev')`;
+  const usePragma = db.dialect !== 'cloudflare-d1';
+  if (usePragma) {
+    const schema = await db.get<{ user_version: number }>(
+      `SELECT user_version FROM pragma_user_version WHERE ${schemaGuard}
+         AND (SELECT count(*) FROM pragma_table_info('items')
+              WHERE name IN ('remind_origin','recurrence_rule','recurrence_series_id','recurrence_seq')) = 4
+         AND (SELECT count(*) FROM pragma_table_info('lists')
+              WHERE name IN ('icon','tone','kind','description','is_starter','pinned','archived_at','authored_by')) = 8`
+    );
+    if (schema?.user_version === SCHEMA_VERSION) return;
+  } else {
+    try {
+      const marker = await db.get<{ value_json: string }>(
+        `SELECT value_json FROM settings WHERE key='schema_version' AND ${schemaGuard}`);
+      if (marker?.value_json === String(SCHEMA_VERSION)) return;
+    } catch (missing) {
+      if (!/no such table: (main\.)?settings\b/i.test(String(missing))) throw missing;
+    }
+  }
   const now = new Date().toISOString();
   const defaultSettings: Array<[string, unknown]> = [
     ['agent_writes_enabled', true],
@@ -339,13 +371,13 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
     })),
   ];
 
-  // Execute all DDL + idempotent seed statements in 1 atomic batch (critical for D1 cold-start speed & reliability)
-  await db.batch([
-    ...SCHEMA_STATEMENTS.map((sql) => ({ sql })),
-  ]);
+  await db.batch(SCHEMA_STATEMENTS.map(sql => ({ sql })));
 
   // Additive schema evolution for existing SQLite / Cloudflare D1 databases
-  const listCols = await db.all<{ name: string }>(`PRAGMA table_info(lists)`);
+  const [listCols, itemColumns] = await Promise.all([
+    db.all<{ name: string }>('PRAGMA table_info(lists)'),
+    db.all<{ name: string }>('PRAGMA table_info(items)'),
+  ]);
   const existingColNames = new Set(listCols.map((c) => c.name));
   const listAlters: Array<{ sql: string }> = [];
   if (!existingColNames.has('icon')) {
@@ -372,7 +404,7 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
   if (!existingColNames.has('authored_by')) {
     listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN authored_by TEXT NOT NULL DEFAULT 'system'` });
   }
-  const itemCols = new Set((await db.all<{ name: string }>('PRAGMA table_info(items)')).map(c => c.name));
+  const itemCols = new Set(itemColumns.map(c => c.name));
   const itemAlters = [
     "remind_origin TEXT NOT NULL DEFAULT 'human' CHECK (remind_origin IN ('human','agent'))",
     'recurrence_rule TEXT',
@@ -428,5 +460,10 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
             END`,
     })),
     ...seedStatements, ...backfillStatements,
+    usePragma ? { sql: `PRAGMA user_version = ${SCHEMA_VERSION}` } : {
+      sql: `INSERT INTO settings(key,value_json,updated_at) VALUES('schema_version',?1,?2)
+            ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`,
+      params: [String(SCHEMA_VERSION), now],
+    },
   ]);
 }
