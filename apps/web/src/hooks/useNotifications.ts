@@ -1,10 +1,23 @@
 import { useEffect, useRef } from 'react';
-import { api } from '../lib/api';
-import { speakWithBrowserSpeech } from '../lib/media';
-import type { ExtensionsConfigView, FolioItem } from '../lib/types';
+import type { FolioItem } from '../lib/types';
 
 const CLOSED = new Set(['done', 'wont_do', 'archived']);
 const NOTIFIED_KEY = 'folio-notified-ids-v1';
+const NOTIF_PREF_KEY = 'folio-desktop-notifs-v1';
+
+export function readNotificationsEnabled(): boolean {
+  try {
+    return localStorage.getItem(NOTIF_PREF_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+export function writeNotificationsEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(NOTIF_PREF_KEY, enabled ? '1' : '0');
+  } catch {}
+}
 
 function readNotifiedMap(): Record<string, number> {
   try {
@@ -28,23 +41,6 @@ function writeNotifiedMap(map: Record<string, number>) {
   } catch {}
 }
 
-export async function speakShortNotice(text: string): Promise<void> {
-  try {
-    const res = await api.synthesizeSpeech({ mode: 'custom', text });
-    if (res.kind === 'browser') {
-      speakWithBrowserSpeech(res.text);
-      return;
-    }
-    const url = URL.createObjectURL(res.blob);
-    const audio = new Audio(url);
-    audio.addEventListener('ended', () => URL.revokeObjectURL(url));
-    audio.addEventListener('error', () => URL.revokeObjectURL(url));
-    await audio.play();
-  } catch {
-    speakWithBrowserSpeech(text);
-  }
-}
-
 export function fireDesktopNotification(title: string, body: string): void {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
@@ -61,21 +57,20 @@ export function fireDesktopNotification(title: string, body: string): void {
 
 export function useReminderNotifications(opts: {
   items: FolioItem[];
-  extCfg: ExtensionsConfigView | null;
+  enabled: boolean;
   onToast: (label: string, sub?: string) => void;
 }) {
-  const { items, extCfg, onToast } = opts;
+  const { items, enabled, onToast } = opts;
   const itemsRef = useRef(items);
   itemsRef.current = items;
-  const extRef = useRef(extCfg);
-  extRef.current = extCfg;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
 
   useEffect(() => {
     const check = () => {
-      const cfg = extRef.current;
-      if (cfg && !cfg.notificationsEnabled) return;
+      if (!enabledRef.current) return;
       const now = Date.now();
-      const leadMs = Math.max(0, (cfg?.reminderLeadMin ?? 10) * 60_000);
+      const leadMs = 10 * 60_000;
       const seen = readNotifiedMap();
       let changed = false;
 
@@ -86,7 +81,6 @@ export function useReminderNotifications(opts: {
         const ts = Date.parse(targetIso);
         if (!Number.isFinite(ts)) continue;
         const diff = ts - now;
-        // Fire within [leadMs ahead .. 5 min past]
         if (diff <= leadMs && diff >= -5 * 60_000) {
           const key = `${it.id}:${targetIso}`;
           if (seen[key]) continue;
@@ -97,10 +91,6 @@ export function useReminderNotifications(opts: {
           const label = it.remindAt ? '提醒到了' : '临近截止';
           onToast(label, safeTitle);
           fireDesktopNotification(`Folio · ${label}`, safeTitle);
-
-          if (cfg?.autoSpeakReminders && it.visibility !== 'private') {
-            void speakShortNotice(`${label}：${it.title}`);
-          }
         }
       }
       if (changed) writeNotifiedMap(seen);

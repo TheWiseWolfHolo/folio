@@ -547,65 +547,7 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
     });
     assert.equal(delAtt.status, 200);
 
-    // 20. Pluggable Extensions & Speech API: owner-only, SSRF guard, encrypted key never returned, browser fallback TTS
-    const extAgent = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
-      headers: { Authorization: `Bearer ${agentBearer}` },
-    });
-    assert.equal(extAgent.status, 403);
-
-    const extGet = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
-      headers: { Cookie: cookieHeader },
-    });
-    assert.equal(extGet.status, 200);
-    const extJson = await extGet.json();
-    assert.equal(extJson.config.ttsDriver, 'fish-audio');
-    assert.equal(extJson.config.ttsModel, 's2.1-pro-free');
-    assert.ok(extJson.drivers.some((d) => d.id === 'custom-http'));
-
-    // SSRF guard blocks loopback / metadata URLs in extensions
-    const ssrfExt = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-      body: JSON.stringify({ ttsBaseUrl: 'https://169.254.169.254/latest' }),
-    });
-    assert.equal(ssrfExt.status, 400);
-
-    // Storing custom API key encrypts it and NEVER returns plaintext
-    const patchExt = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-      body: JSON.stringify({
-        ttsApiKey: 'sk-super-secret-tts-key',
-        voicePresets: [
-          ...extJson.config.voicePresets,
-          { id: 'v_custom', name: '收藏音色', driver: 'fish-audio', voiceId: 'abc123def456' },
-        ],
-        activeVoicePresetId: 'v_custom',
-      }),
-    });
-    assert.equal(patchExt.status, 200);
-    const patchedExtText = await patchExt.text();
-    assert.equal(patchedExtText.includes('sk-super-secret-tts-key'), false);
-    const patchedExtJson = JSON.parse(patchedExtText);
-    assert.equal(patchedExtJson.config.hasCustomTtsKey, true);
-
-    // Switching to browser mode returns clean spoken briefing script with private items excluded
-    await app.request('http://127.0.0.1:8787/api/v1/extensions', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-      body: JSON.stringify({ ttsDriver: 'browser' }),
-    });
-    const ttsRes = await app.request('http://127.0.0.1:8787/api/v1/speech/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-      body: JSON.stringify({ mode: 'today_briefing' }),
-    });
-    assert.equal(ttsRes.status, 200);
-    const ttsJson = await ttsRes.json();
-    assert.equal(ttsJson.fallback, 'browser');
-    assert.equal(ttsJson.text.includes('314159'), false);
-
-    // 21. Audit security regressions: attachment standard->private re-encryption, IPv6/host-template SSRF blocks, propose_only/ro upload guards
+    // 20. Attachment security regressions: standard->private re-encryption and non-multipart guard
     const stdItem = await engine.createItem(OWNER_PRINCIPAL, { title: 'Item with attachment to move private', listSlug: 'ai', horizon: 'today' });
     const stdAttForm = new FormData();
     stdAttForm.append('file', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7])], { type: 'image/png' }), 'doc.png');
@@ -640,41 +582,6 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
       body: '{}',
     });
     assert.equal(badMimeUp.status, 400);
-
-    // IPv6 & trailing-dot & host-template SSRF bypasses ALL blocked (400)
-    for (const badUrl of [
-      'https://[::1]/v1/tts',
-      'https://[::ffff:127.0.0.1]/v1/tts',
-      'https://[::ffff:7f00:1]/v1/tts',
-      'https://localhost./v1/tts',
-      'https://100.64.0.1/v1/tts',
-    ]) {
-      const r = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-        body: JSON.stringify({ ttsBaseUrl: badUrl }),
-      });
-      assert.equal(r.status, 400, `Expected 400 for SSRF URL ${badUrl}`);
-    }
-    const hostTplBad = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-      body: JSON.stringify({ customHttp: { url: 'https://{{model}}/tts' } }),
-    });
-    assert.equal(hostTplBad.status, 400);
-
-    // Fish Audio typo model fails closed (400) instead of billing paid s3-pro
-    await app.request('http://127.0.0.1:8787/api/v1/extensions', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-      body: JSON.stringify({ ttsDriver: 'fish-audio', ttsModel: 's3-pro-freee' }),
-    });
-    const typoTts = await app.request('http://127.0.0.1:8787/api/v1/speech/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-      body: JSON.stringify({ mode: 'custom', text: '测试拼写拦截' }),
-    });
-    assert.equal(typoTts.status, 400);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

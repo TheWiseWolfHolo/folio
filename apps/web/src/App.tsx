@@ -14,16 +14,19 @@ import {
   Shield,
   Sun,
   SunMedium,
-  Volume2,
   X,
 } from 'lucide-react';
 import { api, ApiError, enqueueOfflineCapture, flushOfflineOutbox, readOfflineOutbox } from './lib/api';
 import { displayListName, formatUserError, HORIZON_LABELS, isLocalToday } from './lib/format';
 import { playCompleteChime } from './lib/sound';
 import { handleOpticalSheenLeave, handleOpticalSheenMove } from './hooks/useOpticalSheen';
-import { fireDesktopNotification, speakShortNotice, useReminderNotifications } from './hooks/useNotifications';
+import {
+  fireDesktopNotification,
+  readNotificationsEnabled,
+  useReminderNotifications,
+  writeNotificationsEnabled,
+} from './hooks/useNotifications';
 import type {
-  ExtensionsConfigView,
   FocusMode,
   FolioItem,
   Horizon,
@@ -45,7 +48,6 @@ import { FolioBrandRoute, FolioGlyph } from './components/FolioMark';
 import { GlassOptics, LiquidSurface, ScrollVeil } from './components/LiquidSurface';
 import { LiquidLensBar, type LiquidLensItem } from './components/LiquidLensBar';
 import { ListGlyph } from './components/ListGlyph';
-import { VoiceBriefingBar } from './components/VoiceBriefingBar';
 
 const CLOSED_STATUSES = new Set(['done', 'wont_do', 'archived']);
 
@@ -94,8 +96,7 @@ export function App() {
       return false;
     }
   });
-  const [voiceBarOpen, setVoiceBarOpen] = useState(false);
-  const [extCfg, setExtCfg] = useState<ExtensionsConfigView | null>(null);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(() => readNotificationsEnabled());
   const [cmdOpen, setCmdOpen] = useState(false);
   const [composerSheetOpen, setComposerSheetOpen] = useState(false);
   const [composerDefaultTarget, setComposerDefaultTarget] = useState<'inbox' | 'today' | 'evening'>('inbox');
@@ -444,21 +445,13 @@ export function App() {
     [snapshot?.lists]
   );
 
-  useEffect(() => {
-    if (authState !== 'ready') return;
-    api
-      .getExtensions()
-      .then((res) => setExtCfg(res.config))
-      .catch(() => {});
-  }, [authState]);
-
   const notifyReminderToast = useCallback(
     (label: string, sub?: string) => pushReceipt(label, sub, undefined, undefined, 'signal'),
     [pushReceipt]
   );
   useReminderNotifications({
     items: allItems,
-    extCfg,
+    enabled: notificationsEnabled,
     onToast: notifyReminderToast,
   });
 
@@ -1291,16 +1284,6 @@ export function App() {
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="voice-masthead-btn"
-                        aria-expanded={voiceBarOpen}
-                        onClick={() => setVoiceBarOpen((v) => !v)}
-                        title="语音播报今日安排"
-                      >
-                        <Volume2 size={13.5} strokeWidth={1.8} />
-                        <span>播报</span>
-                      </button>
                       <div className="bare-mode-switcher" role="tablist" aria-label="今日视图模式">
                         {FOCUS_MODES.map((m) => (
                           <button
@@ -1324,17 +1307,6 @@ export function App() {
                     queuedEffortMin={queuedEffortMin}
                     todayCount={activeTodayPool.length}
                     capacityLimit={capacityLimit}
-                  />
-
-                  <VoiceBriefingBar
-                    open={voiceBarOpen}
-                    onClose={() => setVoiceBarOpen(false)}
-                    onOpenSettings={() => {
-                      setVoiceBarOpen(false);
-                      setTab('security');
-                    }}
-                    onError={handleApiError}
-                    onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
                   />
 
                   {/* Quiet Action Whisper Bar (only when actionable) */}
@@ -1648,11 +1620,8 @@ export function App() {
                   onExit={() => changeFocusMode('standard')}
                   onTimerFinished={() => {
                     pushReceipt('本段专注计时结束', '可以休息片刻，或继续下一项');
-                    if (extCfg?.notificationsEnabled !== false) {
+                    if (notificationsEnabled) {
                       fireDesktopNotification('Folio · 专注计时结束', '本段专注已经完成，先活动一下吧');
-                    }
-                    if (extCfg?.autoSpeakTimerDone) {
-                      void speakShortNotice('本段专注计时已经结束，先歇口气吧。');
                     }
                   }}
                 />
@@ -1836,7 +1805,12 @@ export function App() {
               }}
               onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
               onError={handleApiError}
-              onExtensionsUpdated={setExtCfg}
+              notificationsEnabled={notificationsEnabled}
+              onToggleNotifications={(next) => {
+                setNotificationsEnabled(next);
+                writeNotificationsEnabled(next);
+                pushReceipt(next ? '已开启桌面提醒通知' : '已关闭桌面提醒通知');
+              }}
             />
           )}
         </div>

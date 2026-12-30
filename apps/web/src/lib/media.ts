@@ -1,6 +1,6 @@
 /**
- * Client-side media helpers: gentle image compression for R2 efficiency,
- * human-readable byte/duration formatting, and zero-cost browser Web Speech fallback.
+ * Client-side media helpers: gentle image compression for R2 efficiency
+ * and human-readable byte/duration formatting.
  */
 
 export function formatBytes(bytes: number): string {
@@ -73,28 +73,4 @@ export function pickSupportedAudioMime(): { mimeType: string; ext: string } {
     }
   }
   return { mimeType: '', ext: 'webm' };
-}
-
-export function speakWithBrowserSpeech(text: string, speed = 1.0, onEnd?: () => void): boolean {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
-  try {
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = 'zh-CN';
-    utter.rate = Math.min(2.0, Math.max(0.5, speed));
-    utter.onend = () => onEnd?.();
-    utter.onerror = () => onEnd?.();
-    window.speechSynthesis.speak(utter);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function stopBrowserSpeech(): void {
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {}
-  }
 }

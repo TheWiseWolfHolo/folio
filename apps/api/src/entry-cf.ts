@@ -42,8 +42,6 @@ export interface CloudflareWorkerEnv {
   FOLIO_CF_ACCESS_EMAILS?: string;
   FOLIO_CF_ACCESS_TEAM_DOMAIN?: string;
   FOLIO_CF_ACCESS_AUD?: string;
-  FISH_AUDIO_API_KEY_1?: string;
-  FISH_AUDIO_API_KEY_2?: string;
 }
 
 let migrated = false;
@@ -224,11 +222,6 @@ async function buildWorkerRuntime(env: CloudflareWorkerEnv, ctx?: ExecutionConte
           },
         }
       : undefined,
-    providerSecrets: {
-      fishAudioKeys: [env.FISH_AUDIO_API_KEY_1, env.FISH_AUDIO_API_KEY_2].filter(
-        (k): k is string => Boolean(k && k.trim())
-      ),
-    },
   });
 
   return { db, engine, app };

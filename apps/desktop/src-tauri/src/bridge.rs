@@ -20,6 +20,8 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+const MAX_REQUEST_BYTES: usize = 17 * 1024 * 1024;
+
 pub struct Bridge {
     pub url: url::Url,
     _lifetime: watch::Sender<()>,
@@ -139,7 +141,13 @@ async fn route(State(ctx): State<Arc<Context>>, req: Request) -> Response {
             .unwrap(),
     );
     h.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    h.insert(CONTENT_SECURITY_POLICY,format!("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://{}; worker-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",ctx.host).parse().unwrap());
+    let policy = format!(
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws://{}; \
+         worker-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+        ctx.host
+    );
+    h.insert(CONTENT_SECURITY_POLICY, policy.parse().unwrap());
     r
 }
 
@@ -164,15 +172,15 @@ fn upstream(
             builder = builder.header(key, value)
         }
     }
-    if req.uri.path() != "/api/v1/events" {
-        builder = builder.timeout(Duration::from_secs(60))
+    match req.uri.path() {
+        "/api/v1/events" => builder,
+        _ => builder.timeout(Duration::from_secs(60)),
     }
-    builder
 }
 
 async fn proxy(ctx: Arc<Context>, req: Request) -> Result<Response, StatusCode> {
     let (parts, body) = req.into_parts();
-    let bytes = to_bytes(body, 16 * 1024 * 1024)
+    let bytes = to_bytes(body, MAX_REQUEST_BYTES)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let remote = upstream(&ctx.session, &ctx.client, &parts)
@@ -192,7 +200,13 @@ async fn proxy(ctx: Arc<Context>, req: Request) -> Result<Response, StatusCode> 
             "default-src 'none'; frame-ancestors 'none'; sandbox",
         )
         .header(X_CONTENT_TYPE_OPTIONS, "nosniff");
-    for key in [CONTENT_TYPE, ETAG, CONTENT_DISPOSITION, RETRY_AFTER] {
+    for key in [
+        CONTENT_TYPE,
+        CONTENT_LENGTH,
+        ETAG,
+        CONTENT_DISPOSITION,
+        RETRY_AFTER,
+    ] {
         if let Some(v) = remote.headers().get(&key) {
             response = response.header(key, v)
         }
@@ -270,21 +284,11 @@ async fn relay(mut browser: WebSocket, ctx: Arc<Context>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn websocket_requires_origin_and_injects_auth() {
+    use axum::routing::post;
+
+    async fn test_bridge(remote: Router) -> (Bridge, Client, String) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let remote = Router::new().route(
-            "/api/v1/ws",
-            get(|h: HeaderMap, ws: WebSocketUpgrade| async move {
-                assert_eq!(h[AUTHORIZATION], "Bearer test-only");
-                assert!(!h.contains_key(COOKIE));
-                ws.on_upgrade(|mut socket| async move {
-                    let message = socket.recv().await.unwrap().unwrap();
-                    socket.send(message).await.unwrap();
-                })
-            }),
-        );
         tokio::spawn(async move { axum::serve(listener, remote).await.unwrap() });
         let c = crate::pairing::client().unwrap();
         let bridge = start(
@@ -304,6 +308,65 @@ mod tests {
             .split(';')
             .next()
             .unwrap();
+        (bridge, c, cookie.to_owned())
+    }
+
+    #[tokio::test]
+    async fn attachment_limit_accepts_17_mib_and_rejects_one_more_byte() {
+        const LIMIT: usize = 17 * 1024 * 1024;
+        let remote = Router::new().route(
+            "/api/v1/attachments",
+            post(|body: Body| async move {
+                assert_eq!(to_bytes(body, LIMIT).await.unwrap().len(), LIMIT);
+                StatusCode::CREATED
+            }),
+        );
+        let (bridge, client, cookie) = test_bridge(remote).await;
+        for (size, status) in [(LIMIT, 201), (LIMIT + 1, 413)] {
+            let response = client
+                .post(bridge.url.join("/api/v1/attachments").unwrap())
+                .header(COOKIE, &cookie)
+                .body(vec![0; size])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
+
+    #[test]
+    fn upstream_timeout_depends_on_path() {
+        let session = Session {
+            origin: "https://example.invalid".into(),
+            pat: "test-only".into(),
+        };
+        let client = crate::pairing::client().unwrap();
+        for (uri, seconds) in [
+            ("/api/v1/events?since=1", None),
+            ("/api/v1/items", Some(60)),
+        ] {
+            let req = Request::builder().uri(uri).body(()).unwrap();
+            let built = upstream(&session, &client, &req.into_parts().0)
+                .build()
+                .unwrap();
+            assert_eq!(built.timeout().copied(), seconds.map(Duration::from_secs));
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_requires_origin_and_injects_auth() {
+        let remote = Router::new().route(
+            "/api/v1/ws",
+            get(|h: HeaderMap, ws: WebSocketUpgrade| async move {
+                assert_eq!(h[AUTHORIZATION], "Bearer test-only");
+                assert!(!h.contains_key(COOKIE));
+                ws.on_upgrade(|mut socket| async move {
+                    let message = socket.recv().await.unwrap().unwrap();
+                    socket.send(message).await.unwrap();
+                })
+            }),
+        );
+        let (bridge, _client, cookie) = test_bridge(remote).await;
         let addr = bridge.url.origin().ascii_serialization();
         let mut req = format!("{}/api/v1/ws", addr.replacen("http", "ws", 1))
             .into_client_request()
@@ -391,6 +454,11 @@ mod tests {
             .unwrap();
         let html = c.get(root).header(COOKIE, cookie).send().await.unwrap();
         assert_eq!(html.status(), 200);
+        assert!(html.headers()[CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .any(|directive| directive.trim() == "media-src 'self' blob:"));
         assert!(html.text().await.unwrap().contains("<title>Folio</title>"));
     }
 }

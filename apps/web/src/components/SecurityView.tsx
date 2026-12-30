@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Bell,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -17,8 +18,7 @@ import {
 import { encode as encodeQr } from 'uqr';
 import { api } from '../lib/api';
 import { displayListName, formatLocalDate, formatLocalDateTime, WRITE_MODE_LABELS } from '../lib/format';
-import type { CapabilityTokenRecord, ExtensionsConfigView, ListBucket, WorkspaceSettings, WriteMode } from '../lib/types';
-import { ExtensionsSection } from './ExtensionsSection';
+import type { CapabilityTokenRecord, ListBucket, WorkspaceSettings, WriteMode } from '../lib/types';
 
 function sanitizePositiveIntInput(raw: string, maxDigits = 5): string {
   const digits = raw.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, maxDigits);
@@ -62,7 +62,8 @@ interface SecurityViewProps {
   onUpdateCapacity: (limit: number) => Promise<void>;
   onNotify: (label: string, sub?: string, tone?: 'sage' | 'signal' | 'danger') => void;
   onError: (err: unknown) => void;
-  onExtensionsUpdated?: (cfg: ExtensionsConfigView) => void;
+  notificationsEnabled: boolean;
+  onToggleNotifications: (enabled: boolean) => void;
 }
 
 const ALL_AGENT_SCOPES = [
@@ -200,8 +201,12 @@ export function SecurityView({
   onUpdateCapacity,
   onNotify,
   onError,
-  onExtensionsUpdated,
+  notificationsEnabled,
+  onToggleNotifications,
 }: SecurityViewProps) {
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'denied'
+  );
   const [tokens, setTokens] = useState<CapabilityTokenRecord[]>([]);
   const [loadedTokens, setLoadedTokens] = useState(false);
   const [backups, setBackups] = useState<{
@@ -887,8 +892,53 @@ export function SecurityView({
         </div>
       </section>
 
-      {/* 3. Speech, Notifications & Extensible Provider Drivers */}
-      <ExtensionsSection onNotify={onNotify} onError={onError} onConfigUpdated={onExtensionsUpdated} />
+      {/* 3. Desktop Notifications */}
+      <section className="spec-section">
+        <div className="spec-section-head">
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+              <Bell size={14.5} strokeWidth={1.8} style={{ color: 'var(--ink-2)' }} />
+              <h2 className="spec-section-title">提醒与通知</h2>
+              <span className="state-chip">
+                {notifPerm === 'granted' ? '已授权' : notifPerm === 'denied' ? '已拦截' : '尚未授权'}
+              </span>
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 4 }}>
+              到期提醒与专注倒计时结束时弹出系统通知，私密条目自动隐藏标题
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {notifPerm !== 'granted' && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={async () => {
+                  if (typeof window === 'undefined' || !('Notification' in window)) {
+                    onNotify('当前浏览器不支持桌面通知', undefined, 'signal');
+                    return;
+                  }
+                  const perm = await Notification.requestPermission();
+                  setNotifPerm(perm);
+                  onNotify(perm === 'granted' ? '已开启桌面通知权限' : '浏览器未授予通知权限');
+                }}
+              >
+                请求通知权限
+              </button>
+            )}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={notificationsEnabled}
+              className="mech-switch"
+              onClick={() => onToggleNotifications(!notificationsEnabled)}
+              aria-label="切换桌面到期提醒通知"
+            >
+              <span className="mech-switch-thumb" />
+            </button>
+          </div>
+        </div>
+      </section>
 
       {/* 4. Encrypted Backups */}
       <section className="spec-section">
