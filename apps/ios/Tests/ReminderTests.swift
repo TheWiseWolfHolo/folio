@@ -545,4 +545,13 @@ final class ReminderTests: XCTestCase {
         let plan = ReminderPlan(overdue, workspace: home, known: [known], excludedFromFallback: [known.id], now: now)
         XCTAssertTrue(plan.entries.isEmpty, "超时撤回后未核实的条目绝不能从旧快照补排")
     }
+
+    func testMatchesNotificationIgnoresAwaitingFlag() {
+        var awaiting = entry("itm_1", after: 600)
+        awaiting.isAwaiting = true
+        let roundTripped = entry("itm_1", after: 600)
+        let moved = entry("itm_1", after: 1200)
+        XCTAssertTrue(awaiting.matchesNotification(roundTripped))
+        XCTAssertFalse(awaiting.matchesNotification(moved))
+    }
 }

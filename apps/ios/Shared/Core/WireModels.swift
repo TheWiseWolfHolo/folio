@@ -189,7 +189,7 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
         return copy
     }
 
-    /// 遮蔽已知私密附件名、系统自动生成的附件占位前缀以及独立文件名行（排除邮箱与路径，覆盖 .7z 等数字开头扩展名）。
+    /// 遮蔽已知私密附件名、系统自动生成的附件占位前缀以及独立文件名行（支持 `.7z`/`.3mf`/`.dcm`/`@2x.png`，不误伤邮箱或数字正文）。
     static func redactAttachmentNames(in text: String, knownNames: [String]) -> String {
         var result = text
         let targets = Array(Set(knownNames.filter { !$0.isEmpty && $0 != concealedName }))
@@ -202,11 +202,29 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
             with: concealedName,
             options: .regularExpression
         )
-        return result.replacingOccurrences(
-            of: #"(?mi)^[ \t]*[^@/\r\n]+\.(?:7z|zip|rar|tar|gz|bz2|xz|pdf|docx?|xlsx?|pptx?|txt|md|csv|json|xml|rtf|pages|numbers|key|jpe?g|png|gif|webp|heic|heif|bmp|tiff?|svg|mp3|m4a|wav|aac|ogg|flac|opus|mp4|mov|m4v|mkv|avi|webm|3gp|log|eml|ics|vcf|apk|ipa|dmg|exe)[ \t]*$"#,
-            with: concealedName,
-            options: .regularExpression
-        )
+        let lines = result.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            let raw = String(line)
+            return isStandaloneFilenameLine(raw) ? concealedName : raw
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func isStandaloneFilenameLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), !trimmed.contains("://") else { return false }
+        // 排除包含邮箱地址的正文行（如 "请把报告发到 doctor@example.com"），保留 Retina 命名后缀（如 "@2x.png"）。
+        if trimmed.range(of: #"(?i)(?:^|\s)[A-Za-z0-9._%+-]+@(?!1x\.|2x\.|3x\.)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$"#,
+                         options: .regularExpression) != nil {
+            return false
+        }
+        guard let dot = trimmed.lastIndex(of: "."), dot > trimmed.startIndex else { return false }
+        let ext = String(trimmed[trimmed.index(after: dot)...])
+        guard (1...8).contains(ext.count),
+              ext.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) && $0.isASCII }),
+              ext.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) && $0.isASCII }) else {
+            return false
+        }
+        return true
     }
 }
 

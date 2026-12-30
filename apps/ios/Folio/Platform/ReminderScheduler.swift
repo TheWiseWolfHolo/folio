@@ -110,7 +110,7 @@ final class ReminderScheduler {
                 let overflow = workspaceEntries.filter { !keptIds.contains($0.id) }
                 ReminderCenter.removePending(overflow.map(\.id))
                 for dropped in overflow {
-                    if placements[dropped.itemId]?.entry == dropped { placements[dropped.itemId] = nil }
+                    if placements[dropped.itemId]?.entry.matchesNotification(dropped) == true { placements[dropped.itemId] = nil }
                 }
                 let overflowIds = Set(overflow.map(\.id))
                 currentPending.removeAll { overflowIds.contains($0.id) }
@@ -203,7 +203,7 @@ final class ReminderScheduler {
         ReminderCenter.removePending(evicted.map(\.id) + pending.map(\.id).filter { $0 == entry.id })
         for dropped in evicted {
             scheduled[dropped.itemId] = nil
-            if placements[dropped.itemId]?.entry == dropped { placements[dropped.itemId] = nil }
+            if placements[dropped.itemId]?.entry.matchesNotification(dropped) == true { placements[dropped.itemId] = nil }
         }
         guard kept.contains(entry.id) else {
             if placements[entry.itemId]?.mark == mark {
@@ -238,7 +238,7 @@ final class ReminderScheduler {
         ReminderCenter.removePending(overflow.map(\.id))
         for dropped in overflow {
             scheduled[dropped.itemId] = nil
-            if placements[dropped.itemId]?.entry == dropped { placements[dropped.itemId] = nil }
+            if placements[dropped.itemId]?.entry.matchesNotification(dropped) == true { placements[dropped.itemId] = nil }
         }
     }
 

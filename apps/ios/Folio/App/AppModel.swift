@@ -94,9 +94,10 @@ final class AppModel {
     @ObservationIgnored private var flushes = 0
     @ObservationIgnored private var fileWork: Task<Void, Never>?
     /// 刚撤回提醒但写入结果不确定（如超时/5xx）的条目。
-    /// 内存集合只在确认最新条目已替换内存后移除；磁盘集合只有在新快照真正写盘成功后才清除，确保崩退冷启动读旧缓存时绝不误排。
+    /// 内存集合只在确认最新条目已替换内存后移除；磁盘集合按单调版本号登记，只有新快照真正写盘成功且版本号未变时才清除。
     @ObservationIgnored private var unverifiedReminderIds: Set<String> = []
-    @ObservationIgnored private var persistedUnverifiedReminderIds: Set<String> = []
+    @ObservationIgnored private var persistedUnverifiedReminderIds: [String: Int] = [:]
+    @ObservationIgnored private var unverifiedRevision = 0
 
     private init() {
         credential = KeychainVault.load()
@@ -148,7 +149,7 @@ final class AppModel {
         guard let credential else { return }
         let savedUnverified = loadUnverifiedReminders(for: credential.workspace)
         unverifiedReminderIds = savedUnverified
-        persistedUnverifiedReminderIds = savedUnverified
+        persistedUnverifiedReminderIds = Dictionary(uniqueKeysWithValues: savedUnverified.map { ($0, 0) })
         reloadOutbox()
         if snapshot == nil {
             let cache = self.cache, started = epoch
@@ -331,7 +332,7 @@ final class AppModel {
         tab = .today
         attachmentProblem = nil
         unverifiedReminderIds = []
-        persistedUnverifiedReminderIds = []
+        persistedUnverifiedReminderIds = [:]
         clearWorkspace()
         await reminders.clear()
         await OutboxCourier.shared.stop()
@@ -407,7 +408,7 @@ final class AppModel {
     /// 上锁或退到后台：解密过的附件、文件名和转写都从内存里拿掉。解锁后重新取。
     private func concealAttachments() {
         vault.purge()
-        snapshot = snapshot?.concealingAttachments()
+        snapshot = snapshot?.concealingAttachments(extraItems: items)
         reloadOutbox()
     }
 
@@ -431,7 +432,7 @@ final class AppModel {
         FocusController.shared.verify(against: item(FocusController.shared.session?.itemId))
     }
 
-    private func persist(_ fresh: CachedWorkspace, clearingPersistedUnverified verifiedIds: Set<String> = [],
+    private func persist(_ fresh: CachedWorkspace, clearingPersistedUnverified verifiedIds: [String: Int] = [:],
                          workspace: String? = nil, epoch started: Int? = nil) {
         let glance = Glance(fresh.snapshot)
         writeFiles { [cache = self.cache] in
@@ -442,7 +443,7 @@ final class AppModel {
             previous?.savedAt = glance.savedAt
             try? SharedFiles.glance.save(glance)
             if previous != glance { WidgetCenter.shared.reloadAllTimelines() }
-            // 只有新快照真正落盘成功，才从持久化未核实集合中移除这批条目；写盘失败或途中崩退时冷启动仍保留排除保护。
+            // 只有新快照真正落盘成功，才按当时记录的版本号移除对应条目；期间同一 ID 再次标为未核实时版本已递增，不会被旧回调误清。
             if savedToDisk, !verifiedIds.isEmpty, let workspace, let started {
                 Task { @MainActor in
                     AppModel.shared.confirmPersistedUnverifiedCleared(verifiedIds, workspace: workspace, epoch: started)
@@ -1215,13 +1216,14 @@ final class AppModel {
         if persistedUnverifiedReminderIds.isEmpty {
             UserDefaults.standard.removeObject(forKey: key)
         } else {
-            UserDefaults.standard.set(Array(persistedUnverifiedReminderIds), forKey: key)
+            UserDefaults.standard.set(Array(persistedUnverifiedReminderIds.keys), forKey: key)
         }
     }
 
     private func markReminderUnverified(_ id: String) {
+        unverifiedRevision += 1
         unverifiedReminderIds.insert(id)
-        persistedUnverifiedReminderIds.insert(id)
+        persistedUnverifiedReminderIds[id] = unverifiedRevision
         if let workspace = credential?.workspace { savePersistedUnverifiedReminders(for: workspace) }
     }
 
@@ -1230,9 +1232,11 @@ final class AppModel {
         unverifiedReminderIds.remove(id)
     }
 
-    private func confirmPersistedUnverifiedCleared(_ verifiedIds: Set<String>, workspace: String, epoch started: Int) {
+    private func confirmPersistedUnverifiedCleared(_ verifiedIds: [String: Int], workspace: String, epoch started: Int) {
         guard epoch == started, credential?.workspace == workspace else { return }
-        persistedUnverifiedReminderIds.subtract(verifiedIds)
+        for (id, version) in verifiedIds where persistedUnverifiedReminderIds[id] == version {
+            persistedUnverifiedReminderIds.removeValue(forKey: id)
+        }
         savePersistedUnverifiedReminders(for: workspace)
     }
 }

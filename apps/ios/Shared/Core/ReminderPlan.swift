@@ -73,6 +73,11 @@ struct ReminderPlan: Equatable, Sendable {
         var id: String { ReminderPlan.identifier(for: itemId, workspace: workspace) }
         var category: String { isPrivate ? Category.restricted : Category.standard }
         var ack: ReminderAck { ReminderAck(itemId: itemId, remindAt: remindAt) }
+
+        /// 比较能经 `UNNotificationRequest` 往返保存的字段（不含仅内存态的 `isAwaiting`），用于淘汰时准确清理 `placements`。
+        func matchesNotification(_ other: Entry) -> Bool {
+            id == other.id && remindAt == other.remindAt && title == other.title && body == other.body && isPrivate == other.isPrivate
+        }
     }
 
     let entries: [Entry]
