@@ -159,7 +159,14 @@ export const api = {
     apiFetch<{ ok: boolean; item: FolioItem }>('/api/v1/items', { method: 'POST', body: JSON.stringify(body) }),
 
   updateItem: (itemId: string, patch: Record<string, unknown>, ifMatchEtag?: string) =>
-    apiFetch<{ ok: boolean; mode: 'applied' | 'proposed'; item?: FolioItem; proposal?: ChangeProposal; runId?: string }>(
+    apiFetch<{
+      ok: boolean;
+      mode: 'applied' | 'proposed';
+      item?: FolioItem;
+      proposal?: ChangeProposal;
+      runId?: string;
+      nextOccurrenceItemId?: string;
+    }>(
       `/api/v1/items/${encodeURIComponent(itemId)}`,
       {
         method: 'PATCH',
@@ -279,7 +286,11 @@ export const api = {
   revokeToken: (id: string) =>
     apiFetch<{ ok: boolean; revoked: boolean }>(`/api/v1/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  updateSettings: (patch: Partial<Pick<WorkspaceSettings, 'agentWritesEnabled' | 'todayCapacityLimit' | 'focusMode' | 'staleDaysThreshold'>>) =>
+  updateSettings: (
+    patch: Partial<
+      Pick<WorkspaceSettings, 'agentWritesEnabled' | 'todayCapacityLimit' | 'focusMode' | 'staleDaysThreshold' | 'timezone'>
+    >
+  ) =>
     apiFetch<{ ok: boolean; settings: WorkspaceSettings }>('/api/v1/settings', {
       method: 'PATCH',
       body: JSON.stringify(patch),
@@ -344,4 +355,28 @@ export const api = {
 
   deleteAttachment: (id: string) =>
     apiFetch<{ ok: boolean; deleted: boolean }>(`/api/v1/attachments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  getUpcomingReminders: (limit = 64) =>
+    apiFetch<{ ok: boolean; count: number; items: import('./types').UpcomingReminderItem[] }>(
+      `/api/v1/reminders/upcoming?limit=${encodeURIComponent(String(limit))}`
+    ),
+
+  snoozeReminder: (
+    itemId: string,
+    body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
+  ) =>
+    apiFetch<{ ok: boolean; item: FolioItem }>(`/api/v1/reminders/${encodeURIComponent(itemId)}/snooze`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  resolveCarryover: (action: 'keep_today' | 'defer_soon' | 'defer_someday', itemIds?: string[]) =>
+    apiFetch<{ ok: boolean; count: number; items: FolioItem[] }>('/api/v1/items/carryover', {
+      method: 'POST',
+      body: JSON.stringify({ action, ...(itemIds ? { itemIds } : {}) }),
+    }),
+
+  getPushStatus: () => apiFetch<import('./types').PushStatusResponse>('/api/v1/push/status'),
+
+  testPush: () => apiFetch<{ ok: boolean }>('/api/v1/push/test', { method: 'POST' }),
 };

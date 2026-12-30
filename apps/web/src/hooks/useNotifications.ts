@@ -55,6 +55,10 @@ export function fireDesktopNotification(title: string, body: string): void {
   }
 }
 
+/**
+ * Fires browser notifications ONLY for explicit `remindAt` timestamps at exact due time
+ * (never triggers premature 10-min spoofs or UTC-midnight date-only `hardDeadlineAt` false alarms).
+ */
 export function useReminderNotifications(opts: {
   items: FolioItem[];
   enabled: boolean;
@@ -70,34 +74,32 @@ export function useReminderNotifications(opts: {
     const check = () => {
       if (!enabledRef.current) return;
       const now = Date.now();
-      const leadMs = 10 * 60_000;
       const seen = readNotifiedMap();
       let changed = false;
 
       for (const it of itemsRef.current) {
         if (CLOSED.has(it.status)) continue;
-        const targetIso = it.remindAt || it.hardDeadlineAt;
-        if (!targetIso) continue;
-        const ts = Date.parse(targetIso);
+        if (!it.remindAt) continue;
+        const ts = Date.parse(it.remindAt);
         if (!Number.isFinite(ts)) continue;
         const diff = ts - now;
-        if (diff <= leadMs && diff >= -5 * 60_000) {
-          const key = `${it.id}:${targetIso}`;
+        // Fire only when actually due (within 15s ahead .. 5 min past)
+        if (diff <= 15_000 && diff >= -5 * 60_000) {
+          const key = `${it.id}:${it.remindAt}`;
           if (seen[key]) continue;
           seen[key] = now;
           changed = true;
 
           const safeTitle = it.visibility === 'private' ? '有一项私密提醒到了时间' : it.title;
-          const label = it.remindAt ? '提醒到了' : '临近截止';
-          onToast(label, safeTitle);
-          fireDesktopNotification(`Folio · ${label}`, safeTitle);
+          onToast('提醒到了', safeTitle);
+          fireDesktopNotification('Folio · 提醒到了', safeTitle);
         }
       }
       if (changed) writeNotifiedMap(seen);
     };
 
     check();
-    const id = setInterval(check, 30_000);
+    const id = setInterval(check, 15_000);
     return () => clearInterval(id);
   }, [onToast]);
 }

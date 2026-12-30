@@ -1,4 +1,6 @@
 import { Hono, type Context } from 'hono';
+import { z } from 'zod';
+import { snooze, TelegramBot, type TelegramEnv } from './telegram.js';
 import {
   assertAnyReadScope,
   assertHumanOnly,
@@ -12,6 +14,7 @@ import {
   listCapabilityTokens,
   MAX_ATTACHMENT_BYTES,
   OWNER_PRINCIPAL,
+  ReminderTimeSchema,
   revokeCapabilityToken,
   signSessionCookie,
   updateCapabilityToken,
@@ -42,6 +45,9 @@ export interface ReleasesBucketStore {
 }
 
 export interface FolioAppDeps {
+  telegram?: TelegramEnv;
+  reschedule?: () => Promise<void>;
+  waitUntil?: (promise: Promise<unknown>) => void;
   engine: FolioEngine;
   tokenPepper: string;
   sessionSecret: string;
@@ -148,6 +154,12 @@ function isSameOriginCheck(c: Context, opts: { requireOrigin: boolean; allowDevL
 export function createFolioApp(deps: FolioAppDeps): Hono {
   const app = new Hono();
   const { engine, tokenPepper, sessionSecret } = deps;
+  const telegram = new TelegramBot(deps.telegram ?? {});
+  engine.onReminderChange = async change => {
+    const pending = Promise.all([telegram.onChange(change), deps.reschedule?.()]);
+    if (deps.waitUntil) deps.waitUntil(pending);
+    else await pending;
+  };
   const requirePassphrase = Boolean(deps.ownerPassphrase && deps.ownerPassphrase.trim().length > 0);
   const cfEmails = new Set((deps.cfAccessAllowedEmails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean));
   const localBypassEnabled = Boolean(deps.allowLocalOwnerBypass) && !requirePassphrase && cfEmails.size === 0;
@@ -559,6 +571,78 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
 
   // ==================== ITEMS & STEPS ====================
 
+  async function deviceOwner(c: Context) {
+    const principal = await resolvePrincipal(c);
+    if (!principal || !isOwnerPrincipal(principal)) {
+      throw new FolioError({ type: 'human_only_action', message: 'Owner access required.', httpStatus: 403, exitCode: 4 });
+    }
+    return principal;
+  }
+
+  app.get('/api/v1/reminders/upcoming', async c => {
+    const principal = await deviceOwner(c);
+    const items = await engine.upcomingReminders(principal, Number(c.req.query('limit') ?? 64));
+    return c.json({ ok: true, count: items.length, items });
+  });
+
+  app.post('/api/v1/reminders/acks', async c => {
+    const principal = await deviceOwner(c);
+    const { deviceId, scheduled } = z.object({
+      deviceId: z.string().trim().min(1).max(128),
+      scheduled: z.array(z.object({ itemId: z.string().min(1).max(64), remindAt: ReminderTimeSchema })).max(64),
+    }).parse(await c.req.json());
+    const count = await engine.replaceReminderAcks(principal, deviceId, scheduled);
+    return c.json({ ok: true, count });
+  });
+
+  app.post('/api/v1/reminders/:itemId/snooze', async c => {
+    const principal = await deviceOwner(c);
+    const input = z.union([
+      z.object({ preset: z.enum(['1h', 'tonight', 'tomorrow_9am']) }).strict(),
+      z.object({ remindAt: ReminderTimeSchema }).strict(),
+    ]).parse(await c.req.json());
+    const { item } = await snooze(engine, principal, c.req.param('itemId'), input);
+    return c.json({ ok: true, item });
+  });
+
+  app.post('/api/v1/items/carryover', async c => {
+    const principal = await deviceOwner(c);
+    const { action, itemIds } = z.object({
+      action: z.enum(['keep_today', 'defer_soon', 'defer_someday']),
+      itemIds: z.array(z.string().min(1).max(64)).optional(),
+    }).parse(await c.req.json());
+    const items = await engine.carryover(principal, action, itemIds);
+    return c.json({ ok: true, count: items.length, items });
+  });
+
+  app.get('/api/v1/push/status', async c => {
+    await deviceOwner(c);
+    const recentDeliveries = await engine.db.all(
+      `SELECT channel,state,attempts,remind_at AS remindAt,updated_at AS updatedAt,last_error AS lastError
+       FROM reminder_deliveries ORDER BY updated_at DESC LIMIT 20`);
+    return c.json({
+      ok: true, telegramConfigured: Boolean(deps.telegram?.TELEGRAM_BOT_TOKEN),
+      telegramChatBound: Boolean(deps.telegram?.TELEGRAM_CHAT_ID),
+      webhookConfigured: Boolean(deps.telegram?.TELEGRAM_WEBHOOK_SECRET), recentDeliveries,
+    });
+  });
+
+  app.post('/api/v1/push/test', async c => {
+    await deviceOwner(c);
+    if (!telegram.configured) return c.json({ ok: false, error: { type: 'telegram_unconfigured' } }, 503);
+    try {
+      await telegram.send('Folio 提醒通道已连通');
+      return c.json({ ok: true });
+    } catch {
+      return c.json({ ok: false, error: { type: 'telegram_unavailable' } }, 502);
+    }
+  });
+
+  app.post('/api/v1/telegram/webhook', async c => {
+    const status = await telegram.webhook(engine, c.req.raw);
+    return c.json({ ok: status === 200 }, status);
+  });
+
   app.get('/api/v1/items', async (c) => {
     const principal = await resolvePrincipal(c);
     const items = await engine.queryItems(principal!, {
@@ -606,7 +690,8 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
       return c.json({ ok: true, ...res }, 202);
     }
     c.header('ETag', res.item.etag);
-    return c.json({ ok: true, ...res });
+    const { cancelledTelegramMessageIds, ...applied } = res;
+    return c.json({ ok: true, ...applied, ...(isOwnerPrincipal(principal!) ? { cancelledTelegramMessageIds } : {}) });
   });
 
   app.post('/api/v1/items/:id/annotate', async (c) => {

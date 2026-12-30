@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './calendar.js';
 export * from './ids.js';
 export * from './crypto.js';
 export * from './cjk-search.js';

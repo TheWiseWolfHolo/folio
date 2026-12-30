@@ -21,6 +21,7 @@ export interface CaptureSubmitPayload {
   visibility: 'standard' | 'private';
   directTaskHorizon?: Horizon;
   effortMin?: number;
+  remindAt?: string;
   tags?: string[];
   pendingAttachments?: PendingAttachmentDraft[];
 }
@@ -389,6 +390,7 @@ export function DropComposer({
         visibility: effectivePrivate ? 'private' : 'standard',
         directTaskHorizon: directHorizon,
         effortMin: parsed?.detectedEffortMin,
+        remindAt: parsed?.detectedRemindAt,
         tags: parsed?.detectedTags.length ? parsed.detectedTags : undefined,
         pendingAttachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
       });
@@ -418,6 +420,7 @@ export function DropComposer({
     Boolean(parsed) &&
     (Boolean(parsed?.detectedHorizon) ||
       Boolean(parsed?.detectedEffortMin) ||
+      Boolean(parsed?.detectedRemindAt) ||
       Boolean(parsed?.detectedPrivate) ||
       (parsed?.detectedTags.length ?? 0) > 0);
 
@@ -543,6 +546,7 @@ export function DropComposer({
                 </span>
               )}
               {parsed.detectedEffortMin && <span className="hint-pill mono">{parsed.detectedEffortMin} 分钟</span>}
+              {parsed.detectedRemindLabel && <span className="hint-pill mono">提醒 {parsed.detectedRemindLabel}</span>}
               {parsed.detectedPrivate && (
                 <span className="hint-pill" data-tone="sage">
                   私密

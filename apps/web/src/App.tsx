@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Bell,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
   Lock,
   Moon,
   Plus,
+  Repeat,
   Search,
   Shield,
   Sun,
@@ -17,7 +19,14 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError, enqueueOfflineCapture, flushOfflineOutbox, readOfflineOutbox } from './lib/api';
-import { displayListName, formatUserError, HORIZON_LABELS, isLocalToday } from './lib/format';
+import {
+  displayListName,
+  formatRecurrenceRule,
+  formatRemindBadge,
+  formatUserError,
+  HORIZON_LABELS,
+  isLocalToday,
+} from './lib/format';
 import { playCompleteChime } from './lib/sound';
 import { handleOpticalSheenLeave, handleOpticalSheenMove } from './hooks/useOpticalSheen';
 import {
@@ -31,7 +40,9 @@ import type {
   FolioItem,
   Horizon,
   ListBucket,
+  PushStatusResponse,
   ReceiptToast,
+  ReminderDeliverySummary,
   ViewTab,
   WorkspaceSnapshot,
 } from './lib/types';
@@ -89,6 +100,11 @@ export function App() {
   const [eveningExpanded, setEveningExpanded] = useState(true);
   const [doneExpanded, setDoneExpanded] = useState(false);
   const [staleExpanded, setStaleExpanded] = useState(false);
+  const [carryoverExpanded, setCarryoverExpanded] = useState(false);
+  const [carryoverBusy, setCarryoverBusy] = useState(false);
+  const [quickFilter15m, setQuickFilter15m] = useState(false);
+  const [reminderDeliveryMap, setReminderDeliveryMap] = useState<Map<string, ReminderDeliverySummary>>(() => new Map());
+  const [pushStatus, setPushStatus] = useState<PushStatusResponse | null>(null);
   const [todayGrouped, setTodayGrouped] = useState(() => {
     try {
       return localStorage.getItem('folio-today-grouped') === '1';
@@ -445,6 +461,25 @@ export function App() {
     [snapshot?.lists]
   );
 
+  const refreshReminderMeta = useCallback(async () => {
+    try {
+      const [up, ps] = await Promise.all([api.getUpcomingReminders(64), api.getPushStatus()]);
+      const map = new Map<string, ReminderDeliverySummary>();
+      for (const r of up.items) {
+        map.set(r.id, r.deliverySummary);
+      }
+      setReminderDeliveryMap(map);
+      setPushStatus(ps);
+    } catch {
+      // non-fatal metadata refresh
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    void refreshReminderMeta();
+  }, [authState, snapshot?.rev, refreshReminderMeta]);
+
   const notifyReminderToast = useCallback(
     (label: string, sub?: string) => pushReceipt(label, sub, undefined, undefined, 'signal'),
     [pushReceipt]
@@ -494,8 +529,13 @@ export function App() {
       const pick = activeTodayPool[rescueOffset % activeTodayPool.length]!;
       return [pick];
     }
+    if (quickFilter15m) {
+      return activeTodayPool.filter(
+        (i) => (i.effortMin !== null && i.effortMin <= 15) || i.energyLevel === 'low'
+      );
+    }
     return activeTodayPool;
-  }, [activeTodayPool, focusMode, rescueOffset]);
+  }, [activeTodayPool, focusMode, rescueOffset, quickFilter15m]);
 
   const eveningItems = useMemo(
     () => allItems.filter((i) => !CLOSED_STATUSES.has(i.status) && i.horizon === 'evening'),
@@ -533,7 +573,9 @@ export function App() {
       try {
         const res = await api.updateItem(itemId, patch, etag);
         await refreshSnapshot();
-        if (patch.status === 'wont_do') {
+        if (patch.status === 'done' && res.nextOccurrenceItemId) {
+          pushReceipt('已完成 · 已自动生成下一期');
+        } else if (patch.status === 'wont_do') {
           pushReceipt('已标记为不做', undefined, '撤销', () => {
             void api.updateItem(itemId, { status: 'open' }).then(refreshSnapshot).catch(handleApiError);
           });
@@ -542,6 +584,49 @@ export function App() {
       } catch (err) {
         handleApiError(err);
         return null;
+      }
+    },
+    [handleApiError, pushReceipt, refreshSnapshot]
+  );
+
+  const handleSnoozeReminder = useCallback(
+    async (
+      itemId: string,
+      body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
+    ): Promise<FolioItem | null> => {
+      try {
+        const res = await api.snoozeReminder(itemId, body);
+        await Promise.all([refreshSnapshot(), refreshReminderMeta()]);
+        const label = formatRemindBadge(res.item.remindAt);
+        pushReceipt(label ? `提醒已设为 ${label}` : '提醒时间已更新');
+        return res.item;
+      } catch (err) {
+        handleApiError(err);
+        return null;
+      }
+    },
+    [handleApiError, pushReceipt, refreshReminderMeta, refreshSnapshot]
+  );
+
+  const handleResolveCarryover = useCallback(
+    async (action: 'keep_today' | 'defer_soon' | 'defer_someday', itemIds?: string[]) => {
+      setCarryoverBusy(true);
+      try {
+        const res = await api.resolveCarryover(action, itemIds);
+        await refreshSnapshot();
+        if (res.count > 0) {
+          pushReceipt(
+            action === 'keep_today'
+              ? `已确认 ${res.count} 项留在今日`
+              : action === 'defer_soon'
+                ? `已将 ${res.count} 项移至近期`
+                : `已将 ${res.count} 项移至以后`
+          );
+        }
+      } catch (err) {
+        handleApiError(err);
+      } finally {
+        setCarryoverBusy(false);
       }
     },
     [handleApiError, pushReceipt, refreshSnapshot]
@@ -731,6 +816,7 @@ export function App() {
               listSlug: payload.visibility === 'private' ? 'private' : 'inbox',
               visibility: payload.visibility,
               effortMin: payload.effortMin ?? null,
+              ...(payload.remindAt ? { remindAt: payload.remindAt } : {}),
               tags: payload.tags ?? [],
               sourceQuote: payload.rawText.slice(0, 240),
             },
@@ -799,12 +885,17 @@ export function App() {
 
     setTimeout(async () => {
       try {
-        await api.updateItem(item.id, { status: nextStatus }, item.etag);
+        const res = await api.updateItem(item.id, { status: nextStatus }, item.etag);
         await refreshSnapshot();
         if (nextStatus === 'done') {
-          pushReceipt(`已完成 · ${item.title.slice(0, 22)}`, undefined, '撤销', () => {
-            void api.updateItem(item.id, { status: 'open' }).then(refreshSnapshot).catch(handleApiError);
-          });
+          pushReceipt(
+            `已完成 · ${item.title.slice(0, 22)}`,
+            res.nextOccurrenceItemId ? '周期事项已自动生成下一期' : undefined,
+            '撤销',
+            () => {
+              void api.updateItem(item.id, { status: 'open' }).then(refreshSnapshot).catch(handleApiError);
+            }
+          );
         }
       } catch (err) {
         handleApiError(err);
@@ -1043,7 +1134,14 @@ export function App() {
     const isCompleting = Boolean(completingIds[it.id]);
     const isChecked = isCompleting || it.status === 'done';
     const activeSteps = (it.steps ?? []).filter((s) => s.acceptanceState !== 'dismissed');
-    const showSubmeta = it.listSlug !== 'inbox' || Boolean(it.hardDeadlineAt) || activeSteps.length > 0;
+    const remindBadge = !isChecked ? formatRemindBadge(it.remindAt) : null;
+    const recBadge = formatRecurrenceRule(it.recurrenceRule, true);
+    const showSubmeta =
+      it.listSlug !== 'inbox' ||
+      Boolean(it.hardDeadlineAt) ||
+      Boolean(remindBadge) ||
+      Boolean(recBadge) ||
+      activeSteps.length > 0;
 
     return (
       <div
@@ -1120,6 +1218,18 @@ export function App() {
                   {activeSteps.length > 0 && (
                     <span>
                       {activeSteps.filter((s) => s.isDone).length}/{activeSteps.length} 步
+                    </span>
+                  )}
+                  {remindBadge && (
+                    <span className="row-remind-chip mono">
+                      <Bell size={10.5} strokeWidth={1.85} />
+                      <span>{remindBadge}</span>
+                    </span>
+                  )}
+                  {recBadge && (
+                    <span className="row-rec-chip">
+                      <Repeat size={10.5} strokeWidth={1.85} />
+                      <span>{recBadge}</span>
                     </span>
                   )}
                   {it.hardDeadlineAt && (
@@ -1362,97 +1472,191 @@ export function App() {
                     />
                   )}
 
-                  {/* Stale Items Collapsible Hairline Review */}
-                  {snapshot && snapshot.resurface.staleNudges.length > 0 && (
-                    <section className="ledger-section">
-                      <div className="section-header">
-                        <button
-                          type="button"
-                          className="section-toggle-btn"
-                          onClick={() => setStaleExpanded((v) => !v)}
-                        >
-                          {staleExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          <span>停留较久 ({snapshot.resurface.staleNudges.length})</span>
-                        </button>
-                      </div>
-                      {staleExpanded && (
-                        <div className="stale-list">
-                          {snapshot.resurface.staleNudges.map((st) => (
-                            <div key={st.id} className="stale-row">
+                  {/* Unified Guilt-Free Morning Carryover + Stale Hairline Review (Never stacks 3 banners) */}
+                  {snapshot &&
+                    (snapshot.resurface.morningCarryover.length > 0 || snapshot.resurface.staleNudges.length > 0) && (
+                      <section className="ledger-section">
+                        {snapshot.resurface.morningCarryover.length > 0 && (
+                          <div className="carryover-block">
+                            <div className="section-header carryover-head">
                               <button
                                 type="button"
-                                className="stale-title-btn"
-                                onClick={() => void selectItemSafely(st.id)}
+                                className="section-toggle-btn"
+                                onClick={() => setCarryoverExpanded((v) => !v)}
                               >
-                                <span>{st.title}</span>
-                                <span className="stale-days">{st.dwellDays} 天</span>
+                                {carryoverExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                <span>
+                                  昨天留下 {snapshot.resurface.morningCarryoverCount ?? snapshot.resurface.morningCarryover.length} 件
+                                </span>
                               </button>
-                              <div style={{ display: 'flex', gap: 6 }}>
+                              <div className="carryover-quick-actions">
                                 <button
                                   type="button"
                                   className="ghost-btn"
-                                  onClick={() => void handleUpdateItem(st.id, { horizon: 'someday' }, st.etag)}
+                                  disabled={carryoverBusy}
+                                  onClick={() => void handleResolveCarryover('keep_today')}
                                 >
-                                  移至以后
+                                  全留今日
                                 </button>
                                 <button
                                   type="button"
                                   className="ghost-btn"
-                                  onClick={() =>
-                                    void handleUpdateItem(st.id, { status: 'wont_do', wontDoReason: '暂不处理' }, st.etag)
-                                  }
+                                  disabled={carryoverBusy}
+                                  onClick={() => void handleResolveCarryover('defer_soon')}
                                 >
-                                  不做
+                                  放进近期
                                 </button>
                               </div>
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </section>
-                  )}
+                            {carryoverExpanded && (
+                              <div className="stale-list">
+                                {snapshot.resurface.morningCarryover.map((ci) => (
+                                  <div key={ci.id} className="stale-row">
+                                    <button
+                                      type="button"
+                                      className="stale-title-btn"
+                                      onClick={() => void selectItemSafely(ci.id)}
+                                    >
+                                      <span>{ci.title}</span>
+                                      {ci.dwellDays > 0 && <span className="stale-days">{ci.dwellDays} 天</span>}
+                                    </button>
+                                    <div style={{ display: 'flex', gap: 6 }}>
+                                      <button
+                                        type="button"
+                                        className="ghost-btn"
+                                        disabled={carryoverBusy}
+                                        onClick={() => void handleResolveCarryover('keep_today', [ci.id])}
+                                      >
+                                        留今日
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="ghost-btn"
+                                        disabled={carryoverBusy}
+                                        onClick={() => void handleResolveCarryover('defer_soon', [ci.id])}
+                                      >
+                                        近期
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="ghost-btn"
+                                        disabled={carryoverBusy}
+                                        onClick={() => void handleResolveCarryover('defer_someday', [ci.id])}
+                                      >
+                                        以后
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {snapshot.resurface.staleNudges.length > 0 &&
+                          snapshot.resurface.morningCarryover.length === 0 && (
+                            <>
+                              <div className="section-header">
+                                <button
+                                  type="button"
+                                  className="section-toggle-btn"
+                                  onClick={() => setStaleExpanded((v) => !v)}
+                                >
+                                  {staleExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                  <span>停留较久 ({snapshot.resurface.staleNudges.length})</span>
+                                </button>
+                              </div>
+                              {staleExpanded && (
+                                <div className="stale-list">
+                                  {snapshot.resurface.staleNudges.map((st) => (
+                                    <div key={st.id} className="stale-row">
+                                      <button
+                                        type="button"
+                                        className="stale-title-btn"
+                                        onClick={() => void selectItemSafely(st.id)}
+                                      >
+                                        <span>{st.title}</span>
+                                        <span className="stale-days">{st.dwellDays} 天</span>
+                                      </button>
+                                      <div style={{ display: 'flex', gap: 6 }}>
+                                        <button
+                                          type="button"
+                                          className="ghost-btn"
+                                          onClick={() => void handleUpdateItem(st.id, { horizon: 'someday' }, st.etag)}
+                                        >
+                                          移至以后
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="ghost-btn"
+                                          onClick={() =>
+                                            void handleUpdateItem(st.id, { status: 'wont_do', wontDoReason: '暂不处理' }, st.etag)
+                                          }
+                                        >
+                                          不做
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+                      </section>
+                    )}
 
                   {/* Primary Open Hairline Dot-Leader Ledger or Pure Typographic Editorial Empty State */}
                   <section className="ledger-section">
-                    {activeFocusItems.length > 0 && (
+                    {(activeFocusItems.length > 0 || quickFilter15m) && (
                       <div className="ledger-head">
                         <span className="ledger-head-title">
                           {focusMode === 'floor' ? '精简前三项' : '今日待办'}
                         </span>
                         <div className="ledger-head-right">
                           {focusMode === 'standard' && (
-                            <div className="ledger-view-toggle" role="tablist" aria-label="今日排列方式">
+                            <>
                               <button
                                 type="button"
-                                role="tab"
-                                className="bare-mode-btn"
-                                aria-selected={!todayGrouped}
-                                onClick={() => {
-                                  setTodayGrouped(false);
-                                  try {
-                                    localStorage.setItem('folio-today-grouped', '0');
-                                  } catch {}
-                                }}
+                                className="quick-15m-toggle"
+                                aria-pressed={quickFilter15m}
+                                onClick={() => setQuickFilter15m((v) => !v)}
+                                title="仅看低精力或 15 分钟内可完成的小事"
                               >
-                                <span className="bare-mode-dot" aria-hidden="true" />
-                                <span>按序</span>
+                                ≤15分
                               </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="bare-mode-btn"
-                                aria-selected={todayGrouped}
-                                onClick={() => {
-                                  setTodayGrouped(true);
-                                  try {
-                                    localStorage.setItem('folio-today-grouped', '1');
-                                  } catch {}
-                                }}
-                              >
-                                <span className="bare-mode-dot" aria-hidden="true" />
-                                <span>分组</span>
-                              </button>
-                            </div>
+                              <div className="ledger-view-toggle" role="tablist" aria-label="今日排列方式">
+                                <button
+                                  type="button"
+                                  role="tab"
+                                  className="bare-mode-btn"
+                                  aria-selected={!todayGrouped}
+                                  onClick={() => {
+                                    setTodayGrouped(false);
+                                    try {
+                                      localStorage.setItem('folio-today-grouped', '0');
+                                    } catch {}
+                                  }}
+                                >
+                                  <span className="bare-mode-dot" aria-hidden="true" />
+                                  <span>按序</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  role="tab"
+                                  className="bare-mode-btn"
+                                  aria-selected={todayGrouped}
+                                  onClick={() => {
+                                    setTodayGrouped(true);
+                                    try {
+                                      localStorage.setItem('folio-today-grouped', '1');
+                                    } catch {}
+                                  }}
+                                >
+                                  <span className="bare-mode-dot" aria-hidden="true" />
+                                  <span>分组</span>
+                                </button>
+                              </div>
+                            </>
                           )}
                           <span className="ledger-head-count">{activeFocusItems.length} 项</span>
                         </div>
@@ -1462,10 +1666,16 @@ export function App() {
                     {activeFocusItems.length === 0 ? (
                       <div className="editorial-empty">
                         <h2 className="editorial-empty-title">
-                          {isFreshWorkspace ? '今天还没有待办' : '今日待办已清空'}
+                          {quickFilter15m
+                            ? '当前没有 ≤15 分钟或低精力的今日待办'
+                            : isFreshWorkspace
+                              ? '今天还没有待办'
+                              : '今日待办已清空'}
                         </h2>
                         <p className="editorial-empty-sub">
-                          {isFreshWorkspace
+                          {quickFilter15m
+                            ? '点一下关闭筛选就能回到完整今日列表'
+                            : isFreshWorkspace
                             ? '随手记下一件，或者交给 Agent 整理'
                             : doneTodayItems.length > 0
                               ? `今天已完成 ${doneTodayItems.length} 项`
@@ -1811,6 +2021,8 @@ export function App() {
                 writeNotificationsEnabled(next);
                 pushReceipt(next ? '已开启桌面提醒通知' : '已关闭桌面提醒通知');
               }}
+              pushStatus={pushStatus}
+              onRefreshPushStatus={refreshReminderMeta}
             />
           )}
         </div>
@@ -1907,6 +2119,8 @@ export function App() {
               a.itemId === selectedItem.id ||
               (selectedItem.sourceCaptureId ? a.captureId === selectedItem.sourceCaptureId : false)
           )}
+          reminderDelivery={reminderDeliveryMap.get(selectedItem.id) ?? null}
+          pushStatus={pushStatus}
           flushRef={sideFolioFlushRef}
           onAttachmentsChanged={async () => {
             await refreshSnapshot();
@@ -1918,6 +2132,7 @@ export function App() {
           }}
           onOutsideClick={switchItemAt}
           onUpdate={handleUpdateItem}
+          onSnoozeReminder={handleSnoozeReminder}
           onAddStep={async (id, title, isStarter) => {
             try {
               await api.addStep(id, title, isStarter);

@@ -4,13 +4,21 @@ export interface ParsedCaptureHints {
   cleanText: string;
   detectedHorizon?: Horizon;
   detectedEffortMin?: number;
+  detectedRemindAt?: string;
+  detectedRemindLabel?: string;
   detectedTags: string[];
   detectedPrivate?: boolean;
+}
+
+function buildLocalDateIso(year: number, month: number, day: number, hour: number, minute: number): string {
+  const d = new Date(year, month, day, hour, minute, 0, 0);
+  return d.toISOString();
 }
 
 /**
  * Subtle inline token extraction for zero-friction capture:
  * - `@今` / `@今日` -> today, `@晚` / `@今晚` -> evening, `@现在` -> now
+ * - `@18:30` / `@明早` -> remindAt
  * - `15m` / `30min` / `20分钟` -> effortMin
  * - `#标签` -> tag (up to 5)
  * Original rawText is ALWAYS preserved verbatim in `raw_captures`; parsed hints only prefill derived task fields.
@@ -18,10 +26,34 @@ export interface ParsedCaptureHints {
 export function parseCaptureHints(input: string): ParsedCaptureHints {
   let detectedHorizon: Horizon | undefined;
   let detectedEffortMin: number | undefined;
+  let detectedRemindAt: string | undefined;
+  let detectedRemindLabel: string | undefined;
   let detectedPrivate: boolean | undefined;
   const tags: string[] = [];
 
   let work = input;
+
+  // @HH:MM inline exact reminder (if time already passed today, rolls cleanly to tomorrow)
+  const timeMatch = /(?:^|\s)@([01]?\d|2[0-3])[:：]([0-5]\d)(?=\s|$)/.exec(work);
+  if (timeMatch) {
+    const hour = Number(timeMatch[1]);
+    const minute = Number(timeMatch[2]);
+    const now = new Date();
+    let target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0, 0);
+    let prefix = '今天';
+    if (target.getTime() <= now.getTime() + 30_000) {
+      target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, hour, minute, 0, 0);
+      prefix = '明天';
+    }
+    detectedRemindAt = target.toISOString();
+    detectedRemindLabel = `${prefix} ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+    work = work.replace(timeMatch[0], ' ');
+  } else if (/(?:^|\s)@明早(?=\s|$)/.test(work)) {
+    const now = new Date();
+    detectedRemindAt = buildLocalDateIso(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0);
+    detectedRemindLabel = '明天 09:00';
+    work = work.replace(/(?:^|\s)@明早(?=\s|$)/g, ' ');
+  }
 
   if (/(?:^|\s)@(?:现在|now)(?=\s|$)/i.test(work)) {
     detectedHorizon = 'now';
@@ -61,6 +93,8 @@ export function parseCaptureHints(input: string): ParsedCaptureHints {
     cleanText: cleanText || input.trim(),
     detectedHorizon,
     detectedEffortMin,
+    detectedRemindAt,
+    detectedRemindLabel,
     detectedTags: tags,
     detectedPrivate,
   };

@@ -120,6 +120,11 @@ export async function startNodeServer(opts?: { host?: string; port?: number; dat
 
   const app = createFolioApp({
     engine,
+    telegram: {
+      TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
+      TELEGRAM_CHAT_ID: process.env.TELEGRAM_CHAT_ID,
+      TELEGRAM_WEBHOOK_SECRET: process.env.TELEGRAM_WEBHOOK_SECRET,
+    },
     tokenPepper: keys.pepper,
     sessionSecret: keys.sessionSecret,
     ownerPassphrase: process.env.FOLIO_OWNER_PASSPHRASE || null,

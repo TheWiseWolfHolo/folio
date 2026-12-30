@@ -155,6 +155,34 @@ export const SCHEMA_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_items_list ON items(list_slug, status)`,
   `CREATE INDEX IF NOT EXISTS idx_items_capture ON items(source_capture_id) WHERE source_capture_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS idx_items_visibility ON items(visibility, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_items_reminders ON items(remind_at) WHERE remind_at IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS reminder_deliveries (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    remind_at TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK (channel IN ('telegram','ios_local')),
+    state TEXT NOT NULL CHECK (state IN ('pending','claimed','sent','failed','unknown','cancelled','acked')),
+    lease_until TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    external_message_id TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(item_id, remind_at, channel)
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_reminder_acks (
+    device_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    remind_at TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, item_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_device_acks_reminder ON device_reminder_acks(item_id, remind_at)`,
+  `CREATE TABLE IF NOT EXISTS telegram_updates (
+    update_id INTEGER PRIMARY KEY,
+    processed_at TEXT NOT NULL
+  )`,
 
   `CREATE TABLE IF NOT EXISTS steps (
     id TEXT PRIMARY KEY,
@@ -271,6 +299,7 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
     ['agent_writes_enabled', true],
     ['today_capacity_limit', 5],
     ['focus_mode', 'standard'],
+    ['timezone', 'Asia/Shanghai'],
     ['stale_days_threshold', 4],
     ['workspace_rev', 0],
   ];
@@ -343,7 +372,14 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
   if (!existingColNames.has('authored_by')) {
     listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN authored_by TEXT NOT NULL DEFAULT 'system'` });
   }
-  for (const alter of listAlters) {
+  const itemCols = new Set((await db.all<{ name: string }>('PRAGMA table_info(items)')).map(c => c.name));
+  const itemAlters = [
+    "remind_origin TEXT NOT NULL DEFAULT 'human' CHECK (remind_origin IN ('human','agent'))",
+    'recurrence_rule TEXT',
+    'recurrence_series_id TEXT',
+    'recurrence_seq INTEGER',
+  ].filter(def => !itemCols.has(def.split(' ')[0]!)).map(def => ({ sql: `ALTER TABLE items ADD COLUMN ${def}` }));
+  for (const alter of [...listAlters, ...itemAlters]) {
     try {
       await db.run(alter.sql);
     } catch (err) {
@@ -375,5 +411,22 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
       ] as Array<string | number | null>,
     }));
 
-  await db.batch([...seedStatements, ...backfillStatements]);
+  await db.batch([
+    { sql: `CREATE UNIQUE INDEX IF NOT EXISTS idx_items_recurrence_series_seq
+            ON items(recurrence_series_id, recurrence_seq) WHERE recurrence_series_id IS NOT NULL` },
+    ...['UPDATE OF remind_at, status', 'DELETE'].map(event => ({
+      sql: `CREATE TRIGGER IF NOT EXISTS trg_cancel_reminder_${event === 'DELETE' ? 'delete' : 'update'}
+            AFTER ${event} ON items
+            WHEN OLD.remind_at IS NOT NULL ${event === 'DELETE' ? '' : `AND
+              (NEW.remind_at IS NOT OLD.remind_at OR NEW.status IN ('done','wont_do','archived'))`}
+            BEGIN
+              UPDATE reminder_deliveries SET state = 'cancelled', lease_until = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE item_id = OLD.id AND remind_at = OLD.remind_at
+                  AND state IN ('pending','claimed','failed','acked');
+              DELETE FROM device_reminder_acks WHERE item_id = OLD.id AND remind_at = OLD.remind_at;
+            END`,
+    })),
+    ...seedStatements, ...backfillStatements,
+  ]);
 }

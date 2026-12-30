@@ -1,22 +1,38 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Archive, Calendar, Check, ChevronDown, Lock, Plus, Quote, RotateCcw, Tag, X } from 'lucide-react';
-import { displayListName, formatLocalDate, KIND_LABELS } from '../lib/format';
+import { Archive, Bell, Calendar, Check, ChevronDown, Lock, Plus, Quote, Repeat, RotateCcw, Tag, X } from 'lucide-react';
+import { displayListName, formatLocalDate, formatRecurrenceRule, formatRemindBadge, KIND_LABELS } from '../lib/format';
 import { AttachmentStrip } from './AttachmentStrip';
 import { InkCheck } from './InkCheck';
 import { LiquidSurface } from './LiquidSurface';
 import { ListGlyph } from './ListGlyph';
-import type { AttachmentRecord, EnergyLevel, FolioItem, Horizon, ListBucket, RawCapture } from '../lib/types';
+import { SafeMarkdownNotes } from './SafeMarkdownNotes';
+import type {
+  AttachmentRecord,
+  EnergyLevel,
+  FolioItem,
+  Horizon,
+  ListBucket,
+  PushStatusResponse,
+  RawCapture,
+  ReminderDeliverySummary,
+} from '../lib/types';
 
 interface SideFolioProps {
   item: FolioItem;
   sourceCapture: RawCapture | null;
   lists: ListBucket[];
   attachments?: AttachmentRecord[];
+  reminderDelivery?: ReminderDeliverySummary | null;
+  pushStatus?: PushStatusResponse | null;
   flushRef?: React.MutableRefObject<(() => Promise<boolean>) | null>;
   onClose: () => void;
   /** Offered a click that landed outside the panel. Returns true when it switched to another item. */
   onOutsideClick?: (x: number, y: number) => boolean;
   onUpdate: (itemId: string, patch: Record<string, unknown>, etag: string) => Promise<FolioItem | null>;
+  onSnoozeReminder?: (
+    itemId: string,
+    body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
+  ) => Promise<FolioItem | null>;
   onAddStep: (itemId: string, title: string, isStarter?: boolean) => Promise<void>;
   onToggleStep: (
     itemId: string,
@@ -43,10 +59,13 @@ export function SideFolio({
   sourceCapture,
   lists,
   attachments = [],
+  reminderDelivery = null,
+  pushStatus = null,
   flushRef,
   onClose,
   onOutsideClick,
   onUpdate,
+  onSnoozeReminder,
   onAddStep,
   onToggleStep,
   onOpenCapture,
@@ -62,6 +81,15 @@ export function SideFolio({
   const [newTag, setNewTag] = useState('');
   const [wontDoInput, setWontDoInput] = useState('');
   const [showWontDo, setShowWontDo] = useState(false);
+  const [remindPickerOpen, setRemindPickerOpen] = useState(false);
+  const [customRemindDate, setCustomRemindDate] = useState('');
+  const [customRemindTime, setCustomRemindTime] = useState('09:00');
+  const [remindBusy, setRemindBusy] = useState(false);
+  const [recPickerOpen, setRecPickerOpen] = useState(false);
+  const [recKind, setRecKind] = useState<'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'after_done'>('none');
+  const [recWeekdays, setRecWeekdays] = useState<number[]>([1]);
+  const [recMonthDay, setRecMonthDay] = useState('1');
+  const [recAfterDays, setRecAfterDays] = useState('3');
 
   const etagRef = useRef(item.etag);
   const focusedFieldRef = useRef<string | null>(null);
@@ -105,6 +133,8 @@ export function SideFolio({
       setNewTag('');
       setShowWontDo(false);
       setWontDoInput('');
+      setRemindPickerOpen(false);
+      setRecPickerOpen(false);
       return;
     }
 
@@ -295,6 +325,119 @@ export function SideFolio({
 
   const isClosed = item.status === 'done' || item.status === 'wont_do' || item.status === 'archived';
   const activeSteps = (item.steps ?? []).filter((s) => s.acceptanceState !== 'dismissed');
+
+  function openRemindPicker() {
+    if (remindPickerOpen) {
+      setRemindPickerOpen(false);
+      return;
+    }
+    const base = item.remindAt ? new Date(item.remindAt) : new Date(Date.now() + 60 * 60_000);
+    const valid = Number.isNaN(base.getTime()) ? new Date(Date.now() + 60 * 60_000) : base;
+    const yyyy = valid.getFullYear();
+    const mm = String(valid.getMonth() + 1).padStart(2, '0');
+    const dd = String(valid.getDate()).padStart(2, '0');
+    const hh = String(valid.getHours()).padStart(2, '0');
+    const mi = String(valid.getMinutes()).padStart(2, '0');
+    setCustomRemindDate(`${yyyy}-${mm}-${dd}`);
+    setCustomRemindTime(`${hh}:${mi}`);
+    setRemindPickerOpen(true);
+  }
+
+  async function applyRemindPreset(preset: '1h' | 'tonight' | 'tomorrow_9am') {
+    if (!onSnoozeReminder) return;
+    setRemindBusy(true);
+    try {
+      const updated = await onSnoozeReminder(item.id, { preset });
+      if (updated) {
+        etagRef.current = updated.etag;
+        setRemindPickerOpen(false);
+      }
+    } finally {
+      setRemindBusy(false);
+    }
+  }
+
+  async function applyCustomRemind(e: React.FormEvent) {
+    e.preventDefault();
+    if (!customRemindDate || !customRemindTime) return;
+    const parsed = new Date(`${customRemindDate}T${customRemindTime}:00`);
+    if (Number.isNaN(parsed.getTime())) {
+      onNotify?.('请选择有效的日期与时间', undefined, 'signal');
+      return;
+    }
+    setRemindBusy(true);
+    try {
+      const iso = parsed.toISOString();
+      if (onSnoozeReminder) {
+        const updated = await onSnoozeReminder(item.id, { remindAt: iso });
+        if (updated) {
+          etagRef.current = updated.etag;
+          setRemindPickerOpen(false);
+        }
+      } else {
+        const ok = await enqueuePatch({ remindAt: iso });
+        if (ok) setRemindPickerOpen(false);
+      }
+    } finally {
+      setRemindBusy(false);
+    }
+  }
+
+  function openRecPicker() {
+    if (recPickerOpen) {
+      setRecPickerOpen(false);
+      return;
+    }
+    const r = item.recurrenceRule ?? '';
+    if (!r) {
+      setRecKind('none');
+    } else if (r === 'daily') {
+      setRecKind('daily');
+    } else if (r === 'weekdays') {
+      setRecKind('weekdays');
+    } else if (r.startsWith('weekly:')) {
+      setRecKind('weekly');
+      const nums = r
+        .slice(7)
+        .split(',')
+        .map(Number)
+        .filter((n) => n >= 1 && n <= 7);
+      setRecWeekdays(nums.length > 0 ? nums : [1]);
+    } else if (r.startsWith('monthly:')) {
+      setRecKind('monthly');
+      setRecMonthDay(String(Math.min(31, Math.max(1, Number(r.slice(8)) || 1))));
+    } else if (r.startsWith('after_done:')) {
+      setRecKind('after_done');
+      setRecAfterDays(String(Math.min(365, Math.max(1, Number(r.slice(11)) || 3))));
+    } else {
+      setRecKind('none');
+    }
+    setRecPickerOpen(true);
+  }
+
+  async function saveRecurrence(nextRule: string | null) {
+    const ok = await enqueuePatch({ recurrenceRule: nextRule });
+    if (ok) setRecPickerOpen(false);
+  }
+
+  const remindLabel = formatRemindBadge(item.remindAt);
+  const remindAssurance = (() => {
+    if (!item.remindAt || isClosed) return null;
+    if (reminderDelivery?.telegramState === 'failed') {
+      return { text: 'Telegram 发送失败', tone: 'danger' as const };
+    }
+    if (reminderDelivery?.telegramState === 'sent') {
+      return { text: '已通过 Telegram 提醒', tone: 'sage' as const };
+    }
+    if (reminderDelivery?.iosScheduled) {
+      return { text: '手机已排好', tone: 'sage' as const };
+    }
+    if (pushStatus?.telegramConfigured && pushStatus?.telegramChatBound) {
+      return { text: 'Telegram 到点提醒', tone: 'signal' as const };
+    }
+    return { text: '仅网页打开时提醒', tone: 'muted' as const };
+  })();
+  const recurrenceLabel = formatRecurrenceRule(item.recurrenceRule);
 
   return (
     <>
@@ -533,6 +676,251 @@ export function SideFolio({
             </div>
 
             <div className="prop-row">
+              <span className="prop-key">提醒</span>
+              <div className="prop-remind-cell">
+                <div className="prop-remind-head">
+                  <button
+                    type="button"
+                    className="prop-date-trigger"
+                    data-empty={!remindLabel ? 'true' : undefined}
+                    onClick={openRemindPicker}
+                  >
+                    <Bell size={12.5} strokeWidth={1.75} style={{ color: remindLabel ? 'var(--signal)' : 'var(--muted)', flexShrink: 0 }} />
+                    <span className={remindLabel ? 'mono' : undefined}>{remindLabel ?? '未设置'}</span>
+                  </button>
+                  {item.remindAt && (
+                    <button
+                      type="button"
+                      className="prop-date-clear"
+                      aria-label="清除提醒时间"
+                      onClick={() => {
+                        setRemindPickerOpen(false);
+                        void enqueuePatch({ remindAt: null });
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+                {remindAssurance && (
+                  <div className="remind-assurance" data-tone={remindAssurance.tone}>
+                    {remindAssurance.text}
+                    {item.visibility === 'private' && ' · 私密脱敏'}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {remindPickerOpen && (
+              <div className="prop-popover-panel" role="region" aria-label="快捷设定提醒">
+                <div className="prop-quick-chips">
+                  <button
+                    type="button"
+                    className="prop-pill"
+                    disabled={remindBusy}
+                    onClick={() => void applyRemindPreset('1h')}
+                  >
+                    1 小时后
+                  </button>
+                  <button
+                    type="button"
+                    className="prop-pill"
+                    disabled={remindBusy}
+                    onClick={() => void applyRemindPreset('tonight')}
+                  >
+                    今晚 20:00
+                  </button>
+                  <button
+                    type="button"
+                    className="prop-pill"
+                    disabled={remindBusy}
+                    onClick={() => void applyRemindPreset('tomorrow_9am')}
+                  >
+                    明早 9:00
+                  </button>
+                </div>
+                <form className="prop-custom-remind" onSubmit={(e) => void applyCustomRemind(e)}>
+                  <input
+                    type="date"
+                    aria-label="提醒日期"
+                    className="meta-input mono"
+                    value={customRemindDate}
+                    onChange={(e) => setCustomRemindDate(e.target.value)}
+                  />
+                  <input
+                    type="time"
+                    aria-label="提醒时间"
+                    className="meta-input mono"
+                    value={customRemindTime}
+                    onChange={(e) => setCustomRemindTime(e.target.value)}
+                  />
+                  <button type="submit" className="btn-ink btn-xs" disabled={remindBusy || !customRemindDate || !customRemindTime}>
+                    设定
+                  </button>
+                </form>
+              </div>
+            )}
+
+            <div className="prop-row">
+              <span className="prop-key">重复</span>
+              <div className="prop-remind-cell">
+                <div className="prop-remind-head">
+                  <button
+                    type="button"
+                    className="prop-date-trigger"
+                    data-empty={!recurrenceLabel ? 'true' : undefined}
+                    onClick={openRecPicker}
+                  >
+                    <Repeat size={12.5} strokeWidth={1.75} style={{ color: recurrenceLabel ? 'var(--ink-2)' : 'var(--muted)', flexShrink: 0 }} />
+                    <span>{recurrenceLabel ?? '不重复'}</span>
+                  </button>
+                  {item.recurrenceRule && (
+                    <button
+                      type="button"
+                      className="prop-date-clear"
+                      aria-label="取消重复"
+                      onClick={() => void saveRecurrence(null)}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {recPickerOpen && (
+              <div className="prop-popover-panel" role="region" aria-label="重复规则设置">
+                <div className="prop-quick-chips">
+                  {(
+                    [
+                      ['none', '不重复'],
+                      ['daily', '每天'],
+                      ['weekdays', '工作日'],
+                      ['weekly', '每周'],
+                      ['monthly', '每月'],
+                      ['after_done', '完成后隔 N 天'],
+                    ] as const
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className="prop-pill"
+                      aria-pressed={recKind === k}
+                      onClick={() => {
+                        setRecKind(k);
+                        if (k === 'none') void saveRecurrence(null);
+                        else if (k === 'daily') void saveRecurrence('daily');
+                        else if (k === 'weekdays') void saveRecurrence('weekdays');
+                      }}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                {recKind === 'weekly' && (
+                  <div className="rec-detail-row">
+                    <div className="prop-quick-chips">
+                      {[
+                        [1, '一'],
+                        [2, '二'],
+                        [3, '三'],
+                        [4, '四'],
+                        [5, '五'],
+                        [6, '六'],
+                        [7, '日'],
+                      ].map(([d, label]) => {
+                        const dayNum = d as number;
+                        const active = recWeekdays.includes(dayNum);
+                        return (
+                          <button
+                            key={dayNum}
+                            type="button"
+                            className="prop-pill"
+                            aria-pressed={active}
+                            onClick={() => {
+                              const next = active
+                                ? recWeekdays.filter((x) => x !== dayNum)
+                                : [...recWeekdays, dayNum].sort((a, b) => a - b);
+                              if (next.length > 0) setRecWeekdays(next);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-ink btn-xs"
+                      onClick={() => void saveRecurrence(`weekly:${[...recWeekdays].sort((a, b) => a - b).join(',')}`)}
+                    >
+                      保存
+                    </button>
+                  </div>
+                )}
+
+                {recKind === 'monthly' && (
+                  <div className="rec-detail-row">
+                    <span style={{ fontSize: 12, color: 'var(--muted)' }}>每月第</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      className="meta-input mono"
+                      style={{ width: 52 }}
+                      value={recMonthDay}
+                      onChange={(e) => {
+                        const v = e.target.value.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 2);
+                        setRecMonthDay(v === '0' ? '' : v);
+                      }}
+                    />
+                    <span style={{ fontSize: 12, color: 'var(--muted)' }}>日</span>
+                    <button
+                      type="button"
+                      className="btn-ink btn-xs"
+                      onClick={() => {
+                        const n = Math.min(31, Math.max(1, Number(recMonthDay) || 1));
+                        void saveRecurrence(`monthly:${n}`);
+                      }}
+                    >
+                      保存
+                    </button>
+                  </div>
+                )}
+
+                {recKind === 'after_done' && (
+                  <div className="rec-detail-row">
+                    <span style={{ fontSize: 12, color: 'var(--muted)' }}>完成后隔</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      className="meta-input mono"
+                      style={{ width: 58 }}
+                      value={recAfterDays}
+                      onChange={(e) => {
+                        const v = e.target.value.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 3);
+                        setRecAfterDays(v === '0' ? '' : v);
+                      }}
+                    />
+                    <span style={{ fontSize: 12, color: 'var(--muted)' }}>天生成下一期</span>
+                    <button
+                      type="button"
+                      className="btn-ink btn-xs"
+                      onClick={() => {
+                        const n = Math.min(365, Math.max(1, Number(recAfterDays) || 1));
+                        void saveRecurrence(`after_done:${n}`);
+                      }}
+                    >
+                      保存
+                    </button>
+                  </div>
+                )}
+
+                <div className="rec-hint">同一系列只保留 1 条未完成，漏做不会堆积逾期</div>
+              </div>
+            )}
+
+            <div className="prop-row">
               <span className="prop-key">截止日期</span>
               <div className="prop-date-wrap">
                 <div className="prop-date-trigger" data-empty={!item.hardDeadlineAt ? 'true' : undefined}>
@@ -621,20 +1009,20 @@ export function SideFolio({
             </form>
           </div>
 
-          {/* Notes */}
+          {/* Notes (Click-to-Edit Safe Markdown) */}
           <div className="folio-section">
             <div className="folio-section-label">
               <span>备注</span>
+              {bodyMd.trim().length > 0 && <span className="mono" style={{ fontSize: 10.5, color: 'var(--faint)' }}>点击编辑</span>}
             </div>
-            <textarea
-              className="folio-notes"
+            <SafeMarkdownNotes
               value={bodyMd}
               onFocus={() => {
                 focusedFieldRef.current = 'bodyMd';
               }}
-              onChange={(e) => {
+              onChange={(next) => {
                 markFieldDirty('bodyMd');
-                setBodyMd(e.target.value);
+                setBodyMd(next);
               }}
               onBlur={() => {
                 focusedFieldRef.current = null;
@@ -648,7 +1036,7 @@ export function SideFolio({
                   failedFieldsRef.current.delete('bodyMd');
                 }
               }}
-              placeholder="补充细节或链接…"
+              placeholder="补充细节、代码片段或链接…"
             />
           </div>
 

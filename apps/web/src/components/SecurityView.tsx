@@ -9,6 +9,7 @@ import {
   Lock,
   Pencil,
   Plus,
+  Send,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
@@ -18,7 +19,7 @@ import {
 import { encode as encodeQr } from 'uqr';
 import { api } from '../lib/api';
 import { displayListName, formatLocalDate, formatLocalDateTime, WRITE_MODE_LABELS } from '../lib/format';
-import type { CapabilityTokenRecord, ListBucket, WorkspaceSettings, WriteMode } from '../lib/types';
+import type { CapabilityTokenRecord, ListBucket, PushStatusResponse, WorkspaceSettings, WriteMode } from '../lib/types';
 
 function sanitizePositiveIntInput(raw: string, maxDigits = 5): string {
   const digits = raw.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, maxDigits);
@@ -64,6 +65,8 @@ interface SecurityViewProps {
   onError: (err: unknown) => void;
   notificationsEnabled: boolean;
   onToggleNotifications: (enabled: boolean) => void;
+  pushStatus?: PushStatusResponse | null;
+  onRefreshPushStatus?: () => Promise<void>;
 }
 
 const ALL_AGENT_SCOPES = [
@@ -203,10 +206,13 @@ export function SecurityView({
   onError,
   notificationsEnabled,
   onToggleNotifications,
+  pushStatus = null,
+  onRefreshPushStatus,
 }: SecurityViewProps) {
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'denied'
   );
+  const [pushTestBusy, setPushTestBusy] = useState(false);
   const [tokens, setTokens] = useState<CapabilityTokenRecord[]>([]);
   const [loadedTokens, setLoadedTokens] = useState(false);
   const [backups, setBackups] = useState<{
@@ -892,19 +898,24 @@ export function SecurityView({
         </div>
       </section>
 
-      {/* 3. Desktop Notifications */}
+      {/* 3. Reminders, Desktop & Telegram Push */}
       <section className="spec-section">
         <div className="spec-section-head">
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap' }}>
               <Bell size={14.5} strokeWidth={1.8} style={{ color: 'var(--ink-2)' }} />
-              <h2 className="spec-section-title">提醒与通知</h2>
+              <h2 className="spec-section-title">提醒与推送</h2>
               <span className="state-chip">
-                {notifPerm === 'granted' ? '已授权' : notifPerm === 'denied' ? '已拦截' : '尚未授权'}
+                {notifPerm === 'granted' ? '网页通知已授权' : notifPerm === 'denied' ? '网页通知已拦截' : '网页通知未授权'}
               </span>
+              {settings.timezone && (
+                <span className="mono" style={{ fontSize: 11, color: 'var(--faint)' }}>
+                  {settings.timezone}
+                </span>
+              )}
             </div>
             <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 4 }}>
-              到期提醒与专注倒计时结束时弹出系统通知，私密条目自动隐藏标题
+              到期提醒由 iPhone 本地通知主叫、Telegram Bot 到点兜底，私密条目强制脱敏不透标题
             </div>
           </div>
 
@@ -938,6 +949,79 @@ export function SecurityView({
             </button>
           </div>
         </div>
+
+        <div className="push-status-row">
+          <div className="push-status-meta">
+            <span style={{ fontWeight: 500, color: 'var(--ink)' }}>Telegram Bot 推送与双向收件</span>
+            <span
+              className="spec-badge"
+              data-ok={pushStatus?.telegramConfigured && pushStatus?.telegramChatBound ? 'true' : undefined}
+            >
+              {pushStatus?.telegramConfigured && pushStatus?.telegramChatBound
+                ? pushStatus.webhookConfigured
+                  ? '已连通（支持双向收件）'
+                  : '已连通（单向推送）'
+                : pushStatus?.telegramConfigured
+                  ? '待绑定本人 Chat ID'
+                  : '未配置 Bot Token'}
+            </span>
+          </div>
+          {pushStatus?.telegramConfigured && pushStatus?.telegramChatBound && (
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              disabled={pushTestBusy}
+              onClick={async () => {
+                setPushTestBusy(true);
+                try {
+                  await api.testPush();
+                  onNotify('测试提醒已发往 Telegram', '请查看你的机器人聊天确认送达');
+                  await onRefreshPushStatus?.();
+                } catch (err) {
+                  onError(err);
+                } finally {
+                  setPushTestBusy(false);
+                }
+              }}
+            >
+              <Send size={12} strokeWidth={1.8} />
+              <span>{pushTestBusy ? '发送中…' : '发测试提醒'}</span>
+            </button>
+          )}
+        </div>
+
+        {pushStatus && pushStatus.recentDeliveries.length > 0 && (
+          <details className="tech-details" style={{ marginTop: 12 }}>
+            <summary>最近投递记录（{pushStatus.recentDeliveries.length} 条）</summary>
+            <div style={{ marginTop: 8 }}>
+              {pushStatus.recentDeliveries.slice(0, 8).map((d, idx) => {
+                const stateLabel =
+                  d.state === 'sent'
+                    ? '已送达'
+                    : d.state === 'failed'
+                      ? '失败'
+                      : d.state === 'unknown'
+                        ? '超时未知'
+                        : d.state === 'cancelled'
+                          ? '已取消'
+                          : d.state === 'pending'
+                            ? '待发送'
+                            : d.state;
+                return (
+                  <div key={`${d.channel}-${d.remindAt}-${idx}`} className="backup-row">
+                    <span>
+                      {d.channel === 'telegram' ? 'Telegram' : 'iOS'} · {formatLocalDateTime(d.remindAt)}
+                    </span>
+                    <span data-tone={d.state === 'failed' ? 'danger' : undefined}>
+                      {stateLabel}
+                      {d.lastError ? `（${d.lastError.slice(0, 36)}）` : ''}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        )}
       </section>
 
       {/* 4. Encrypted Backups */}

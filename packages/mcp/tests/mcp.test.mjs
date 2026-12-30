@@ -14,6 +14,7 @@ import {
   runMigrations,
 } from '@folio/core';
 import { NodeSqliteAdapter } from '@folio/core/node-sqlite';
+import { LocalFsArchiveAdapter } from '@folio/core/local-fs';
 import { createFolioMcpServer } from '../dist/index.js';
 
 test('mcp: dynamic tools/list scope filtering, untrusted_text wrapping, and end-to-end triage + rollback', async () => {
@@ -232,4 +233,58 @@ test('mcp: dynamic tools/list scope filtering, untrusted_text wrapping, and end-
     await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('MCP: scoped attachment metadata, untrusted filenames and reminder triage/organize approval', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'folio-mcp-files-'));
+  const db = new NodeSqliteAdapter(':memory:');
+  t.after(async () => {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await runMigrations(db);
+  const pepper = randomHex(32);
+  const engine = new FolioEngine({ db, archive: new LocalFsArchiveAdapter(dir), encryptionKey: randomHex(32) });
+  const { plaintextToken } = await createCapabilityToken(db, pepper, {
+    name: 'Triage', kind: 'agt', scopes: ['tasks:read', 'tasks:create', 'tasks:organize', 'capture:read'],
+  });
+  const principal = await authenticateBearerToken(db, pepper, plaintextToken, { surface: 'mcp' });
+  const server = createFolioMcpServer(engine, principal);
+  const client = new Client({ name: 'files', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  t.after(async () => { await client.close(); await server.close(); });
+  const call = async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  const { capture } = await engine.appendCapture(OWNER_PRINCIPAL, { rawText: '明天提醒' });
+  const file = { filename: 'note.ogg', transcript: 'untrusted', bytes: new Uint8Array([12]), mimeType: 'audio/ogg' };
+  await engine.createAttachment(OWNER_PRINCIPAL, { ...file, captureId: capture.id });
+  assert.equal((await call('get_context_snapshot')).rawCaptures[0].attachmentCount, 1);
+  const remindAt = '2033-05-05T03:00:00Z';
+  const triage = await call('triage_capture', { captureId: capture.id,
+    items: [{ title: 'Task', remindAt, recurrenceRule: 'weekly:3,1,1' }] });
+  assert.equal(triage.ok, true);
+  const item = triage.createdItems[0];
+  assert.equal(item.remindOrigin, 'agent');
+  assert.equal(item.recurrenceRule, 'weekly:1,3');
+  const itemId = item.id;
+  const publicFile = await engine.createAttachment(OWNER_PRINCIPAL, { ...file, itemId });
+  const secret = await engine.createAttachment(OWNER_PRINCIPAL, { ...file, itemId,
+    visibility: 'private', filename: 'hidden.wav', transcript: 'never_expose' });
+  const snapshot = await call('get_context_snapshot');
+  assert.equal(snapshot.todayItems[0].attachmentCount, 1);
+  const detail = await call('get_item_detail', { itemId });
+  assert.equal(detail.sourceCapture.attachmentCount, 1);
+  assert.equal(detail.item.attachmentCount, 1);
+  assert.deepEqual(Object.keys(detail.item.attachments[0]).sort(), ['createdAt','durationMs','id','kind','mimeType','sizeBytes']);
+  assert.deepEqual(detail.item.untrusted_text.attachments, [{ id: publicFile.id, filename: 'note.ogg', transcript: 'untrusted' }]);
+  const serialized = JSON.stringify([snapshot, detail]);
+  for (const forbidden of ['storageKey', publicFile.storageKey, secret.id, 'hidden.wav', 'never_expose']) {
+    assert.equal(serialized.includes(forbidden), false);
+  }
+  const batch = await call('organize_tasks', { updates: [{ itemId, ifMatchEtag: item.etag, remindAt: null, recurrenceRule: 'monthly:31' }] });
+  assert.equal(batch.results[0].recurrenceRule, 'monthly:31');
+  assert.equal(batch.results[0].remindAt, null);
+  const owner = await engine.updateItem(OWNER_PRINCIPAL, itemId, { remindAt });
+  const proposed = await call('organize_tasks', { itemId, ifMatchEtag: owner.item.etag, remindAt: null });
+  assert.equal(proposed.mode, 'proposed');
 });

@@ -239,7 +239,57 @@ export function formatAuditFieldValue(field: string, value: unknown): string {
     return `${str} 项`;
   }
   if (field === 'hardDeadlineAt' && str.length >= 10) return str.slice(0, 10);
+  if (field === 'remindAt') return formatLocalDateTime(str);
+  if (field === 'recurrenceRule') return formatRecurrenceRule(str) ?? str;
   return str;
+}
+
+const WEEKDAY_ZH: Record<number, string> = {
+  1: '一',
+  2: '二',
+  3: '三',
+  4: '四',
+  5: '五',
+  6: '六',
+  7: '日',
+};
+
+export function formatRecurrenceRule(rule: string | null | undefined, compact = false): string | null {
+  if (!rule) return null;
+  if (rule === 'daily') return '每天';
+  if (rule === 'weekdays') return '工作日';
+  if (rule.startsWith('weekly:')) {
+    const days = rule
+      .slice(7)
+      .split(',')
+      .map((s) => WEEKDAY_ZH[Number(s)])
+      .filter(Boolean);
+    if (days.length === 0) return '每周';
+    return compact && days.length > 2 ? `每周${days.length}天` : `每周${days.join('、')}`;
+  }
+  if (rule.startsWith('monthly:')) {
+    const d = Number(rule.slice(8));
+    return Number.isFinite(d) ? (compact ? `每月${d}日` : `每月 ${d} 日`) : '每月';
+  }
+  if (rule.startsWith('after_done:')) {
+    const n = Number(rule.slice(11));
+    return Number.isFinite(n) ? (compact ? `隔${n}天` : `完成后隔 ${n} 天`) : '完成后重复';
+  }
+  return rule;
+}
+
+export function formatRemindBadge(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const now = new Date();
+  const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (sameDay(d, now)) return `今天 ${hhmm}`;
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  if (sameDay(d, tomorrow)) return `明天 ${hhmm}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
 }
 
 export function formatAuditReason(reason: string | null | undefined): string | null {

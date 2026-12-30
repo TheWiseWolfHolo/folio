@@ -14,6 +14,8 @@ import {
   type CloudflareR2Bucket,
 } from '@folio/core';
 import { createFolioApp } from './app.js';
+import { TelegramBot, type TelegramEnv } from './telegram.js';
+import { deliverDue, nextWakeup } from './reminder-scheduler.js';
 import type { RealtimeHub, RealtimeSyncPayload } from './realtime.js';
 
 interface DurableObjectStubLike {
@@ -29,7 +31,7 @@ interface ExecutionContextLike {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-export interface CloudflareWorkerEnv {
+export interface CloudflareWorkerEnv extends TelegramEnv {
   DB: CloudflareD1Database;
   ARCHIVE?: CloudflareR2Bucket;
   RELEASES?: CloudflareR2Bucket;
@@ -69,18 +71,17 @@ const RESERVED_WS_CLOSE_CODES = new Set([1004, 1005, 1006, 1015]);
  * with $0 idle GB-s duration billing.
  */
 export class WorkspaceSyncDO {
-  private readonly ctx: {
-    acceptWebSocket(ws: WebSocket): void;
-    getWebSockets(): WebSocket[];
-    setWebSocketAutoResponse?(pair: unknown): void;
-  };
+  private scheduling = Promise.resolve();
 
-  constructor(ctx: {
+  constructor(private readonly ctx: {
     acceptWebSocket(ws: WebSocket): void;
     getWebSockets(): WebSocket[];
     setWebSocketAutoResponse?(pair: unknown): void;
-  }) {
-    this.ctx = ctx;
+    storage: {
+      setAlarm(ms: number): Promise<void>;
+      deleteAlarm(): Promise<void>;
+    };
+  }, private readonly env: CloudflareWorkerEnv) {
     const PairClass = (
       globalThis as unknown as { WebSocketRequestResponsePair?: new (req: string, res: string) => unknown }
     ).WebSocketRequestResponsePair;
@@ -89,8 +90,36 @@ export class WorkspaceSyncDO {
     }
   }
 
+  private reschedule() {
+    // Serialize the D1 read and alarm write so an older query cannot overwrite a newer deadline.
+    const task = this.scheduling.then(async () => {
+      const db = new CloudflareD1Adapter(this.env.DB);
+      await ensureMigrated(db);
+      const next = new TelegramBot(this.env).configured ? await nextWakeup(db) : null;
+      if (next === null) return this.ctx.storage.deleteAlarm();
+      const now = Date.now();
+      await this.ctx.storage.setAlarm(next <= now + 10_000 ? now + 1000 : next);
+    });
+    this.scheduling = task.catch(() => { /* The caller still receives the original failure. */ });
+    return task;
+  }
+
+  async alarm() {
+    const db = new CloudflareD1Adapter(this.env.DB);
+    await ensureMigrated(db);
+    try {
+      await deliverDue(new FolioEngine({ db }), new TelegramBot(this.env));
+    } finally {
+      await this.reschedule();
+    }
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === '/reschedule' && request.method === 'POST') {
+      await this.reschedule();
+      return new Response('ok');
+    }
     if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const PairCtor = (globalThis as unknown as { WebSocketPair: new () => { 0: WebSocket; 1: WebSocket } }).WebSocketPair;
       const pair = new PairCtor();
@@ -139,6 +168,14 @@ export class WorkspaceSyncDO {
   }
 }
 
+async function requestReschedule(env: CloudflareWorkerEnv) {
+  if (!env.SYNC_HUB) return;
+  const stub = env.SYNC_HUB.get(env.SYNC_HUB.idFromName('default'));
+  const response = await stub.fetch('https://sync.internal/reschedule', { method: 'POST' });
+  await response.body?.cancel();
+  if (!response.ok) throw new Error('Unable to reschedule reminders');
+}
+
 async function buildWorkerRuntime(env: CloudflareWorkerEnv, ctx?: ExecutionContextLike) {
   const db = new CloudflareD1Adapter(env.DB);
   const archive = env.ARCHIVE ? new CloudflareR2BindingAdapter(env.ARCHIVE, 'folio/') : undefined;
@@ -182,6 +219,9 @@ async function buildWorkerRuntime(env: CloudflareWorkerEnv, ctx?: ExecutionConte
 
   const app = createFolioApp({
     engine,
+    telegram: env,
+    reschedule: () => requestReschedule(env),
+    waitUntil: ctx ? promise => ctx.waitUntil(promise) : undefined,
     tokenPepper: env.FOLIO_TOKEN_PEPPER,
     sessionSecret,
     ownerPassphrase: env.FOLIO_OWNER_PASSPHRASE ?? null,
@@ -260,12 +300,15 @@ export default {
     return app.fetch(request);
   },
 
-  /** Daily scheduled AES-256-GCM encrypted backup snapshot to Cloudflare R2. */
+  /** Daily scheduled AES-256-GCM encrypted backup snapshot to Cloudflare R2 + DO alarm watchdog. */
   async scheduled(_controller: unknown, env: CloudflareWorkerEnv, ctx?: ExecutionContextLike): Promise<void> {
     const { db, engine } = await buildWorkerRuntime(env, ctx);
     await ensureMigrated(db);
-    if (env.FOLIO_ENCRYPTION_KEY && env.ARCHIVE) {
-      await engine.exportEncryptedBackup(OWNER_PRINCIPAL);
-    }
+    const settled = await Promise.allSettled([
+      requestReschedule(env),
+      env.FOLIO_ENCRYPTION_KEY && env.ARCHIVE ? engine.exportEncryptedBackup(OWNER_PRINCIPAL) : Promise.resolve(),
+    ]);
+    const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed) throw failed.reason;
   },
 };

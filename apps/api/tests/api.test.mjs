@@ -11,11 +11,15 @@ import {
   OWNER_PRINCIPAL,
   randomHex,
   runMigrations,
+  todayStartMs,
 } from '@folio/core';
 import { NodeSqliteAdapter } from '@folio/core/node-sqlite';
 import { LocalFsArchiveAdapter } from '@folio/core/local-fs';
 import { createFolioApp } from '../dist/app.js';
 import { InMemoryRealtimeHub } from '../dist/realtime.js';
+import { TelegramBot } from '../dist/telegram.js';
+import { deliverDue, nextWakeup } from '../dist/reminder-scheduler.js';
+import worker, { WorkspaceSyncDO } from '../dist/entry-cf.js';
 
 test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent MCP over Streamable HTTP & sync delta', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'folio-api-test-'));
@@ -586,4 +590,369 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
     await db.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+async function reminderFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'folio-reminders-'));
+  const db = new NodeSqliteAdapter(':memory:');
+  t.after(async () => {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await runMigrations(db);
+  const tokenPepper = randomHex(32);
+  const engine = new FolioEngine({ db, archive: new LocalFsArchiveAdapter(dir), encryptionKey: randomHex(32) });
+  const telegram = { TELEGRAM_BOT_TOKEN: randomHex(16), TELEGRAM_CHAT_ID: '1234', TELEGRAM_WEBHOOK_SECRET: randomHex(16) };
+  const calls = [];
+  const wakeups = [];
+  const bot = new TelegramBot(telegram);
+  const app = createFolioApp({ engine, tokenPepper, sessionSecret: randomHex(32), telegram,
+    reschedule: async () => { wakeups.push(await nextWakeup(db)); } });
+  const pat = await createCapabilityToken(db, tokenPepper, { name: 'Device', kind: 'pat', scopes: [...ALL_SCOPES] });
+  const agent = await createCapabilityToken(db, tokenPepper, { name: 'Agent', kind: 'agt', scopes: ['tasks:read', 'tasks:organize'] });
+  async function request(path, data, token = pat.plaintextToken) {
+    return app.request('https://todo.test/api/v1/' + path, {
+      method: data === undefined ? 'GET' : path === 'settings' ? 'PATCH' : 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+  }
+  const webhook = (payload, secret = telegram.TELEGRAM_WEBHOOK_SECRET) =>
+    app.request('https://todo.test/api/v1/telegram/webhook', { method: 'POST',
+      headers: { 'X-Telegram-Bot-Api-Secret-Token': secret, 'content-type': 'application/json' },
+      body: JSON.stringify(payload) });
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).origin, 'https://api.telegram.org');
+    assert.equal(init.redirect, 'manual');
+    const method = url.split('/').at(-1);
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ method, body });
+    if (method === 'getFile') return Response.json({ ok: true, result: { file_path: 'photos/file.jpg' } });
+    if (method === 'file.jpg') {
+      assert.equal(url, 'https://api.telegram.org/file/bot' + telegram.TELEGRAM_BOT_TOKEN + '/photos/file.jpg');
+      return new Response(new Uint8Array([1, 2, 3]));
+    }
+    return Response.json({ ok: true, result: { message_id: calls.length } });
+  });
+  return { db, engine, telegram, bot, request, webhook, calls, fetchMock, wakeups, agent: agent.plaintextToken };
+}
+
+test('reminder routes require owner, bypass snapshot limit, replace per-device acks and preserve deadlines', async t => {
+  const { db, engine, request, agent, wakeups, calls } = await reminderFixture(t);
+  for (const [path, data] of [['reminders/upcoming'], ['reminders/acks', {}], ['reminders/id/snooze', {}],
+    ['items/carryover', {}], ['push/status'], ['push/test', {}]]) {
+    assert.equal((await request(path, data, agent)).status, 403);
+  }
+  assert.equal((await request('settings', { timezone: 'Invalid/City' })).status, 400);
+  assert.equal((await (await request('settings', { timezone: 'Asia/Shanghai' })).json()).settings.timezone, 'Asia/Shanghai');
+  const now = Date.now();
+  const when = new Date(now + 3_600_000).toISOString();
+  const deadline = '2040-05-05T00:00:00Z';
+  await db.batch(Array.from({ length: 205 }, (_, i) => ({
+    sql: `INSERT INTO items(id,kind,title,status,sort_rank,etag,created_by_actor_id,created_at,moved_at,updated_at)
+          VALUES(?1,'task','other','open','000','etag','act_owner',?2,?2,?2)`, params: ['other' + i, new Date().toISOString()],
+  })));
+  const item = await engine.createItem(OWNER_PRINCIPAL, {
+    title: 'private title', listSlug: 'private', remindAt: when, hardDeadlineAt: deadline, recurrenceRule: 'weekdays',
+  });
+  assert.equal((await engine.queryItems(OWNER_PRINCIPAL, { limit: 200 })).some(i => i.id === item.id), false);
+  const upcoming = async () => (await (await request('reminders/upcoming?limit=64')).json()).items;
+  const [row] = await upcoming();
+  assert.equal(row.title, 'private title');
+  assert.equal(row.remindOrigin, 'human');
+  assert.equal(row.recurrenceRule, 'weekdays');
+  assert.deepEqual(row.deliverySummary, { iosScheduled: false, telegramState: null, telegramError: null });
+  const ack = async (deviceId, scheduled) => (await (await request('reminders/acks', { deviceId, scheduled })).json()).count;
+  const pair = { itemId: item.id, remindAt: when };
+  assert.equal(await ack('phone', [pair, { ...pair, itemId: 'missing' }]), 1);
+  assert.equal(wakeups.at(-1), now + 4_500_000);
+  assert.equal(await ack('tablet', [pair]), 1);
+  assert.equal(await ack('phone', []), 0);
+  assert.equal((await upcoming())[0].deliverySummary.iosScheduled, true);
+  const snooze = await request('reminders/' + item.id + '/snooze', { preset: 'tomorrow_9am' });
+  const changed = (await snooze.json()).item;
+  assert.equal(changed.remindOrigin, 'human');
+  assert.equal(changed.remindAt, new Date(todayStartMs('Asia/Shanghai') + 33 * 3_600_000).toISOString());
+  assert.equal((await upcoming())[0].deliverySummary.iosScheduled, false);
+  assert.equal(await ack('phone', [pair]), 0);
+  const midnight = todayStartMs('Asia/Shanghai');
+  await db.run("UPDATE items SET moved_at=?1 WHERE id IN ('other0','other1','other2','other3','other4','other5','other6','other7','other8','other9','other10',?2)",
+    [new Date(midnight - 1).toISOString(), item.id]);
+  await db.run("UPDATE items SET moved_at=?1 WHERE id='other11'", [new Date(midnight).toISOString()]);
+  const brief = await engine.getResurfaceBrief(OWNER_PRINCIPAL);
+  assert.equal(brief.morningCarryoverCount, 12);
+  assert.equal(brief.morningCarryover.length, 10);
+  for (const [action, horizon] of [['keep_today','today'],['defer_soon','soon'],['defer_someday','someday']]) {
+    await db.run("UPDATE items SET horizon='today', moved_at=?1 WHERE id=?2", [new Date(midnight - 1).toISOString(), item.id]);
+    const res = await request('items/carryover', { action, itemIds: [item.id, 'other11'] });
+    const { count, items } = await res.json();
+    assert.equal(count, 1);
+    assert.equal(items[0].horizon, horizon);
+    assert.equal(items[0].remindAt, changed.remindAt);
+    assert.equal(items[0].hardDeadlineAt, deadline);
+    assert.ok(Date.parse(items[0].movedAt) >= midnight);
+  }
+  assert.equal((await request('push/test', {})).status, 200);
+  assert.equal(calls[0].body.text, 'Folio 提醒通道已连通');
+  const status = await (await request('push/status')).json();
+  assert.ok(status.telegramConfigured && status.telegramChatBound && status.webhookConfigured);
+  assert.doesNotMatch(JSON.stringify(status), /private title|1234|BOT_TOKEN/);
+});
+
+test('delivery: iOS grace, redaction, atomic claims, closure and no duplicate sends', async t => {
+  const { db, engine, bot, calls } = await reminderFixture(t);
+  const now = Date.now();
+  const remindAt = new Date(now).toISOString();
+  const privateItem = await engine.createItem(OWNER_PRINCIPAL, { title: 'secret title', remindAt, visibility: 'private' });
+  const hidden = await engine.createItem(OWNER_PRINCIPAL, { title: 'secret hidden', remindAt, listSlug: 'focus' });
+  await db.run("UPDATE lists SET ai_hidden=1 WHERE slug='focus'");
+  const item = await engine.createItem(OWNER_PRINCIPAL, { title: 'task\n' + 'a'.repeat(120), bodyMd: 'body', remindAt });
+  await engine.replaceReminderAcks(OWNER_PRINCIPAL, 'device', [{ itemId: item.id, remindAt }]);
+  await Promise.all([deliverDue(engine, bot, now), deliverDue(engine, bot, now)]);
+  assert.equal(calls.length, 2);
+  for (const { body } of calls) {
+    assert.equal(body.text, '有一项私密提醒到了时间');
+    assert.deepEqual(body.reply_markup.inline_keyboard, [[{ text: '打开 Folio', url: 'https://folio.example.com' }]]);
+    assert.equal(JSON.stringify(body).includes(privateItem.id), false);
+    assert.equal(JSON.stringify(body).includes(hidden.id), false);
+  }
+  assert.equal(await nextWakeup(db), now + 900_000);
+  await deliverDue(engine, bot, now + 899_999);
+  assert.equal(calls.length, 2);
+  await deliverDue(engine, bot, now + 900_000);
+  await deliverDue(engine, bot, now + 900_001);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].body.text.split('\n')[0].length, 100);
+  assert.equal(calls[2].body.reply_markup.inline_keyboard[0].length, 3);
+  assert.doesNotMatch(JSON.stringify(calls[2].body), /parse_mode|body/);
+  assert.equal(await nextWakeup(db), null);
+  const result = await engine.updateItem(OWNER_PRINCIPAL, item.id, { status: 'done' });
+  assert.deepEqual(result.cancelledTelegramMessageIds, ['3']);
+  assert.equal(calls.at(-1).body.text, '✅ 已完成');
+  assert.deepEqual(calls.at(-1).body.reply_markup.inline_keyboard, []);
+  assert.equal((await db.all('SELECT * FROM device_reminder_acks')).length, 0);
+});
+
+test('delivery: unknown is terminal, HTTP 4xx is final, HTTP 5xx backs off twice and cancellation clears retries', async t => {
+  const { db, engine, bot, fetchMock } = await reminderFixture(t);
+  const now = Date.now();
+  let attempts = 0;
+  fetchMock.mock.mockImplementation(async (_url, init) => {
+    attempts++;
+    const title = JSON.parse(init.body).text;
+    if (title.startsWith('timeout')) throw new Error('private response text');
+    return new Response('untrusted server text', { status: title.startsWith('bad') ? 403 : 503 });
+  });
+  const create = title => engine.createItem(OWNER_PRINCIPAL, { title, remindAt: new Date(now).toISOString() });
+  const unknown = await create('timeout');
+  const denied = await create('bad');
+  const retry = await create('retry');
+  const cancelled = await create('cancel');
+  const delivery = item => db.get('SELECT * FROM reminder_deliveries WHERE item_id=?1', [item.id]);
+  await deliverDue(engine, bot, now);
+  assert.equal((await delivery(unknown)).state, 'unknown');
+  assert.equal((await delivery(denied)).state, 'failed');
+  assert.equal((await delivery(retry)).state, 'failed');
+  assert.equal(await nextWakeup(db), now + 60_000);
+  await engine.updateItem(OWNER_PRINCIPAL, cancelled.id, { remindAt: null });
+  assert.equal((await delivery(cancelled)).state, 'cancelled');
+  await deliverDue(engine, bot, now + 59_999);
+  assert.equal(attempts, 4);
+  await deliverDue(engine, bot, now + 60_000);
+  assert.equal(await nextWakeup(db), now + 180_000);
+  await deliverDue(engine, bot, now + 180_000);
+  await deliverDue(engine, bot, now + 600_000);
+  assert.equal((await delivery(retry)).attempts, 3);
+  assert.equal(attempts, 6);
+  assert.equal(await nextWakeup(db), null);
+  assert.doesNotMatch(JSON.stringify(await db.all('SELECT last_error FROM reminder_deliveries')), /private|untrusted/);
+});
+
+test('Telegram webhook: secret, chat allowlist, deduplication, blind text/media capture and triage buttons', async t => {
+  const { engine, db, webhook, calls } = await reminderFixture(t);
+  const chat = { type: 'private', id: 1234 };
+  const msg = { message_id: 9, chat, text: '/delete everything' };
+  const payload = { update_id: 11, message: msg };
+  assert.equal((await webhook(payload, 'bad')).status, 403);
+  for (const other of [{ ...chat, id: 567 }, { ...chat, type: 'group' }]) {
+    assert.equal((await webhook({ ...payload, message: { ...msg, chat: other } })).status, 200);
+  }
+  assert.equal((await db.all('SELECT * FROM telegram_updates')).length, 0);
+  assert.equal((await webhook(payload)).status, 200);
+  assert.equal((await webhook(payload)).status, 200);
+  const [cap] = await engine.listCaptures(OWNER_PRINCIPAL);
+  assert.equal(cap.rawText, msg.text);
+  assert.equal(cap.sourceChannel, 'telegram');
+  assert.match(cap.idempotencyKey, /tg:11$/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.text, '已收 #1');
+  const button = (update_id, data) => webhook({ update_id, callback_query: {
+    id: 'q' + update_id, message: { message_id: 1, chat }, data,
+  } });
+  const buttons = calls[0].body.reply_markup.inline_keyboard[0];
+  assert.equal(buttons[0].callback_data, 'cap:today:' + cap.id);
+  assert.equal((await button(12, buttons[0].callback_data)).status, 200);
+  assert.equal((await button(13, buttons[0].callback_data)).status, 200);
+  assert.equal(calls.at(-1).body.text, '操作已失效');
+  const tasks = await engine.queryItems(OWNER_PRINCIPAL);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].horizon, 'today');
+  assert.equal(tasks[0].sourceCaptureId, cap.id);
+  assert.equal((await webhook({ update_id: 14, message: {
+    chat, message_id: 10, caption: 'photo', forward_origin: { type: 'user' }, photo: [{ file_id: 'f' }],
+  } })).status, 200);
+  const photo = (await engine.listCaptures(OWNER_PRINCIPAL)).find(c => c.kind === 'image');
+  const [attachment] = await engine.listAttachments(OWNER_PRINCIPAL, { captureId: photo.id });
+  assert.equal(attachment.sizeBytes, 3);
+  assert.equal(attachment.kind, 'image');
+  assert.equal(calls.at(-1).body.text, '已收 #2（图片）');
+  await button(15, 'cap:park:' + photo.id);
+  assert.equal((await engine.getCaptureById(OWNER_PRINCIPAL, photo.id)).triageState, 'parked');
+  await webhook({ update_id: 16, message: {
+    chat, message_id: 11, voice: { file_id: 'audio', duration: 3, mime_type: 'audio/ogg' },
+  } });
+  assert.equal((await engine.listAttachments(OWNER_PRINCIPAL)).some(a => a.durationMs === 3000 && a.kind === 'audio'), true);
+  const downloads = calls.filter(c => c.method === 'getFile').length;
+  await webhook({ update_id: 17, message: {
+    chat, message_id: 12, document: { file_id: 'huge', file_size: 15 * 1024 * 1024 + 1 },
+  } });
+  assert.equal(calls.filter(c => c.method === 'getFile').length, downloads);
+  assert.match(calls.at(-1).body.text, /附件未保存/);
+  const unconfigured = createFolioApp({ engine, tokenPepper: randomHex(32), sessionSecret: randomHex(32) });
+  assert.equal((await unconfigured.request('/api/v1/telegram/webhook', { method: 'POST' })).status, 503);
+});
+
+test('Telegram reminder buttons only apply to a sent message for the current schedule', async t => {
+  const { engine, bot, calls, webhook } = await reminderFixture(t);
+  let seq = 100;
+  for (const action of ['s1h', 'done', 'stmr']) {
+    const item = await engine.createItem(OWNER_PRINCIPAL, { title: action, remindAt: new Date(Date.now() - 500).toISOString() });
+    await deliverDue(engine, bot);
+    const message_id = calls.length;
+    const cb = { id: String(seq), data: 'rem:' + action + ':' + item.id,
+      message: { chat: { type: 'private', id: 1234 }, message_id }, from: { id: 1234 } };
+    const click = () => webhook({ update_id: ++seq, callback_query: cb });
+    assert.equal((await click()).status, 200);
+    const after = await engine.getItemDetail(OWNER_PRINCIPAL, item.id);
+    assert.equal(calls.at(-2).method, 'editMessageText');
+    assert.equal(calls.at(-2).body.message_id, message_id);
+    assert.equal(calls.at(-1).method, 'answerCallbackQuery');
+    if (action === 'done') assert.equal(after.status, 'done');
+    else if (action === 's1h') assert.ok(Math.abs(Date.parse(after.remindAt) - Date.now() - 3_600_000) < 5000);
+    else assert.equal(Date.parse(after.remindAt), todayStartMs('Asia/Shanghai') + 33 * 3_600_000);
+    assert.equal((await click()).status, 200);
+    assert.equal(calls.at(-1).body.text, '操作已失效');
+    assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, item.id)).etag, after.etag);
+  }
+});
+
+test('Worker: DO alarm re-arms, waitUntil reschedules writes and daily cron also exports encrypted backup', async t => {
+  const { db, engine, telegram, calls } = await reminderFixture(t);
+  const d1 = {
+    prepare(sql) {
+      return {
+        sql, params: [],
+        bind(...args) { this.params = args; return this; },
+        async all() { return { results: await db.all(sql, this.params) }; },
+        async first() { return db.get(sql, this.params); },
+        async run() { return { meta: await db.run(sql, this.params) }; },
+      };
+    },
+    async batch(stmts) { return (await db.batch(stmts)).map(meta => ({ meta })); },
+  };
+  const writes = new Map();
+  const scheduled = [];
+  const pending = [];
+  const env = {
+    ...telegram, DB: d1, FOLIO_ENCRYPTION_KEY: randomHex(32), FOLIO_TOKEN_PEPPER: randomHex(32),
+    ARCHIVE: { async put(key, body) { writes.set(key, body); return { etag: 'ok', size: body.length }; } },
+    SYNC_HUB: { idFromName: name => name, get: () => ({ fetch: (url, init) => hub.fetch(new Request(url, init)) }) },
+  };
+  const hub = new WorkspaceSyncDO({
+    storage: { async setAlarm(ms) { scheduled.push(ms); }, async deleteAlarm() { scheduled.push(null); } },
+    getWebSockets: () => [],
+  }, env);
+  const ctx = { waitUntil(promise) { pending.push(promise); } };
+  const then = Date.now() + 3600_000;
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'future', remindAt: new Date(then).toISOString() });
+  const pat = await createCapabilityToken(db, env.FOLIO_TOKEN_PEPPER, { name: 'Device', kind: 'pat', scopes: [...ALL_SCOPES] });
+  const now = Date.now();
+  const response = await worker.fetch(new Request('https://todo.test/api/v1/items', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + pat.plaintextToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'overdue', remindAt: new Date(now).toISOString() }),
+  }), env, ctx);
+  assert.equal(response.status, 201);
+  await Promise.all(pending);
+  assert.ok(scheduled.at(-1) >= now + 1000 && scheduled.at(-1) <= Date.now() + 1000);
+  await hub.alarm();
+  assert.equal(calls.length, 1);
+  assert.equal(scheduled.at(-1), then);
+  await worker.scheduled({}, env, ctx);
+  assert.equal(scheduled.length, 3);
+  assert.equal(scheduled.at(-1), then);
+  const backup = [...writes.entries()].find(([key]) => key.endsWith('.enc.json'));
+  assert.ok(backup);
+  assert.doesNotMatch(backup[1], /overdue/);
+});
+
+test('audit regressions: HTTP 429 retry_after, 24h stale floor, 0-byte attachment returns 200, scheduled survives DO failure', async t => {
+  const { db, engine, bot, fetchMock, webhook, calls, telegram } = await reminderFixture(t);
+  const now = Date.now();
+  // W3: ancient reminder (>24h ago) is ignored so deploy never blasts historical backlog
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'ancient', remindAt: new Date(now - 30 * 3_600_000).toISOString() });
+  assert.equal(await nextWakeup(db, now), null);
+  await deliverDue(engine, bot, now);
+  assert.equal(calls.length, 0);
+
+  // W2: HTTP 429 with retry_after schedules retry instead of dropping forever
+  let tgCalls = 0;
+  fetchMock.mock.mockImplementation(async () => {
+    tgCalls++;
+    if (tgCalls === 1) {
+      return new Response(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 12 } }), { status: 429 });
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 77 } }), { status: 200 });
+  });
+  const rlItem = await engine.createItem(OWNER_PRINCIPAL, { title: 'rate-limited', remindAt: new Date(now).toISOString() });
+  await deliverDue(engine, bot, now);
+  assert.equal(await nextWakeup(db, now), now + 12_000);
+  await deliverDue(engine, bot, now + 12_000);
+  const dlv = await db.get('SELECT state, external_message_id FROM reminder_deliveries WHERE item_id=?1', [rlItem.id]);
+  assert.equal(dlv.state, 'sent');
+  assert.equal(dlv.external_message_id, '77');
+
+  // W4: 0-byte document attachment returns 200 with receipt note instead of infinite 503 retry loop
+  fetchMock.mock.mockImplementation(async (url) => {
+    const s = String(url);
+    if (s.includes('/getFile')) return new Response(JSON.stringify({ ok: true, result: { file_path: 'docs/empty.txt', file_size: 0 } }));
+    if (s.includes('/file/bot')) return new Response(new Uint8Array(0), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 88 } }));
+  });
+  const emptyDocRes = await webhook({
+    update_id: 901,
+    message: { chat: { type: 'private', id: 1234 }, message_id: 50, document: { file_id: 'empty', file_name: 'empty.txt' } },
+  });
+  assert.equal(emptyDocRes.status, 200);
+
+  // W1: scheduled() still finishes encrypted backup even if DO reschedule rejects
+  const d1 = {
+    prepare(sql) {
+      return {
+        sql, params: [],
+        bind(...args) { this.params = args; return this; },
+        async all() { return { results: await db.all(sql, this.params) }; },
+        async first() { return db.get(sql, this.params); },
+        async run() { return { meta: await db.run(sql, this.params) }; },
+      };
+    },
+    async batch(stmts) { return (await db.batch(stmts)).map(meta => ({ meta })); },
+  };
+  const writes = new Map();
+  const brokenEnv = {
+    ...telegram, DB: d1, FOLIO_ENCRYPTION_KEY: randomHex(32), FOLIO_TOKEN_PEPPER: randomHex(32),
+    ARCHIVE: { async put(key, body) { writes.set(key, body); return { etag: 'ok', size: body.length }; } },
+    SYNC_HUB: { idFromName: n => n, get: () => ({ fetch: async () => new Response('boom', { status: 500 }) }) },
+  };
+  await assert.rejects(() => worker.scheduled({}, brokenEnv, { waitUntil() {} }));
+  assert.ok([...writes.keys()].some(k => k.endsWith('.enc.json')));
 });

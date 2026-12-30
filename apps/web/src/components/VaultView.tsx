@@ -1,16 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Archive, ArrowUpRight, ChevronUp, Lock, Pencil, Pin, Plus, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { Archive, ArrowUpRight, Bell, CheckSquare, ChevronUp, Lock, Pencil, Pin, Plus, Repeat, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   CAPTURE_KIND_LABELS,
   displayListName,
   formatLocalDateTime,
+  formatRecurrenceRule,
+  formatRemindBadge,
   HORIZON_LABELS,
   KIND_LABELS,
   LIST_KIND_LABELS,
   TRIAGE_STATE_LABELS,
 } from '../lib/format';
 import { AttachmentStrip } from './AttachmentStrip';
+import { LiquidSurface } from './LiquidSurface';
 import { LIST_ICON_OPTIONS, LIST_KIND_OPTIONS, LIST_TONE_OPTIONS, ListGlyph } from './ListGlyph';
 import type { AttachmentRecord, FolioItem, Horizon, ListBucket, ListIcon, ListKind, ListTone, RawCapture } from '../lib/types';
 
@@ -58,6 +61,9 @@ export function VaultView({
   const [vaultFilter, setVaultFilter] = useState<'all' | 'active' | 'ideas' | 'refs' | 'private' | 'closed'>('all');
   const [captureFilter, setCaptureFilter] = useState<'raw' | 'all'>('raw');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedCaptureIds, setSelectedCaptureIds] = useState<Set<string>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
 
   // Inline Group Studio state (create / edit / archive / restore)
   const [studioMode, setStudioMode] = useState<'closed' | 'create' | 'manage' | 'edit'>('closed');
@@ -217,8 +223,39 @@ export function VaultView({
   }
 
   if (mode === 'inbox') {
-    const rawCount = captures.filter((c) => c.triageState === 'raw').length;
-    const shownCaptures = captureFilter === 'raw' ? captures.filter((c) => c.triageState === 'raw') : captures;
+    const rawCaptures = captures.filter((c) => c.triageState === 'raw');
+    const rawCount = rawCaptures.length;
+    const shownCaptures = captureFilter === 'raw' ? rawCaptures : captures;
+
+    const toggleCaptureSelect = (id: string) => {
+      setSelectedCaptureIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    };
+
+    const runBatchAction = async (kind: 'today' | 'park') => {
+      const targets = rawCaptures.filter((c) => selectedCaptureIds.has(c.id));
+      if (targets.length === 0) return;
+      setBatchBusy(true);
+      try {
+        let done = 0;
+        for (const cap of targets) {
+          if (kind === 'today') await onQuickTriage(cap, 'today', 'task');
+          else await onParkCapture(cap);
+          done += 1;
+        }
+        setSelectedCaptureIds(new Set());
+        setBatchMode(false);
+        onNotify?.(kind === 'today' ? `已将 ${done} 条加入今日` : `已归档 ${done} 条记录`);
+      } catch (err) {
+        onError?.(err);
+      } finally {
+        setBatchBusy(false);
+      }
+    };
 
     return (
       <div>
@@ -226,27 +263,49 @@ export function VaultView({
           <div className="room-meta">
             {rawCount} 条待整理，共 {captures.length} 条
           </div>
-          <div className="bare-mode-switcher" role="tablist" aria-label="收件箱筛选">
-            <button
-              type="button"
-              role="tab"
-              className="bare-mode-btn"
-              aria-selected={captureFilter === 'raw'}
-              onClick={() => setCaptureFilter('raw')}
-            >
-              <span className="bare-mode-dot" aria-hidden="true" />
-              <span>待整理</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="bare-mode-btn"
-              aria-selected={captureFilter === 'all'}
-              onClick={() => setCaptureFilter('all')}
-            >
-              <span className="bare-mode-dot" aria-hidden="true" />
-              <span>全部 ({captures.length})</span>
-            </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            {rawCount > 1 && captureFilter === 'raw' && (
+              <button
+                type="button"
+                className="ghost-btn"
+                data-active={batchMode ? 'true' : undefined}
+                onClick={() => {
+                  setBatchMode((v) => {
+                    if (v) setSelectedCaptureIds(new Set());
+                    return !v;
+                  });
+                }}
+              >
+                <CheckSquare size={12.5} strokeWidth={1.75} />
+                <span>{batchMode ? '退出批量' : '批量整理'}</span>
+              </button>
+            )}
+            <div className="bare-mode-switcher" role="tablist" aria-label="收件箱筛选">
+              <button
+                type="button"
+                role="tab"
+                className="bare-mode-btn"
+                aria-selected={captureFilter === 'raw'}
+                onClick={() => setCaptureFilter('raw')}
+              >
+                <span className="bare-mode-dot" aria-hidden="true" />
+                <span>待整理</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                className="bare-mode-btn"
+                aria-selected={captureFilter === 'all'}
+                onClick={() => {
+                  setCaptureFilter('all');
+                  setBatchMode(false);
+                  setSelectedCaptureIds(new Set());
+                }}
+              >
+                <span className="bare-mode-dot" aria-hidden="true" />
+                <span>全部 ({captures.length})</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -258,22 +317,36 @@ export function VaultView({
               </div>
               <div className="editorial-empty-sub">
                 {captures.length === 0
-                  ? '按 C 记一条，或通过快捷指令和 Agent 发送进来'
+                  ? '按 C 记一条，或通过快捷指令、Telegram 机器人和 Agent 发送进来'
                   : '历史记录可在「全部」中查看，或按 ⌘K 搜索'}
               </div>
             </div>
           ) : (
-            shownCaptures.map((cap) => (
+            shownCaptures.map((cap) => {
+              const isSelected = selectedCaptureIds.has(cap.id);
+              return (
               <article
                 key={cap.id}
                 id={`capture-${cap.id}`}
                 className="capture-row"
                 data-highlighted={highlightCaptureId === cap.id ? 'true' : undefined}
+                data-selected={isSelected ? 'true' : undefined}
               >
                 <div className="capture-top">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {batchMode && cap.triageState === 'raw' && (
+                      <button
+                        type="button"
+                        className="batch-check-btn"
+                        aria-label={isSelected ? '取消选中' : '选中此条'}
+                        onClick={() => toggleCaptureSelect(cap.id)}
+                      >
+                        {isSelected ? <CheckSquare size={14} strokeWidth={1.9} /> : <Square size={14} strokeWidth={1.75} />}
+                      </button>
+                    )}
                     <span className="cite-chip mono">#{String(cap.receiptNo).padStart(3, '0')}</span>
                     <span>{CAPTURE_KIND_LABELS[cap.kind]}</span>
+                    {cap.sourceChannel === 'telegram' && <span className="state-chip">Telegram</span>}
                     <span className="mono">{formatLocalDateTime(cap.capturedAt)}</span>
                     {cap.visibility === 'private' && (
                       <span className="private-badge">
@@ -301,7 +374,7 @@ export function VaultView({
                   </div>
                 )}
 
-                {cap.triageState === 'raw' && (
+                {cap.triageState === 'raw' && !batchMode && (
                   <div className="capture-actions">
                     <button
                       type="button"
@@ -366,9 +439,58 @@ export function VaultView({
                   </div>
                 )}
               </article>
-            ))
+              );
+            })
           )}
         </div>
+
+        {batchMode && rawCount > 0 && (
+          <div className="batch-dock-wrap">
+            <LiquidSurface variant="pill" className="batch-capsule" role="region" aria-label="批量操作栏">
+              <span className="mono" style={{ fontSize: 12, color: 'var(--ink)' }}>
+                已选 {selectedCaptureIds.size}/{rawCount}
+              </span>
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={batchBusy}
+                onClick={() => {
+                  if (selectedCaptureIds.size === rawCount) setSelectedCaptureIds(new Set());
+                  else setSelectedCaptureIds(new Set(rawCaptures.map((c) => c.id)));
+                }}
+              >
+                {selectedCaptureIds.size === rawCount ? '全不选' : '全选'}
+              </button>
+              <button
+                type="button"
+                className="btn-ink btn-xs"
+                disabled={batchBusy || selectedCaptureIds.size === 0}
+                onClick={() => void runBatchAction('today')}
+              >
+                加入今日
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={batchBusy || selectedCaptureIds.size === 0}
+                onClick={() => void runBatchAction('park')}
+              >
+                归档
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="退出批量"
+                onClick={() => {
+                  setBatchMode(false);
+                  setSelectedCaptureIds(new Set());
+                }}
+              >
+                <X size={13} />
+              </button>
+            </LiquidSurface>
+          </div>
+        )}
       </div>
     );
   }
@@ -823,6 +945,18 @@ export function VaultView({
                       <span>{displayListName(it.listSlug, listMap)}</span>
                     </span>
                     <span>{HORIZON_LABELS[it.horizon]}</span>
+                    {!CLOSED_STATUSES.has(it.status) && it.remindAt && (
+                      <span className="row-remind-chip mono">
+                        <Bell size={10.5} strokeWidth={1.85} />
+                        <span>{formatRemindBadge(it.remindAt)}</span>
+                      </span>
+                    )}
+                    {it.recurrenceRule && (
+                      <span className="row-rec-chip">
+                        <Repeat size={10.5} strokeWidth={1.85} />
+                        <span>{formatRecurrenceRule(it.recurrenceRule, true)}</span>
+                      </span>
+                    )}
                     {it.wontDoReason && <span>原因：{it.wontDoReason}</span>}
                   </div>
                 </div>

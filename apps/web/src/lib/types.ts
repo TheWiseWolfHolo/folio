@@ -107,6 +107,10 @@ export interface FolioItem {
   listSlug: string;
   hardDeadlineAt: string | null;
   remindAt: string | null;
+  remindOrigin?: 'human' | 'agent';
+  recurrenceRule?: string | null;
+  recurrenceSeriesId?: string | null;
+  recurrenceSeq?: number | null;
   waitingOn: string | null;
   energyLevel: EnergyLevel | null;
   effortMin: number | null;
@@ -204,12 +208,14 @@ export interface WorkspaceSettings {
   todayCapacityLimit: number;
   focusMode: FocusMode;
   staleDaysThreshold: number;
+  timezone?: string;
   encryptionEnabled: boolean;
   r2ArchiveConfigured: boolean;
 }
 
 export interface ResurfaceBrief {
   morningCarryover: FolioItem[];
+  morningCarryoverCount?: number;
   staleNudges: FolioItem[];
   forgottenGems: FolioItem[];
   unprocessedCapturesCount: number;
@@ -234,6 +240,41 @@ export interface AttachmentRecord {
   durationMs: number | null;
   transcript: string | null;
   createdAt: string;
+}
+
+export interface ReminderDeliverySummary {
+  iosScheduled: boolean;
+  telegramState: string | null;
+  telegramError: string | null;
+}
+
+export interface UpcomingReminderItem {
+  id: string;
+  title: string;
+  visibility: Visibility;
+  remindAt: string;
+  remindOrigin: 'human' | 'agent';
+  recurrenceRule: string | null;
+  listSlug: string;
+  etag: string;
+  deliverySummary: ReminderDeliverySummary;
+}
+
+export interface PushDeliveryRow {
+  channel: string;
+  state: string;
+  attempts: number;
+  remindAt: string;
+  updatedAt: string;
+  lastError: string | null;
+}
+
+export interface PushStatusResponse {
+  ok: boolean;
+  telegramConfigured: boolean;
+  telegramChatBound: boolean;
+  webhookConfigured: boolean;
+  recentDeliveries: PushDeliveryRow[];
 }
 
 export interface WorkspaceSnapshot {

@@ -7,6 +7,12 @@ import test from 'node:test';
 import {
   authenticateBearerToken,
   createCapabilityToken,
+  decryptBackupEnvelope,
+  nextOccurrence,
+  RecurrenceRuleSchema,
+  SCHEMA_STATEMENTS,
+  snoozeTime,
+  todayStartMs,
   decryptField,
   encryptField,
   FolioEngine,
@@ -647,5 +653,218 @@ test('security audit regressions: enc:v1 spoofing, scoped PAT, multi-field scope
     assert.equal(capReplay.capture.id, capFirst.capture.id);
   } finally {
     await h.cleanup();
+  }
+});
+
+test('calendar: Shanghai midnight, DST, local presets and strict recurrence rules', () => {
+  const zone = 'Asia/Shanghai';
+  const now = Date.parse('2025-01-31T15:01:00Z');
+  assert.equal(todayStartMs(zone, now), Date.parse('2025-01-30T16:00:00Z'));
+  assert.equal(todayStartMs(zone, now + 3_600_000), Date.parse('2025-01-31T16:00:00Z'));
+  assert.equal(todayStartMs('America/New_York', Date.parse('2025-03-09T18:00Z')), Date.parse('2025-03-09T05:00Z'));
+  assert.equal(snoozeTime('tonight', zone, now), '2025-02-01T12:00:00.000Z');
+  assert.equal(snoozeTime('tomorrow_9am', zone, now), '2025-02-01T01:00:00.000Z');
+  assert.equal(snoozeTime('1h', zone, now), '2025-01-31T16:01:00.000Z');
+  assert.equal(RecurrenceRuleSchema.parse('weekly:7,1,1,3'), 'weekly:1,3,7');
+  for (const invalid of ['monthly:0', 'monthly:32', 'weekly:0', 'weekly:1,', 'weekly:8', 'after_done:366', 'daily:1', 'after_done:0']) {
+    assert.equal(RecurrenceRuleSchema.safeParse(invalid).success, false);
+  }
+  for (const [rule, expected] of [
+    ['daily', '2025-02-01'], ['weekdays', '2025-02-03'], ['weekly:2,4', '2025-02-04'],
+    ['monthly:31', '2025-02-28'], ['after_done:365', '2026-01-31'],
+  ]) {
+    assert.equal(nextOccurrence(rule, '2020-01-01T01:47:42Z', zone, now).remindAt, expected + 'T01:47:00.000Z');
+  }
+  assert.equal(nextOccurrence('daily', '2025-03-08T14:30Z', 'America/New_York', Date.parse('2025-03-08T15:00Z')).remindAt,
+    '2025-03-09T13:30:00.000Z');
+  // B3 regressions: early completion advances past scheduled date; missed monthly picks upcoming target in current month
+  assert.equal(
+    nextOccurrence('daily', '2026-02-04T01:00:00Z', zone, Date.parse('2026-02-03T12:00:00Z')).remindAt,
+    '2026-02-05T01:00:00.000Z'
+  );
+  assert.equal(
+    nextOccurrence('weekly:5', '2026-02-06T01:00:00Z', zone, Date.parse('2026-02-05T12:00:00Z')).remindAt,
+    '2026-02-13T01:00:00.000Z'
+  );
+  assert.equal(
+    nextOccurrence('monthly:15', '2026-03-15T01:00:00Z', zone, Date.parse('2026-02-20T12:00:00Z')).remindAt,
+    '2026-04-15T01:00:00.000Z'
+  );
+  assert.equal(
+    nextOccurrence('monthly:15', '2026-01-15T01:00:00Z', zone, Date.parse('2026-02-03T12:00:00Z')).remindAt,
+    '2026-02-15T01:00:00.000Z'
+  );
+});
+
+test('reminder provenance survives Agent no-ops and approved changes, rollback and migration', async t => {
+  const h = await createTestHarness();
+  t.after(h.cleanup);
+  const { engine, db } = h;
+  const { plaintextToken } = await createCapabilityToken(db, h.pepper, {
+    name: 'Agent', kind: 'agt', scopes: ['tasks:read', 'tasks:create', 'tasks:organize', 'runs:rollback'],
+  });
+  const agent = await authenticateBearerToken(db, h.pepper, plaintextToken);
+  const when = '2032-05-01T00:00:00.000Z';
+  const item = await engine.createItem(agent, { title: 'agent' });
+  // W6 regression: Z without .000 canonicalizes to .000Z
+  const first = await engine.updateItem(agent, item.id, { remindAt: '2032-05-01T00:00:00Z', ifMatchEtag: item.etag });
+  assert.equal(first.item.remindAt, when);
+  assert.equal(first.item.remindOrigin, 'agent');
+  await engine.rollbackRun(agent, first.runId);
+  assert.equal((await engine.getItemDetail(agent, item.id)).remindAt, null);
+  await engine.updateItem(OWNER_PRINCIPAL, item.id, { remindAt: when });
+  await runMigrations(db);
+  const human = await engine.getItemDetail(agent, item.id);
+  assert.equal(human.remindOrigin, 'human');
+  const same = await engine.updateItem(agent, item.id, { remindAt: '2032-05-01T00:00:00Z', ifMatchEtag: human.etag });
+  assert.equal(same.item.remindOrigin, 'human');
+  for (const remindAt of [null, '2033-05-01T02:00:00.000Z']) {
+    const result = await engine.updateItem(agent, item.id, { remindAt, ifMatchEtag: same.item.etag });
+    assert.equal(result.mode, 'proposed');
+    assert.equal((await engine.getItemDetail(agent, item.id)).remindAt, when);
+    if (remindAt) {
+      const { appliedItems: [approved] } = await engine.approveProposal(OWNER_PRINCIPAL, result.proposal.id);
+      assert.equal(approved.remindOrigin, 'human');
+      assert.equal(approved.remindAt, remindAt);
+    }
+  }
+  // B1 regression: Agent cannot alter recurrenceRule on a human/scheduled/recurring item without approval
+  const recOwned = await engine.createItem(OWNER_PRINCIPAL, {
+    title: 'daily meds',
+    remindAt: '2026-12-01T01:00:00Z',
+    recurrenceRule: 'daily',
+  });
+  const tamperRec = await engine.updateItem(agent, recOwned.id, {
+    recurrenceRule: 'after_done:365',
+    ifMatchEtag: recOwned.etag,
+  });
+  assert.equal(tamperRec.mode, 'proposed');
+  const wipeRec = await engine.updateItem(agent, recOwned.id, {
+    recurrenceRule: null,
+    ifMatchEtag: recOwned.etag,
+  });
+  assert.equal(wipeRec.mode, 'proposed');
+});
+
+test('recurrence: atomic completion creates one encrypted next item, skips missed dates and existing open siblings', async t => {
+  const h = await createTestHarness();
+  t.after(h.cleanup);
+  const { db, engine } = h;
+  const owner = OWNER_PRINCIPAL;
+  const item = await engine.createItem(owner, {
+    title: 'private recurring', bodyMd: 'secret', listSlug: 'private', horizon: 'now',
+    remindAt: '2020-01-01T00:34:00Z', recurrenceRule: 'daily',
+  });
+  assert.equal(item.recurrenceSeq, 1);
+  assert.match(item.recurrenceSeriesId, /^rec_/);
+  const complete = () => engine.updateItem(owner, item.id, { status: 'done', ifMatchEtag: item.etag });
+  const results = await Promise.allSettled([complete(), complete()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.find(r => r.status === 'rejected').reason.httpStatus, 412);
+  const result = results.find(r => r.status === 'fulfilled').value;
+  const next = await engine.getItemDetail(owner, result.nextOccurrenceItemId);
+  assert.equal(next.title, item.title);
+  assert.equal(next.bodyMd, item.bodyMd);
+  assert.equal(next.recurrenceSeq, 2);
+  assert.equal(next.horizon, 'soon');
+  assert.equal(next.remindAt, nextOccurrence('daily', item.remindAt, 'Asia/Shanghai', Date.parse(result.item.completedAt)).remindAt);
+  assert.equal(next.remindOrigin, 'human');
+  assert.equal(next.encrypted, true);
+  assert.equal((await engine.updateItem(owner, item.id, { status: 'done' })).nextOccurrenceItemId, undefined);
+  // B2 regression: reopening #1 archives untouched #2 so only 1 open exists, and re-completing #1 cleanly creates #3
+  await engine.updateItem(owner, item.id, { status: 'open' });
+  const openAfterReopen = await db.all(
+    "SELECT id FROM items WHERE recurrence_series_id=?1 AND status NOT IN ('done','wont_do','archived')",
+    [item.recurrenceSeriesId]
+  );
+  assert.equal(openAfterReopen.length, 1);
+  assert.equal(openAfterReopen[0].id, item.id);
+  const recompleted = await engine.updateItem(owner, item.id, { status: 'done' });
+  assert.ok(recompleted.nextOccurrenceItemId);
+  const seq3 = await engine.getItemDetail(owner, recompleted.nextOccurrenceItemId);
+  assert.equal(seq3.recurrenceSeq, 3);
+  await assert.rejects(db.run('UPDATE items SET recurrence_seq=1 WHERE id=?1', [next.id]), /UNIQUE/);
+
+  // B2 rollback regressions (standard recurring item completed by owner AND by Agent)
+  const stdRec = await engine.createItem(owner, {
+    title: 'std recurring',
+    remindAt: '2020-01-01T00:34:00Z',
+    recurrenceRule: 'daily',
+  });
+  const ownerDone = await engine.updateItem(owner, stdRec.id, { status: 'done' });
+  assert.ok(ownerDone.nextOccurrenceItemId);
+  await engine.rollbackRun(owner, ownerDone.runId);
+  const openAfterOwnerRb = await db.all(
+    "SELECT id FROM items WHERE recurrence_series_id=?1 AND status NOT IN ('done','wont_do','archived')",
+    [stdRec.recurrenceSeriesId]
+  );
+  assert.equal(openAfterOwnerRb.length, 1);
+  assert.equal(openAfterOwnerRb[0].id, stdRec.id);
+  // Agent completes human recurring item, then rolls back -> child archived & parent reopened, chain stays intact
+  const { plaintextToken } = await createCapabilityToken(db, h.pepper, {
+    name: 'RecAgent', kind: 'agt', scopes: ['tasks:read', 'tasks:complete', 'runs:rollback'],
+  });
+  const recAgent = await authenticateBearerToken(db, h.pepper, plaintextToken);
+  const latestStd = await engine.getItemDetail(recAgent, stdRec.id);
+  const agentDone = await engine.updateItem(recAgent, stdRec.id, { status: 'done', ifMatchEtag: latestStd.etag });
+  assert.ok(agentDone.nextOccurrenceItemId);
+  await engine.rollbackRun(recAgent, agentDone.runId);
+  const openAfterAgentRb = await db.all(
+    "SELECT id FROM items WHERE recurrence_series_id=?1 AND status NOT IN ('done','wont_do','archived')",
+    [stdRec.recurrenceSeriesId]
+  );
+  assert.equal(openAfterAgentRb.length, 1);
+  assert.equal(openAfterAgentRb[0].id, stdRec.id);
+  const afterRbComplete = await engine.updateItem(owner, stdRec.id, { status: 'done' });
+  assert.ok(afterRbComplete.nextOccurrenceItemId);
+  assert.equal((await engine.getItemDetail(owner, afterRbComplete.nextOccurrenceItemId)).recurrenceSeq, 4);
+  const plain = await engine.createItem(owner, { title: 'plain' });
+  const added = await engine.updateItem(owner, plain.id, { recurrenceRule: 'weekly:5,2,2' });
+  assert.equal(added.item.recurrenceRule, 'weekly:2,5');
+  assert.equal(added.item.recurrenceSeq, 1);
+  assert.equal((await engine.updateItem(owner, plain.id, { recurrenceRule: null })).item.recurrenceSeriesId, null);
+});
+
+test('encrypted backup includes complete attachment inventory and verified counts', async t => {
+  const h = await createTestHarness();
+  t.after(h.cleanup);
+  const owner = OWNER_PRINCIPAL;
+  const item = await h.engine.createItem(owner, { title: 'x', visibility: 'private', steps: [{ title: 'step' }] });
+  const att = await h.engine.createAttachment(owner, {
+    itemId: item.id, filename: 'private.jpg', mimeType: 'image/jpeg', bytes: new Uint8Array([1, 2]),
+  });
+  const { counts, envelope } = await h.engine.exportEncryptedBackup(owner);
+  assert.equal(counts.attachments, 1);
+  assert.equal((await h.engine.verifyEncryptedBackup(envelope)).counts.attachments, 1);
+  assert.equal(JSON.stringify(envelope).includes('private.jpg'), false);
+  const restored = await decryptBackupEnvelope(h.encryptionKey, envelope);
+  assert.deepEqual(restored.attachments, [att]);
+  assert.equal(restored.items[0].steps[0].title, 'step');
+});
+
+test('migration keeps legacy reminders human-owned and cancels outstanding deliveries on close, edit or delete', async t => {
+  const db = new NodeSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  await db.batch(SCHEMA_STATEMENTS.filter(sql => !/reminder|telegram_updates/.test(sql)).map(sql => ({ sql })));
+  await db.run("INSERT INTO actors(id,kind,display_name,created_at) VALUES('act_owner','human','owner','2020')");
+  const remindAt = '2033-01-01T00:00:00Z';
+  await db.run(`INSERT INTO items(id,kind,title,remind_at,sort_rank,etag,created_by_actor_id,created_at,moved_at,updated_at)
+      VALUES('legacy','task','existing',?1,'1','legacy','act_owner','2020','2020','2020')`, [remindAt]);
+  await runMigrations(db);
+  await runMigrations(db);
+  const engine = new FolioEngine({ db });
+  const item = await engine.getItemDetail(OWNER_PRINCIPAL, 'legacy');
+  assert.equal(item.title, 'existing');
+  assert.equal(item.remindAt, remindAt);
+  assert.equal(item.remindOrigin, 'human');
+  assert.equal(item.recurrenceSeriesId, null);
+  for (const patch of [{ status: 'archived' }, { status: 'done' }, { status: 'wont_do' }, { remindAt: null },
+    { remindAt: '2034-05-01T00:00:00Z' }, null]) {
+    const current = await engine.createItem(OWNER_PRINCIPAL, { title: 'cancel', remindAt });
+    await db.run(`INSERT INTO reminder_deliveries(id,item_id,remind_at,channel,state,created_at,updated_at)
+      VALUES(?1,?1,?2,'telegram','pending','2020','2020')`, [current.id, current.remindAt]);
+    if (patch) await engine.updateItem(OWNER_PRINCIPAL, current.id, patch);
+    else await db.run('DELETE FROM items WHERE id=?1', [current.id]);
+    assert.equal((await db.get('SELECT state FROM reminder_deliveries WHERE item_id=?1', [current.id])).state, 'cancelled');
   }
 });

@@ -329,6 +329,10 @@ export interface FolioItem {
   listSlug: string;
   hardDeadlineAt: string | null;
   remindAt: string | null;
+  remindOrigin: 'human' | 'agent';
+  recurrenceRule: string | null;
+  recurrenceSeriesId: string | null;
+  recurrenceSeq: number | null;
   snoozedUntil: string | null;
   waitingOn: string | null;
   energyLevel: EnergyLevel | null;
@@ -451,6 +455,7 @@ export interface AuthPrincipal {
 }
 
 export interface WorkspaceSettings {
+  timezone: string;
   agentWritesEnabled: boolean;
   todayCapacityLimit: number;
   focusMode: FocusMode;
@@ -461,6 +466,7 @@ export interface WorkspaceSettings {
 
 export interface ResurfaceBrief {
   morningCarryover: FolioItem[];
+  morningCarryoverCount: number;
   staleNudges: FolioItem[];
   forgottenGems: FolioItem[];
   unprocessedCapturesCount: number;
@@ -507,6 +513,16 @@ export const CaptureAppendInputSchema = z.object({
   idempotencyKey: z.string().min(1).max(128).optional(),
 });
 
+export const ReminderTimeSchema = z.string().max(64).datetime({ offset: true })
+  .refine(value => Number.isFinite(Date.parse(value)), 'Invalid reminder instant')
+  .transform(value => new Date(value).toISOString());
+
+export const RecurrenceRuleSchema = z.string().max(100)
+  .regex(/^(daily|weekdays|weekly:[1-7](,[1-7])*|monthly:([1-9]|[12]\d|3[01])|after_done:([1-9]\d?|[12]\d\d|3[0-5]\d|36[0-5]))$/)
+  .transform(rule => rule.startsWith('weekly:')
+    ? 'weekly:' + [...new Set(rule.slice(7).split(','))].sort().join(',')
+    : rule);
+
 export const CreateItemInputSchema = z.object({
   kind: z.enum(ITEM_KINDS).default('task'),
   title: z.string().min(1).max(500),
@@ -517,7 +533,8 @@ export const CreateItemInputSchema = z.object({
   horizon: z.enum(HORIZONS).default('today'),
   listSlug: z.string().min(1).max(64).default('inbox'),
   hardDeadlineAt: z.string().nullable().optional(),
-  remindAt: z.string().nullable().optional(),
+  remindAt: ReminderTimeSchema.nullable().optional(),
+  recurrenceRule: RecurrenceRuleSchema.nullable().optional(),
   waitingOn: z.string().max(200).nullable().optional(),
   energyLevel: z.enum(ENERGY_LEVELS).nullable().optional(),
   effortMin: z.number().int().min(1).max(600).nullable().optional(),
@@ -618,7 +635,8 @@ export const UpdateItemInputSchema = z.object({
   horizon: z.enum(HORIZONS).optional(),
   listSlug: z.string().min(1).max(64).optional(),
   hardDeadlineAt: z.string().max(64).nullable().optional(),
-  remindAt: z.string().max(64).nullable().optional(),
+  remindAt: ReminderTimeSchema.nullable().optional(),
+  recurrenceRule: RecurrenceRuleSchema.nullable().optional(),
   snoozedUntil: z.string().max(64).nullable().optional(),
   waitingOn: z.string().max(200).nullable().optional(),
   energyLevel: z.enum(ENERGY_LEVELS).nullable().optional(),
@@ -663,6 +681,15 @@ export const CreateProposalInputSchema = z.object({
 });
 
 export const UpdateSettingsInputSchema = z.object({
+  timezone: z.string().min(1).max(100).refine(timeZone => {
+    if (/^[+-]/.test(timeZone)) return false;
+    try {
+      new Intl.DateTimeFormat('en', { timeZone });
+      return true;
+    } catch {
+      return false;
+    }
+  }, 'Expected an IANA timezone').optional(),
   agentWritesEnabled: z.boolean().optional(),
   todayCapacityLimit: z.number().int().min(1).max(20).optional(),
   focusMode: z.enum(FOCUS_MODES).optional(),
