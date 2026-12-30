@@ -13,9 +13,9 @@ struct ItemInspector: View {
     @State private var newStep = ""
     @State private var newTag = ""
 
-    /// 打开之后别处把它改成私密，也要锁上。
+    /// 打开之后别处把它改成私密，或者本地仍有未解决的私密编辑草稿时，都要锁上。
     private var isLocked: Bool {
-        !gate.isOpen && (draft?.base.isPrivate == true || model.item(itemId)?.isPrivate == true)
+        !gate.isOpen && (draft?.isPrivate == true || model.item(itemId)?.isPrivate == true)
     }
 
     var body: some View {

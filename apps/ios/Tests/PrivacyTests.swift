@@ -228,10 +228,32 @@ final class PrivacyTests: XCTestCase {
         XCTAssertFalse(encoded.contains(secret.filename), "记录正文里带有的私密附件名也绝不能写进 snapshot.json")
     }
 
-    func testLockedMemoryOnlyDraftStillConfirmsBeforeClosing() {
-        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: true, isLocked: true, hasMemoryOnlyDraft: true))
-        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: false, isLocked: true, hasMemoryOnlyDraft: true))
-        XCTAssertFalse(CaptureSheet.shouldConfirmClose(hasAttachments: false, isLocked: true, hasMemoryOnlyDraft: false))
-        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: true, isLocked: false, hasMemoryOnlyDraft: false))
+    func testSnapshotConcealsPrivateAttachmentNameEvenWhenAttachmentsTruncated() throws {
+        var snapshot = try Fixture.decode(WorkspaceSnapshot.self, "snapshot")
+        let data = try JSONEncoder().encode(snapshot)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json["attachments"] = []
+        if var list = json["allCaptures"] as? [[String: Any]], let idx = list.firstIndex(where: { ($0["visibility"] as? String) == "private" }) {
+            list[idx]["rawText"] = "附件：体检报告.pdf"
+            list[idx]["polishedText"] = "分享的图片：肿瘤检查结果.jpg"
+            json["allCaptures"] = list
+        }
+        if var items = json["allItems"] as? [[String: Any]], let idx = items.firstIndex(where: { ($0["visibility"] as? String) == "private" }) {
+            items[idx]["title"] = "附件：体检报告.pdf"
+            items[idx]["sourceQuote"] = "附件：体检报告.pdf"
+            json["allItems"] = items
+        }
+        snapshot = try JSONDecoder().decode(WorkspaceSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+        let encoded = String(decoding: try JSONEncoder().encode(snapshot.concealingAttachments()), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("体检报告.pdf"))
+        XCTAssertFalse(encoded.contains("肿瘤检查结果.jpg"))
+    }
+
+    func testLockedAndUnlockedUnpersistedDraftStillConfirmsBeforeClosing() {
+        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: true, isLocked: true, hasUnpersistedDraft: true))
+        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: false, isLocked: true, hasUnpersistedDraft: true))
+        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: false, isLocked: false, hasUnpersistedDraft: true))
+        XCTAssertFalse(CaptureSheet.shouldConfirmClose(hasAttachments: false, isLocked: true, hasUnpersistedDraft: false))
+        XCTAssertTrue(CaptureSheet.shouldConfirmClose(hasAttachments: true, isLocked: false, hasUnpersistedDraft: false))
     }
 }

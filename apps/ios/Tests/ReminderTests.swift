@@ -538,4 +538,11 @@ final class ReminderTests: XCTestCase {
         XCTAssertFalse(kept.contains { $0.itemId == "itm_01" })
         XCTAssertEqual(kept.first?.itemId, "itm_02")
     }
+
+    func testUnverifiedItemIsNotResurrectedFromTruncatedKnownFallback() throws {
+        let known = try Fixture.item { $0.remindAt = "2030-01-01T12:00:00Z" }
+        let overdue = (1...64).map { upcoming("itm_old\($0)", after: -Double($0)) }
+        let plan = ReminderPlan(overdue, workspace: home, known: [known], excludedFromFallback: [known.id], now: now)
+        XCTAssertTrue(plan.entries.isEmpty, "超时撤回后未核实的条目绝不能从旧快照补排")
+    }
 }

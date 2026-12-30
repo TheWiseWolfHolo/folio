@@ -264,6 +264,11 @@ final class AttachmentTests: XCTestCase {
     func testItemAttachmentRefusesNilWorkspace() {
         XCTAssertThrowsError(try outbox.enqueue(photo("体检单.jpg"), owner: .item("itm_1"), isPrivate: true, workspace: nil))
         XCTAssertTrue(outbox.pending(for: home).isEmpty)
+        let legacy = QueuedAttachment(id: "att_legacy", filename: "旧文件.jpg", mimeType: "image/jpeg", kind: .image,
+                                      sizeBytes: 3, sha256: "abc", visibility: .restricted, durationMs: nil, transcript: nil,
+                                      createdAt: "2026-01-01T00:00:00.000Z", captureKey: nil, itemId: "itm_1", workspace: nil)
+        XCTAssertFalse(legacy.belongs(to: home), "旧版残留的无工作区条目附件也绝不能匹配任意工作区")
+        XCTAssertFalse(legacy.belongs(to: nil))
     }
 
     // MARK: 内容

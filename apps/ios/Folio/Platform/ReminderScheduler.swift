@@ -15,6 +15,7 @@ final class ReminderScheduler {
         let items: [FolioItem]
         let lists: [ListBucket]
         let zone: TimeZone
+        let unverified: Set<String>
     }
 
     private(set) var permission = Permission.unknown
@@ -69,7 +70,8 @@ final class ReminderScheduler {
             guard started == generation else { return }
 
             let plan = ReminderPlan(permission == .allowed ? upcoming.items : [], workspace: context.workspace, known: context.items, lists: context.lists,
-                                    snoozes: ReminderActionOutbox.shared.pending(for: context.workspace), placed: pending.compactMap(\.entry))
+                                    snoozes: ReminderActionOutbox.shared.pending(for: context.workspace), placed: pending.compactMap(\.entry),
+                                    excludedFromFallback: context.unverified)
             let withdrawnItems = Set(withdrawals.compactMap { $0.value > mark ? $0.key : nil })
             // 同步途中本机刚排上的通知（如刚点的离线推迟）比旧名单更新，绝不能被这次同步删掉。
             let preserved: [String: ReminderCenter.Pending] = permission == .allowed ? Dictionary(
@@ -84,18 +86,33 @@ final class ReminderScheduler {
             for (id, item) in preserved { wanted[id] = item }
             // 内容变了的先撤再加，但不动已被本机新排期接管的通知 ID。
             ReminderCenter.removePending(pending.filter { preserved[$0.id] == nil && wanted[$0.id] != $0 }.map(\.id))
-            let kept = Set(pending.filter { wanted[$0.id] == $0 }.map(\.id))
+            let kept = Set(pending.filter { preserved[$0.id] == nil && wanted[$0.id] == $0 }.map(\.id))
+            var addedCount = 0
             for entry in entries where !kept.contains(entry.id) && !isWithdrawn(entry.itemId, since: mark) {
-                try? await ReminderCenter.add(entry, zone: context.zone.identifier)
+                let livePreserved = permission == .allowed ? placements.values
+                    .filter { $0.entry.workspace == context.workspace && isWithdrawn($0.entry.itemId, since: mark) }.count : 0
+                guard kept.count + addedCount + livePreserved < ReminderPlan.limit else { break }
+                if (try? await ReminderCenter.add(entry, zone: context.zone.identifier)) != nil { addedCount += 1 }
                 // 加的这一下里换了工作区、条目转成私密或刚被推迟，把旧的这条撤掉。
                 if started != generation || isWithdrawn(entry.itemId, since: mark) { ReminderCenter.withdraw([entry.id]) }
                 guard started == generation else { return }
                 if isWithdrawn(entry.itemId, since: mark), let newer = placements[entry.itemId] { await place(newer.entry, zone: newer.zone) }
                 guard started == generation else { return }
             }
-            // 只认系统里确实存在的，排失败或已被移除的不算。
-            let currentPending = await ReminderCenter.pending()
+            // 只认系统里确实存在的，排失败或已被移除的不算；并发导致超过 60 条时淘汰最晚的。
+            var currentPending = await ReminderCenter.pending()
             guard started == generation else { return }
+            let workspaceEntries = currentPending.filter { $0.workspace == context.workspace }.compactMap(\.entry)
+            if workspaceEntries.count > ReminderPlan.limit {
+                let keptIds = Set(workspaceEntries.sorted { ($0.date, $0.itemId) < ($1.date, $1.itemId) }.prefix(ReminderPlan.limit).map(\.id))
+                let overflow = workspaceEntries.filter { !keptIds.contains($0.id) }
+                ReminderCenter.removePending(overflow.map(\.id))
+                for dropped in overflow {
+                    if placements[dropped.itemId]?.entry.id == dropped.id { placements[dropped.itemId] = nil }
+                }
+                let overflowIds = Set(overflow.map(\.id))
+                currentPending.removeAll { overflowIds.contains($0.id) }
+            }
             let actualById = Dictionary(currentPending.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
             let settled = entries.filter { actualById[$0.id] == wanted[$0.id] && !isWithdrawn($0.itemId, since: mark) }
             var nextScheduled: [String: String] = [:]
@@ -140,7 +157,7 @@ final class ReminderScheduler {
 
     /// 拿系统里现有的通知和本机的条目对一遍：别的工作区的、关闭的、改了时间的、转成私密的，都收走。
     func sweep(_ items: [FolioItem], workspace: String) async {
-        let started = generation
+        let started = generation, mark = lastWithdrawal
         let known = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let pending = await ReminderCenter.pending(), delivered = await ReminderCenter.delivered()
         guard started == generation else { return }
@@ -150,7 +167,11 @@ final class ReminderScheduler {
             guard let item = known[shown.itemId] else { return false }
             return ReminderPlan.isStale(remindAt: shown.remindAt, isPrivate: shown.isPrivate, for: item, snoozes: snoozes)
         }
-        ReminderCenter.removePending(pending.filter { isStale($0) }.map(\.id))
+        // 扫描途中刚被本机新排期接管的通知 ID，不要拿旧快照误删。
+        let protectedPendingIds = Set(placements.values
+            .filter { $0.entry.workspace == workspace && isWithdrawn($0.entry.itemId, since: mark) }
+            .map(\.entry.id))
+        ReminderCenter.removePending(pending.filter { !protectedPendingIds.contains($0.id) && isStale($0) }.map(\.id))
         ReminderCenter.removeDelivered(delivered.filter { isStale($0) }.map(\.id))
     }
 
@@ -164,9 +185,21 @@ final class ReminderScheduler {
         let pending = await ReminderCenter.pending().filter { $0.workspace == entry.workspace }.compactMap(\.entry)
         guard started == generation, !isWithdrawn(entry.itemId, since: mark) else { return }
         let kept = Set(ReminderPlan.placing(entry, among: pending).map(\.id))
-        ReminderCenter.removePending(pending.map(\.id).filter { !kept.contains($0) || $0 == entry.id })
-        guard kept.contains(entry.id) else { return }
-        guard (try? await ReminderCenter.add(entry, zone: zone)) != nil else { return }
+        let evicted = pending.filter { !kept.contains($0.id) }
+        ReminderCenter.removePending(evicted.map(\.id) + pending.map(\.id).filter { $0 == entry.id })
+        for dropped in evicted {
+            scheduled[dropped.itemId] = nil
+            if placements[dropped.itemId]?.entry.id == dropped.id { placements[dropped.itemId] = nil }
+        }
+        guard kept.contains(entry.id) else {
+            scheduled[entry.itemId] = nil
+            placements[entry.itemId] = nil
+            return
+        }
+        guard (try? await ReminderCenter.add(entry, zone: zone)) != nil else {
+            scheduled[entry.itemId] = nil
+            return
+        }
         guard started == generation, !isWithdrawn(entry.itemId, since: mark) else {
             // 刚又排了一次的，新的那条会顶掉这条，不用撤。
             if started != generation || placements[entry.itemId] == nil { ReminderCenter.withdraw([entry.id]) }

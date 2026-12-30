@@ -188,6 +188,21 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
         copy.transcript = nil
         return copy
     }
+
+    /// 遮蔽已知私密附件名以及系统自动生成的「附件：文件名 / 分享的图片：文件名」占位文本。
+    static func redactAttachmentNames(in text: String, knownNames: [String]) -> String {
+        var result = text
+        let targets = Array(Set(knownNames.filter { !$0.isEmpty && $0 != concealedName }))
+            .sorted { $0.count > $1.count }
+        for name in targets {
+            result = result.replacingOccurrences(of: name, with: concealedName)
+        }
+        return result.replacingOccurrences(
+            of: #"(?m)^(?:\d+\s*个)?(?:附件|分享的图片)：[^\n]+"#,
+            with: concealedName,
+            options: .regularExpression
+        )
+    }
 }
 
 struct RawCapture: Codable, Hashable, Identifiable, Sendable {
@@ -212,17 +227,12 @@ struct RawCapture: Codable, Hashable, Identifiable, Sendable {
     var isPrivate: Bool { visibility == .restricted }
     var receiptLabel: String { "#" + String(format: "%03d", receiptNo) }
 
-    /// 把正文中顺带写入的私密附件文件名替换成通用占位，避免写进磁盘缓存。
+    /// 把正文中顺带写入的私密附件文件名或自动附件占位替换成通用占位，避免写进磁盘缓存。
     func concealing(filenames: [String]) -> RawCapture {
-        let targets = Array(Set(filenames.filter { !$0.isEmpty && $0 != AttachmentRecord.concealedName }))
-            .sorted { $0.count > $1.count }
-        guard !targets.isEmpty else { return self }
         var copy = self
-        for name in targets {
-            copy.rawText = copy.rawText.replacingOccurrences(of: name, with: AttachmentRecord.concealedName)
-            if let polished = copy.polishedText {
-                copy.polishedText = polished.replacingOccurrences(of: name, with: AttachmentRecord.concealedName)
-            }
+        copy.rawText = AttachmentRecord.redactAttachmentNames(in: copy.rawText, knownNames: filenames)
+        if let polished = copy.polishedText {
+            copy.polishedText = AttachmentRecord.redactAttachmentNames(in: polished, knownNames: filenames)
         }
         return copy
     }
@@ -306,6 +316,16 @@ struct FolioItem: Codable, Hashable, Identifiable, Sendable {
     var isPrivate: Bool { visibility == .restricted || listSlug == "private" }
     var visibleSteps: [MicroStep] { (steps ?? []).filter { $0.acceptanceState != .dismissed } }
     var allTags: [String] { tags + aiTags.filter { !tags.contains($0) } }
+
+    /// 遮蔽私密条目里由附件自动生成的标题和原话摘录。
+    func concealing(filenames: [String]) -> FolioItem {
+        var copy = self
+        copy.title = AttachmentRecord.redactAttachmentNames(in: copy.title, knownNames: filenames)
+        if let quote = copy.sourceQuote {
+            copy.sourceQuote = AttachmentRecord.redactAttachmentNames(in: quote, knownNames: filenames)
+        }
+        return copy
+    }
 }
 
 struct ProposalOperation: Codable, Hashable, Sendable {
@@ -404,8 +424,8 @@ struct ResurfaceBrief: Codable, Hashable, Sendable {
     /// 服务端最多给十条预览，总数看 `carryoverTotal`。
     var morningCarryover: [FolioItem]
     var morningCarryoverCount: Int?
-    let staleNudges: [FolioItem]
-    let forgottenGems: [FolioItem]
+    var staleNudges: [FolioItem]
+    var forgottenGems: [FolioItem]
     let unprocessedCapturesCount: Int
     let pendingProposalsCount: Int
     let todayCount: Int
@@ -422,8 +442,8 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
     var lists: [ListBucket]
     let knownTags: [String]
     var rawCaptures: [RawCapture]
-    let todayItems: [FolioItem]
-    let eveningItems: [FolioItem]
+    var todayItems: [FolioItem]
+    var eveningItems: [FolioItem]
     var pendingProposals: [ChangeProposal]
     var resurface: ResurfaceBrief
     var allItems: [FolioItem]
@@ -445,27 +465,39 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
     }
 
     /// 私密附件只留编号和类型。写进磁盘的缓存一律用这份，上锁后内存里也换成这份。
-    /// 附件自己、所在条目、来源记录，有一处私密就算；对应记录正文里如果带着这些文件名，也一并遮掉。
+    /// 附件自己、所在条目、来源记录有一处私密就算；对应记录与条目里带有的文件名或自动占位也一并遮掉，即使附件列表被截断。
     func concealingAttachments() -> WorkspaceSnapshot {
-        guard let attachments else { return self }
         let parents = Set(mergedItems().filter(\.isPrivate).map(\.id) + mergedCaptures().filter(\.isPrivate).map(\.id))
         var captureNames: [String: [String]] = [:]
+        var itemNames: [String: [String]] = [:]
         var copy = self
-        copy.attachments = attachments.map { record in
-            let isPrivate = record.isPrivate || [record.itemId, record.captureId].contains { $0.map(parents.contains) == true }
-            if isPrivate, let captureId = record.captureId {
-                captureNames[captureId, default: []].append(record.filename)
-            }
-            return isPrivate ? record.concealed : record
-        }
-        if !captureNames.isEmpty {
-            copy.rawCaptures = copy.rawCaptures.map { capture in
-                captureNames[capture.id].map { capture.concealing(filenames: $0) } ?? capture
-            }
-            copy.allCaptures = copy.allCaptures.map { capture in
-                captureNames[capture.id].map { capture.concealing(filenames: $0) } ?? capture
+        if let attachments {
+            copy.attachments = attachments.map { record in
+                let isPrivate = record.isPrivate || [record.itemId, record.captureId].contains { $0.map(parents.contains) == true }
+                if isPrivate {
+                    if let captureId = record.captureId { captureNames[captureId, default: []].append(record.filename) }
+                    if let itemId = record.itemId { itemNames[itemId, default: []].append(record.filename) }
+                }
+                return isPrivate ? record.concealed : record
             }
         }
+        func conceal(_ capture: RawCapture) -> RawCapture {
+            guard capture.isPrivate || captureNames[capture.id] != nil else { return capture }
+            return capture.concealing(filenames: captureNames[capture.id] ?? [])
+        }
+        func conceal(_ item: FolioItem) -> FolioItem {
+            let names = (itemNames[item.id] ?? []) + (item.sourceCaptureId.flatMap { captureNames[$0] } ?? [])
+            guard item.isPrivate || !names.isEmpty else { return item }
+            return item.concealing(filenames: names)
+        }
+        copy.rawCaptures = copy.rawCaptures.map(conceal)
+        copy.allCaptures = copy.allCaptures.map(conceal)
+        copy.allItems = copy.allItems.map(conceal)
+        copy.todayItems = copy.todayItems.map(conceal)
+        copy.eveningItems = copy.eveningItems.map(conceal)
+        copy.resurface.morningCarryover = copy.resurface.morningCarryover.map(conceal)
+        copy.resurface.staleNudges = copy.resurface.staleNudges.map(conceal)
+        copy.resurface.forgottenGems = copy.resurface.forgottenGems.map(conceal)
         return copy
     }
 }

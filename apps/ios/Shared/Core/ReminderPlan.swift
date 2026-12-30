@@ -162,8 +162,9 @@ struct ReminderPlan: Equatable, Sendable {
     ///   服务端的名单从最早的排起，不排除过点还没关的条目，攒多了会把后面的挤出去，这时也用它补回来。
     /// - snoozes: 还没送达的推迟，按推迟后的时间排。
     /// - placed: 系统里已经排着的，名单不全时用来找回推迟过的条目。
+    /// - excludedFromFallback: 刚撤回但结果不确定（如超时）的条目，在服务器重新核实前不从旧 `known` 补排。
     init(_ upcoming: [UpcomingReminderItem], workspace: String, known: [FolioItem] = [], lists: [ListBucket] = [],
-         snoozes: [QueuedReminderAction] = [], placed: [Entry] = [], now: Date = Date()) {
+         snoozes: [QueuedReminderAction] = [], placed: [Entry] = [], excludedFromFallback: Set<String> = [], now: Date = Date()) {
         let local = Dictionary(known.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let waiting = Dictionary(snoozes.filter { $0.kind == .snooze }.map { ($0.itemId, $0) }, uniquingKeysWith: { _, last in last })
         var seen = Set<String>()
@@ -177,7 +178,7 @@ struct ReminderPlan: Equatable, Sendable {
         }
         let isPartial = upcoming.count >= Self.serverLimit
         if isPartial {
-            for item in known where !item.status.isClosed {
+            for item in known where !item.status.isClosed && !excludedFromFallback.contains(item.id) {
                 guard let remindAt = item.remindAt, seen.insert(item.id).inserted else { continue }
                 sources.append(Source(id: item.id, title: item.title, visibility: item.visibility, remindAt: remindAt,
                                       rule: item.recurrenceRule, listSlug: item.listSlug))

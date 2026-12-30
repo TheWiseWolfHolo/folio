@@ -94,7 +94,10 @@ struct QueuedAttachment: Codable, Equatable, Identifiable, Sendable {
         copy.filename = AttachmentRecord.concealedName
         return copy
     }
-    func belongs(to workspace: String?) -> Bool { self.workspace == nil || self.workspace == workspace }
+    func belongs(to workspace: String?) -> Bool {
+        if itemId != nil { return self.workspace != nil && self.workspace == workspace }
+        return self.workspace == nil || self.workspace == workspace
+    }
 }
 
 enum AttachmentOwner: Equatable, Sendable {
@@ -282,8 +285,8 @@ struct AttachmentOutbox: Sendable {
             }
             guard leases.claim(listed.id, owner: owner) else { continue }
             defer { leases.release(listed.id, owner: owner) }
-            // 领到租约后重新读一遍，别的进程可能刚传完。
-            guard var queued = pendingFolder.load(listed.id) else { continue }
+            // 领到租约后重新读一遍，别的进程可能刚传完，或工作区不再匹配。
+            guard var queued = pendingFolder.load(listed.id), queued.belongs(to: workspace) else { continue }
             guard let data = data(of: queued.id) else {
                 // 文件还在、只是锁着读不到，等解锁再传。
                 if !FileManager.default.fileExists(atPath: blob(queued.id).path(percentEncoded: false)) {

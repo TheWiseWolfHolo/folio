@@ -103,8 +103,10 @@ struct SharedContent: Sendable {
     var imageCount = 0
 
     var body: String {
+        // 纯图片分享时，系统常把图片文件名放进 attributedTitle，避免预填进正文绕过私密占位。
+        let includeTitle = url != nil || text != nil || images.isEmpty
         var parts: [String] = []
-        for part in [title, text, url] {
+        for part in [includeTitle ? title : nil, text, url] {
             guard let clean = part?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty,
                   !parts.contains(where: { $0.contains(clean) }) else { continue }
             // 有些 App 的标题就是正文的开头，留完整的那份。

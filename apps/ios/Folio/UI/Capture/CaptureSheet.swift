@@ -24,21 +24,32 @@ struct CaptureSheet: View {
     @State private var isAbandoning = false
     /// 草稿的附件读不回来，只能丢掉附件接着写。
     @State private var isDraftDamaged = false
-    /// 打开面板时的工作区代次，切工作区后晚到的选图或录音不能再并进来。
-    @State private var openedEpoch: Int?
+    /// 最近一次把草稿写进磁盘是否失败。解锁后如果磁盘仍然不可写，也绝不静默丢掉文字或附件。
+    @State private var hasUnpersistedDraft = false
+    /// 打开面板时的工作区与代次，跨过听写或选图后绝不写进别的工作区。
+    @State private var openedAnchor: WorkspaceAnchor?
+    @State private var saveTask: Task<Void, Never>?
     @FocusState private var isTyping: Bool
+
+    private struct WorkspaceAnchor: Equatable {
+        let workspace: String?
+        let epoch: Int
+    }
 
     private var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var isBlank: Bool { isEmpty && attachments.isEmpty }
     /// 上锁后磁盘写盘失败、只留在内存里的草稿，关掉会直接丢失。
-    private var hasMemoryOnlyDraft: Bool { isLocked && (!attachments.isEmpty || !isEmpty) }
+    private var hasMemoryOnlyDraft: Bool { isLocked && (hasUnpersistedDraft || !attachments.isEmpty || !isEmpty) }
+    private var needsCloseConfirm: Bool {
+        Self.shouldConfirmClose(hasAttachments: !attachments.isEmpty, isLocked: isLocked, hasUnpersistedDraft: hasUnpersistedDraft || hasMemoryOnlyDraft)
+    }
     private var hints: CaptureHints { CaptureHints(text) }
     private var isEffectivelyPrivate: Bool { isPrivate || hints.isPrivate }
     private var draftFile: SnapshotFile<CaptureDraft>? { model.credential.map { CaptureDraft.file(workspace: $0.workspace) } }
     private var draftAttachments: DraftAttachments? { model.credential.map { DraftAttachments(workspace: $0.workspace) } }
 
-    nonisolated static func shouldConfirmClose(hasAttachments: Bool, isLocked: Bool, hasMemoryOnlyDraft: Bool) -> Bool {
-        hasMemoryOnlyDraft || (!isLocked && hasAttachments)
+    nonisolated static func shouldConfirmClose(hasAttachments: Bool, isLocked: Bool, hasUnpersistedDraft: Bool) -> Bool {
+        hasUnpersistedDraft || (!isLocked && hasAttachments)
     }
 
     var body: some View {
@@ -55,33 +66,40 @@ struct CaptureSheet: View {
                     Button("收起", systemImage: "xmark") { Task { await close() } }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("存下", systemImage: "checkmark") { Task { await save() } }
+                    Button("存下", systemImage: "checkmark") { startSave() }
                         .disabled(isBlank && !recorder.isRecording || isSaving || isLocked)
                 }
             }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        // 带着附件或内存里还有没落盘的草稿时先问一句，不让一划就关。
-        .interactiveDismissDisabled(!attachments.isEmpty || recorder.isRecording || hasMemoryOnlyDraft)
+        // 带着附件或草稿尚未成功落盘时先问一句，不让一划就关。
+        .interactiveDismissDisabled(!attachments.isEmpty || recorder.isRecording || hasUnpersistedDraft || hasMemoryOnlyDraft)
+        .onAppear { pinWorkspace() }
         .attachmentSources(photos: $isPickingPhotos, files: $isPickingFiles, limit: AttachmentDraft.maxCount - attachments.count, epoch: model.epoch) { drafts, refusal in
-            guard openedEpoch == nil || openedEpoch == model.epoch else { return }
+            guard isSameWorkspace else { return }
             problem = refusal
             add(drafts)
         }
-        .confirmationDialog(hasMemoryOnlyDraft ? "未落盘的私密草稿还没存" : "附件还没存", isPresented: $isAbandoning, titleVisibility: .visible) {
+        .confirmationDialog(hasUnpersistedDraft || hasMemoryOnlyDraft ? "未落盘的草稿还没存" : "附件还没存", isPresented: $isAbandoning, titleVisibility: .visible) {
             if hasMemoryOnlyDraft {
                 Button("存进收件箱") { if stashDraft() { dismiss() } }
                 Button("验证后接着写") { Task { await unlockDraft() } }
                 Button("放弃未存内容", role: .destructive) {
-                    text = ""
-                    before = ""
-                    attachments = []
+                    abandonMemoryDraft()
                     dismiss()
                 }
                 Button("先不关", role: .cancel) {}
+            } else if hasUnpersistedDraft {
+                Button("存下") { startSave() }
+                Button("重试留作草稿") { if keepDraft() { dismiss() } }
+                Button("放弃未存内容", role: .destructive) {
+                    abandonMemoryDraft()
+                    dismiss()
+                }
+                Button("继续编辑", role: .cancel) {}
             } else {
-                Button("存下") { Task { await save() } }
+                Button("存下") { startSave() }
                 Button("留作草稿") { if keepDraft() { dismiss() } }
                 Button("不要附件", role: .destructive) {
                     attachments = []
@@ -90,10 +108,14 @@ struct CaptureSheet: View {
                 Button("继续编辑", role: .cancel) {}
             }
         } message: {
-            Text(hasMemoryOnlyDraft ? "手机存储刚才写不进去，这份内容只在内存里，直接关掉会丢失。" : "留作草稿时，文字和附件都在这台手机里，下次打开接着写。")
+            Text(hasUnpersistedDraft || hasMemoryOnlyDraft ? "手机存储刚才写不进去，这份内容只在内存里，直接关掉会丢失。" : "留作草稿时，文字和附件都在这台手机里，下次打开接着写。")
         }
         .task { await begin() }
-        .onChange(of: model.epoch) { recorder.cancel() }
+        .onChange(of: model.epoch) {
+            saveTask?.cancel()
+            saveTask = nil
+            recorder.cancel()
+        }
         .onChange(of: seed) { _, next in
             if let target = next.target { self.target = target }
             if next.dictate, !isLocked, !speech.isRecording { Task { await dictate() } }
@@ -114,6 +136,8 @@ struct CaptureSheet: View {
             }
         }
         .onDisappear {
+            saveTask?.cancel()
+            saveTask = nil
             recorder.cancel()
             Task { await speech.stop() }
         }
@@ -219,8 +243,33 @@ struct CaptureSheet: View {
 
     // MARK: 动作
 
+    private var isSameWorkspace: Bool {
+        guard let openedAnchor else { return true }
+        return openedAnchor.epoch == model.epoch && openedAnchor.workspace == model.credential?.workspace
+    }
+
+    private func pinWorkspace() {
+        if openedAnchor == nil { openedAnchor = WorkspaceAnchor(workspace: model.credential?.workspace, epoch: model.epoch) }
+    }
+
+    private func abandonMemoryDraft() {
+        text = ""
+        before = ""
+        attachments = []
+        hasUnpersistedDraft = false
+    }
+
+    private func startSave() {
+        guard !isSaving else { return }
+        saveTask?.cancel()
+        saveTask = Task {
+            await save()
+            saveTask = nil
+        }
+    }
+
     private func begin() async {
-        openedEpoch = model.epoch
+        pinWorkspace()
         if let target = seed.target { self.target = target }
         if isBlank {
             let draft = draftFile?.load()
@@ -274,23 +323,34 @@ struct CaptureSheet: View {
 
     /// 选图和录音可能在上锁之后才交回来，这时直接并进磁盘上的草稿。
     private func add(_ drafts: [AttachmentDraft]) {
-        guard !drafts.isEmpty, openedEpoch == nil || openedEpoch == model.epoch else { return }
+        guard !drafts.isEmpty, isSameWorkspace else { return }
         if isLocked, let draftAttachments, let stored = try? draftAttachments.load(),
            (try? draftAttachments.save(Array((stored + drafts).prefix(AttachmentDraft.maxCount)))) != nil { return }
         attachments += drafts.prefix(max(0, AttachmentDraft.maxCount - attachments.count))
+        if isLocked { hasUnpersistedDraft = true }
     }
 
     /// 不看内容也能腾出面板。草稿按私密存好，写不进去就原样留着。
     @discardableResult
     private func stashDraft() -> Bool {
+        pinWorkspace()
+        guard let anchor = openedAnchor, isSameWorkspace else {
+            problem = "工作区已经切换，这份草稿没有转存"
+            return false
+        }
         let content = isEmpty ? draftFile?.load()?.text ?? "" : text
         do {
             let stored = try draftAttachments?.load() ?? [], known = Set(stored.map(\.id))
             let files = Array((stored + attachments.filter { !known.contains($0.id) }).prefix(AttachmentDraft.maxCount))
             if !content.isEmpty || !files.isEmpty {
                 try model.capture(QueuedCapture(rawText: content.isEmpty ? AttachmentTray.caption(files, isPrivate: true) : content, sourceChannel: "ios",
-                                                isPrivate: true, hasAttachments: !files.isEmpty), attachments: files)
+                                                isPrivate: true, hasAttachments: !files.isEmpty), attachments: files,
+                                  expectedWorkspace: anchor.workspace, expectedEpoch: anchor.epoch)
             }
+        } catch is HeadlessActions.WorkspaceChanged {
+            problem = "工作区已经切换，这份草稿没有转存"
+            Haptics.warning()
+            return false
         } catch {
             problem = "草稿没能存进收件箱，还在原处"
             Haptics.warning()
@@ -298,6 +358,7 @@ struct CaptureSheet: View {
         }
         clearDraft()
         isDraftDamaged = false
+        hasUnpersistedDraft = false
         text = ""
         attachments = []
         before = ""
@@ -324,7 +385,7 @@ struct CaptureSheet: View {
     private func close() async {
         await speech.stop()
         recorder.stop()
-        if Self.shouldConfirmClose(hasAttachments: !attachments.isEmpty, isLocked: isLocked, hasMemoryOnlyDraft: hasMemoryOnlyDraft) {
+        if needsCloseConfirm {
             isAbandoning = true
         } else {
             dismiss()
@@ -333,15 +394,15 @@ struct CaptureSheet: View {
 
     /// 听写和录音都要用话筒，同时只开一个。
     private func record() {
-        let anchor = openedEpoch ?? model.epoch
-        if openedEpoch == nil { openedEpoch = anchor }
+        pinWorkspace()
+        guard let anchor = openedAnchor else { return }
         Task {
             await speech.stop()
             isTyping = false
             problem = nil
             Haptics.tap()
             await recorder.start { draft in
-                guard anchor == model.epoch else { return }
+                guard anchor.epoch == model.epoch, anchor.workspace == model.credential?.workspace else { return }
                 add([draft])
             }
         }
@@ -349,13 +410,17 @@ struct CaptureSheet: View {
 
     private func save() async {
         guard !isSaving else { return }
+        pinWorkspace()
+        guard let anchor = openedAnchor, isSameWorkspace else { return }
         isSaving = true
         defer { isSaving = false }
         if speech.isRecording {
             await speech.stop()
+            guard !Task.isCancelled, anchor.epoch == model.epoch, anchor.workspace == model.credential?.workspace else { return }
             applySpeech()
         }
         recorder.stop()
+        guard !Task.isCancelled, anchor.epoch == model.epoch, anchor.workspace == model.credential?.workspace else { return }
         guard !isBlank, !isLocked else { return }
         let hints = self.hints
         let content = isEmpty ? AttachmentTray.caption(attachments, isPrivate: isEffectivelyPrivate) : text
@@ -366,13 +431,17 @@ struct CaptureSheet: View {
                                     sourceChannel: usedVoice ? "ios_voice" : "ios", isPrivate: isPrivate,
                                     target: target.horizon ?? hints.horizon, hints: isEmpty ? nil : hints, hasAttachments: !attachments.isEmpty)
         do {
-            try model.capture(capture, attachments: attachments)
+            try model.capture(capture, attachments: attachments, expectedWorkspace: anchor.workspace, expectedEpoch: anchor.epoch)
+        } catch is HeadlessActions.WorkspaceChanged {
+            problem = "工作区已经切换，内容没有存进新工作区"
+            return Haptics.warning()
         } catch {
             problem = "手机存储写不进去，内容还在这里，先别关"
             return Haptics.warning()
         }
         text = ""
         attachments = []
+        hasUnpersistedDraft = false
         clearDraft()
         Haptics.success()
         dismiss()
@@ -394,6 +463,7 @@ struct CaptureSheet: View {
         guard !isLocked, let draftAttachments else { return false }
         do { try draftAttachments.save(attachments) } catch {
             problem = "附件没能写进手机存储，先别关"
+            hasUnpersistedDraft = !isBlank
             return false
         }
         return keepText()
@@ -404,14 +474,19 @@ struct CaptureSheet: View {
         guard !isLocked, let draftFile else { return false }
         if isBlank {
             draftFile.clear()
+            hasUnpersistedDraft = false
             return true
         }
-        return (try? draftFile.save(CaptureDraft(text: text, isMarkedPrivate: isPrivate))) != nil
+        let saved = (try? draftFile.save(CaptureDraft(text: text, isMarkedPrivate: isPrivate))) != nil
+        hasUnpersistedDraft = !saved
+        if !saved { problem = "草稿没能写进手机存储，先别关" }
+        return saved
     }
 
     private func clearDraft() {
         draftFile?.clear()
         draftAttachments?.clear()
+        hasUnpersistedDraft = false
     }
 }
 

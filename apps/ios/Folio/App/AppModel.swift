@@ -93,6 +93,8 @@ final class AppModel {
     @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var flushes = 0
     @ObservationIgnored private var fileWork: Task<Void, Never>?
+    /// 刚撤回提醒但写入结果不确定（如超时/5xx）的条目，在从服务端重新核实前绝不通过旧快照补排。
+    @ObservationIgnored private var unverifiedReminderIds: Set<String> = []
 
     private init() {
         credential = KeychainVault.load()
@@ -323,6 +325,7 @@ final class AppModel {
         isFocusPresented = false
         tab = .today
         attachmentProblem = nil
+        unverifiedReminderIds = []
         clearWorkspace()
         await reminders.clear()
         await OutboxCourier.shared.stop()
@@ -383,6 +386,7 @@ final class AppModel {
             // 取快照期间本机又改了东西，这份可能是旧的。改动结束时会再取一次。
             guard changes == before, changesInFlight == 0 else { return }
             let saved = CachedWorkspace(server: credential.server, snapshot: fresh, extraItems: extra, savedAt: Date())
+            unverifiedReminderIds = []
             show(saved)
             persist(saved)
             Task { await syncReminders() }
@@ -436,8 +440,12 @@ final class AppModel {
 
     // MARK: 记录
 
-    /// 落盘成功就返回，网络上的事在后台做。写不进磁盘时抛错，输入留在界面上。
-    func capture(_ capture: QueuedCapture, attachments: [AttachmentDraft] = []) throws {
+    /// 落盘成功就返回，网络上的事在后台做。写不进磁盘或已切工作区时抛错，输入留在界面上。
+    func capture(_ capture: QueuedCapture, attachments: [AttachmentDraft] = [],
+                 expectedWorkspace: String? = nil, expectedEpoch: Int? = nil) throws {
+        if let expectedEpoch, epoch != expectedEpoch || credential?.workspace != expectedWorkspace {
+            throw HeadlessActions.WorkspaceChanged()
+        }
         try HeadlessActions.stage(capture, attachments: attachments, workspace: credential?.workspace)
         awaiting.insert(capture.idempotencyKey)
         reloadOutbox()
@@ -611,21 +619,29 @@ final class AppModel {
 
     func syncReminders(force: Bool = false) async {
         guard let api, let workspace = credential?.workspace, let snapshot else { return }
-        await reminders.sync(.init(api: api, workspace: workspace, rev: snapshot.rev, items: items, lists: lists, zone: zone), force: force)
+        await reminders.sync(.init(api: api, workspace: workspace, rev: snapshot.rev, items: items, lists: lists,
+                                   zone: zone, unverified: unverifiedReminderIds), force: force)
     }
 
     func snooze(_ item: FolioItem, _ preset: ReminderPreset) async {
         guard let api, busy.insert(item.id).inserted,
-              let result = await change({ try await api.snoozeReminder(item.id, .preset(preset)) }) else { return }
+              let result = await change({ try await api.snoozeReminder(item.id, .preset(preset), etag: item.etag) }) else { return }
         busy.remove(item.id)
         switch result {
         case .success(let saved):
+            unverifiedReminderIds.remove(saved.id)
             replace(saved)
             Haptics.success()
             let moment = WireDate.parse(saved.remindAt).map { ReminderAssurance.moment($0) } ?? preset.label
             say("\(moment) 再提醒", .done)
             if reminders.permission == .notAsked { _ = await reminders.requestPermission() }
-        case .failure(let error): fail(error)
+        case .failure(let error):
+            if let apiError = error as? FolioAPIError, apiError.isConflict {
+                say("这一条刚在别处改过，请刷新后再推迟", .problem)
+                Task { await refresh() }
+            } else {
+                fail(error)
+            }
         }
     }
 
@@ -810,16 +826,25 @@ final class AppModel {
         busy.remove(item.id)
         switch result {
         case .success(.saved(let saved)):
+            unverifiedReminderIds.remove(saved.id)
             replace(saved)
             return ItemEditReply(item: saved, nextOccurrenceItemId: await editor.next)
         case .success(.superseded(let latest)):
+            unverifiedReminderIds.remove(latest.id)
             replace(latest)
             Haptics.warning()
             say("别处刚把它改成了「\(latest.status.isClosed ? latest.status.label : latest.horizon.label)」，这次没有覆盖", .problem)
             return nil
         case .failure(let error):
+            let withdrew = ReminderPlan.mustWithdraw(from: original, to: next)
             replace(original)
-            if ReminderPlan.mayRestore(patch: patch, after: error) { restoreReminder(original.id) }
+            if withdrew {
+                if ReminderPlan.mayRestore(patch: patch, after: error) {
+                    restoreReminder(original.id)
+                } else {
+                    unverifiedReminderIds.insert(original.id)
+                }
+            }
             fail(error)
             return nil
         }
@@ -836,10 +861,17 @@ final class AppModel {
         guard let result = await change({ try await api.editItem(id, patch: patch, etag: etag) }) else { throw CancellationError() }
         do {
             let reply = try result.get()
+            unverifiedReminderIds.remove(reply.item.id)
             replace(reply.item)
             return reply
         } catch {
-            if withdrew, ReminderPlan.mayRestore(patch: patch, after: error) { restoreReminder(id) }
+            if withdrew {
+                if ReminderPlan.mayRestore(patch: patch, after: error) {
+                    restoreReminder(id)
+                } else {
+                    unverifiedReminderIds.insert(id)
+                }
+            }
             throw error
         }
     }
@@ -927,6 +959,7 @@ final class AppModel {
         let started = epoch
         let latest = try await api.item(id)
         guard started == epoch else { throw CancellationError() }
+        unverifiedReminderIds.remove(latest.id)
         if changesInFlight == 0 { replace(latest) }
         return latest
     }
