@@ -91,6 +91,20 @@
         "updatedAt": "2026-12-30T11:30:00.202Z"
       }
     ],
-    "annotations": []
+    "annotations": [
+      {
+        "id": "ann_01MB3BDMWAQ7TSE48ZEKXSNA1H",
+        "targetType": "item",
+        "targetId": "itm_01MB3BDMVWY5ZJHFQPQGT091M3",
+        "kind": "agent_note",
+        "content": "上次失败在权限",
+        "meta": {},
+        "confidence": 0.7,
+        "authorActorId": "act_01MB3BDMT3TRW8DPGT6V0YMRN6",
+        "runId": "run_01MB3BDMWAQ7TSE48ZEKXSNA1F",
+        "status": "active",
+        "createdAt": "2026-12-30T11:30:00.208Z"
+      }
+    ]
   }
 }

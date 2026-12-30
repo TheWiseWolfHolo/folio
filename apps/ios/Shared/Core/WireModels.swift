@@ -198,7 +198,7 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
             result = result.replacingOccurrences(of: name, with: concealedName)
         }
         result = result.replacingOccurrences(
-            of: #"(?m)^(?:\d+\s*个)?(?:附件|分享的图片)：[^\n]+"#,
+            of: #"(?m)^(?:\d+\s*个)?(?:附件|分享的图片)：[^\r\n]+"#,
             with: concealedName,
             options: .regularExpression
         )
