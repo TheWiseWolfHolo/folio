@@ -150,7 +150,7 @@ private struct ErrorReply: Decodable {
 }
 
 /// 令牌接口不该发生跳转。遇到 3xx 原样返回，避免跟到 Access 登录页后把 HTML 当成功响应。
-private final class RedirectRefuser: NSObject, URLSessionTaskDelegate {
+final class RedirectRefuser: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? {
         nil
@@ -162,17 +162,20 @@ struct FolioAPI: Sendable {
     let token: String
     private let session: URLSession
 
-    static let sharedSession: URLSession = {
+    /// 单次请求的总时长要短于离线队列的租约。
+    static let sharedSession = makeSession(requestTimeout: 20, resourceTimeout: 40)
+
+    /// 不存 Cookie，也不落缓存。
+    static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        // 单次请求的总时长要短于离线队列的租约。
-        config.timeoutIntervalForResource = 40
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
-    }()
+    }
 
     init(server: URL, token: String, session: URLSession = FolioAPI.sharedSession) {
         self.server = server

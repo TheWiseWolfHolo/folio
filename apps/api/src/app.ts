@@ -27,6 +27,17 @@ import type { RealtimeHub } from './realtime.js';
 
 export type RealtimeMode = 'sse' | 'ws' | 'poll';
 
+export interface ReleaseObjectResult {
+  body: ReadableStream<Uint8Array> | Uint8Array | ArrayBuffer;
+  contentType?: string;
+  size?: number;
+  etag?: string;
+}
+
+export interface ReleasesBucketStore {
+  get(key: string): Promise<ReleaseObjectResult | null>;
+}
+
 export interface FolioAppDeps {
   engine: FolioEngine;
   tokenPepper: string;
@@ -45,6 +56,8 @@ export interface FolioAppDeps {
   realtimeMode?: RealtimeMode;
   /** Authenticated WebSocket upgrade hook (used by Cloudflare Workers Durable Object). */
   onWebSocketUpgrade?: (request: Request, principal: AuthPrincipal) => Promise<Response>;
+  /** Optional private R2 bucket store (`folio-releases`) for authenticated self-updates. */
+  releasesStore?: ReleasesBucketStore;
 }
 
 const SESSION_COOKIE_NAME = 'folio_session';
@@ -729,6 +742,78 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     assertHumanOnly(principal!, 'export:all');
     const objects = await engine.archive.listPrefix('backups/', 50);
     return c.json({ ok: true, backend: engine.archive.backendName, objects });
+  });
+
+  // ==================== PRIVATE R2 SELF-UPDATE CHANNEL (OWNER-ONLY) ====================
+
+  const UPDATE_PLATFORMS = new Set(['ios', 'windows']);
+  const UPDATE_PKG_PATTERN = /^folio-(ios|windows)-v[0-9]+(?:\.[0-9]+)*-b[1-9][0-9]*\.(ipa|exe|msi|zip)$/;
+
+  app.get('/api/v1/updates/:platform/latest.json', async (c) => {
+    const principal = await resolvePrincipal(c);
+    if (!isOwnerPrincipal(principal!)) {
+      throw new FolioError({
+        message: 'Self-update channel requires an owner session or full owner device PAT.',
+        type: 'human_only_action',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+    const platform = c.req.param('platform');
+    if (!UPDATE_PLATFORMS.has(platform)) {
+      throw new FolioError({ message: 'Unsupported update platform.', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
+    if (!deps.releasesStore) {
+      throw new FolioError({ message: 'No release update source configured.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    const obj = await deps.releasesStore.get(`${platform}/latest.json`);
+    if (!obj) {
+      throw new FolioError({ message: 'No release published yet for this platform.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    const headers = new Headers();
+    headers.set('Content-Type', 'application/json; charset=utf-8');
+    headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (typeof obj.size === 'number') headers.set('Content-Length', String(obj.size));
+    if (obj.etag) headers.set('ETag', obj.etag);
+    return new Response(obj.body as ConstructorParameters<typeof Response>[0], { status: 200, headers });
+  });
+
+  app.get('/api/v1/updates/:platform/packages/:filename', async (c) => {
+    const principal = await resolvePrincipal(c);
+    if (!isOwnerPrincipal(principal!)) {
+      throw new FolioError({
+        message: 'Self-update package download requires an owner session or full owner device PAT.',
+        type: 'human_only_action',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+    const platform = c.req.param('platform');
+    const filename = c.req.param('filename');
+    const match = UPDATE_PKG_PATTERN.exec(filename);
+    if (!UPDATE_PLATFORMS.has(platform) || !match || match[1] !== platform) {
+      throw new FolioError({ message: 'Invalid update package path.', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
+    if (platform === 'ios' && match[2] !== 'ipa') {
+      throw new FolioError({ message: 'iOS updates must be .ipa packages.', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
+    if (platform === 'windows' && match[2] === 'ipa') {
+      throw new FolioError({ message: 'Windows updates cannot be .ipa packages.', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
+    if (!deps.releasesStore) {
+      throw new FolioError({ message: 'No release update source configured.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    const obj = await deps.releasesStore.get(`${platform}/packages/${filename}`);
+    if (!obj) {
+      throw new FolioError({ message: 'Update package not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    const headers = new Headers();
+    headers.set('Content-Type', obj.contentType || 'application/octet-stream');
+    headers.set('Cache-Control', 'private, max-age=300');
+    headers.set('Content-Disposition', `attachment; filename="${filename}"`);
+    if (typeof obj.size === 'number') headers.set('Content-Length', String(obj.size));
+    if (obj.etag) headers.set('ETag', obj.etag);
+    return new Response(obj.body as ConstructorParameters<typeof Response>[0], { status: 200, headers });
   });
 
   // ==================== STATELESS STREAMABLE HTTP MCP (`/mcp`) ====================

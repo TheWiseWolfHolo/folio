@@ -99,8 +99,13 @@ private struct FolioToolbar: ViewModifier {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { model.present(.security) } label: {
                     Image(systemName: model.settings?.agentWritesEnabled == false ? "shield.slash" : "shield")
+                        .overlay(alignment: .topTrailing) {
+                            if model.availableUpdate != nil {
+                                Circle().fill(Palette.signal).frame(width: 7, height: 7).offset(x: 3, y: -2)
+                            }
+                        }
                 }
-                .accessibilityLabel("安全与同步")
+                .accessibilityLabel(model.availableUpdate == nil ? "安全与同步" : "安全与同步，有新版本可用")
             }
         }
     }

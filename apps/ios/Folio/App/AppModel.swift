@@ -64,6 +64,7 @@ final class AppModel {
     var pairProblem: String?
 
     let gate = BiometricGate()
+    let updates = UpdateCenter()
 
     @ObservationIgnored private let cache = SnapshotFile<CachedWorkspace>(
         file: URL.applicationSupportDirectory.appending(path: "Workspace/snapshot.json"),
@@ -97,6 +98,7 @@ final class AppModel {
 
     var api: FolioAPI? { credential.map { FolioAPI($0) } }
     var settings: WorkspaceSettings? { snapshot?.settings }
+    var availableUpdate: FolioReleaseManifest? { updates.available }
     var mode: FocusMode { settings?.focusMode ?? .standard }
     var lists: [ListBucket] { snapshot?.lists ?? [] }
     var rawCaptures: [RawCapture] { captures.filter { $0.triageState == .raw } }
@@ -125,6 +127,7 @@ final class AppModel {
             if snapshot == nil, let saved, saved.server == credential.server { show(saved) }
         }
         connect()
+        if let api { Task { await updates.checkQuietly(api) } }
         FocusController.shared.resume()
         await flush()
         await refresh()
@@ -262,6 +265,7 @@ final class AppModel {
         gate.lock()
         FocusController.shared.end()
         disconnect()
+        updates.reset()
         refreshTask?.cancel()
         refreshTask = nil
         syncDelay?.cancel()

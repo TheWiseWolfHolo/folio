@@ -32,6 +32,7 @@ interface ExecutionContextLike {
 export interface CloudflareWorkerEnv {
   DB: CloudflareD1Database;
   ARCHIVE?: CloudflareR2Bucket;
+  RELEASES?: CloudflareR2Bucket;
   ASSETS?: { fetch(req: Request): Promise<Response> };
   SYNC_HUB?: DurableObjectNamespaceLike;
   FOLIO_TOKEN_PEPPER: string;
@@ -197,6 +198,28 @@ async function buildWorkerRuntime(env: CloudflareWorkerEnv, ctx?: ExecutionConte
       ? async (req: Request) => {
           const id = env.SYNC_HUB!.idFromName('default');
           return env.SYNC_HUB!.get(id).fetch(req);
+        }
+      : undefined,
+    releasesStore: env.RELEASES
+      ? {
+          async get(key: string) {
+            const obj = await env.RELEASES!.get(key);
+            if (!obj) return null;
+            const raw = obj as unknown as {
+              body?: ReadableStream<Uint8Array>;
+              arrayBuffer(): Promise<ArrayBuffer>;
+              size?: number;
+              httpMetadata?: { contentType?: string };
+              httpEtag?: string;
+            };
+            const body = raw.body ?? (await raw.arrayBuffer());
+            return {
+              body,
+              size: typeof raw.size === 'number' ? raw.size : undefined,
+              contentType: raw.httpMetadata?.contentType,
+              etag: raw.httpEtag,
+            };
+          },
         }
       : undefined,
   });

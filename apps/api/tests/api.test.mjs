@@ -263,6 +263,19 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
       allowLocalOwnerBypass: false,
       realtimeMode: 'ws',
       onWebSocketUpgrade: async () => new Response('ws-ok', { status: 200 }),
+      releasesStore: {
+        async get(key) {
+          if (key === 'ios/latest.json') {
+            const bytes = new TextEncoder().encode(JSON.stringify({ schemaVersion: 1, platform: 'ios', build: 2 }));
+            return { body: bytes, size: bytes.byteLength, contentType: 'application/json' };
+          }
+          if (key === 'ios/packages/folio-ios-v1.0.0-b2.ipa') {
+            const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+            return { body: bytes, size: bytes.byteLength, contentType: 'application/octet-stream' };
+          }
+          return null;
+        },
+      },
     });
     const wsUnauth = await wsApp.request('https://folio.example.com/api/v1/ws', {
       headers: { Upgrade: 'websocket', Origin: 'https://folio.example.com' },
@@ -361,6 +374,32 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
       }),
     });
     assert.equal(escalateRes.status, 403);
+
+    // 16. Private R2 self-update channel: owner-only, strict filename/platform validation, no-store manifest
+    const updUnauth = await wsApp.request('https://folio.example.com/api/v1/updates/ios/latest.json');
+    assert.equal(updUnauth.status, 401);
+    const updAgent = await wsApp.request('https://folio.example.com/api/v1/updates/ios/latest.json', {
+      headers: { Authorization: `Bearer ${agentBearer}` },
+    });
+    assert.equal(updAgent.status, 403);
+    const updRestricted = await wsApp.request('https://folio.example.com/api/v1/updates/ios/latest.json', {
+      headers: { Authorization: `Bearer ${restrictedPat.plaintextToken}` },
+    });
+    assert.equal(updRestricted.status, 403);
+    const updManifest = await wsApp.request('https://folio.example.com/api/v1/updates/ios/latest.json', {
+      headers: { Authorization: `Bearer ${devicePat.plaintextToken}` },
+    });
+    assert.equal(updManifest.status, 200);
+    assert.ok((updManifest.headers.get('cache-control') || '').includes('no-store'));
+    const updBadPkg = await wsApp.request('https://folio.example.com/api/v1/updates/ios/packages/folio-windows-v1.0.0-b2.exe', {
+      headers: { Authorization: `Bearer ${devicePat.plaintextToken}` },
+    });
+    assert.equal(updBadPkg.status, 400);
+    const updPkg = await wsApp.request('https://folio.example.com/api/v1/updates/ios/packages/folio-ios-v1.0.0-b2.ipa', {
+      headers: { Authorization: `Bearer ${devicePat.plaintextToken}` },
+    });
+    assert.equal(updPkg.status, 200);
+    assert.equal(updPkg.headers.get('content-length'), '4');
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

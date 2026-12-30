@@ -23,6 +23,7 @@ struct SecuritySheet: View {
                     privacySection
                     tokenSection
                     backupSection
+                    UpdateSection()
                     unpairSection
                 }
                 .listRowBackground(Palette.surface.opacity(0.7))
