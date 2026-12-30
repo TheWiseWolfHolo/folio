@@ -18,6 +18,8 @@ export const AGENT_SCOPES = [
   'tasks:complete',
   'tasks:archive',
   'lists:manage',
+  'billing:read',
+  'billing:write',
   'proposals:create',
   'proposals:read',
   'runs:rollback',
@@ -35,6 +37,7 @@ export const HUMAN_ONLY_SCOPES = [
 
 export const ALL_SCOPES = [...AGENT_SCOPES, ...HUMAN_ONLY_SCOPES] as const;
 export type Scope = (typeof ALL_SCOPES)[number];
+export type TokenScope = Scope;
 export type AgentScope = (typeof AGENT_SCOPES)[number];
 
 export const WRITE_MODES = ['direct_safe', 'propose_only', 'read_only'] as const;
@@ -249,7 +252,18 @@ export const LIST_DEFAULT_SLUGS: ReadonlyArray<{
   },
 ];
 
+export interface ListGroup {
+  id: string;
+  name: string;
+  sortRank: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ListBucket {
+  groupId: string | null;
+  version: number;
   id: string;
   slug: string;
   name: string;
@@ -328,6 +342,8 @@ export interface FolioItem {
   horizon: Horizon;
   listSlug: string;
   hardDeadlineAt: string | null;
+  schedule: ItemSchedule | null;
+  billing?: ItemBilling;
   remindAt: string | null;
   remindOrigin: 'human' | 'agent';
   recurrenceRule: string | null;
@@ -513,12 +529,74 @@ export const CaptureAppendInputSchema = z.object({
   idempotencyKey: z.string().min(1).max(128).optional(),
 });
 
+const inStoredYearBounds = (year: number) => year >= 1970 && year <= 2999;
+const inInputYearBounds = (year: number) => year >= 1971 && year <= 2998;
+
 export const ReminderTimeSchema = z.string().max(64).datetime({ offset: true })
-  .refine(value => Number.isFinite(Date.parse(value)), 'Invalid reminder instant')
+  .refine(value => {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) && inInputYearBounds(new Date(ms).getUTCFullYear());
+  }, 'Reminder timestamp must be between years 1971 and 2998')
   .transform(value => new Date(value).toISOString());
 
+export const StoredDateOnlySchema = z.string().date()
+  .refine(value => inStoredYearBounds(Number(value.slice(0, 4))), 'Date year must be between 1970 and 2999');
+
+export const DateOnlySchema = z.string().date()
+  .refine(value => inInputYearBounds(Number(value.slice(0, 4))), 'Date year must be between 1971 and 2998');
+
+export const HardDeadlineSchema = z.union([
+  DateOnlySchema,
+  z.string().max(64).datetime({ offset: true }).refine(value => {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) && inInputYearBounds(new Date(ms).getUTCFullYear());
+  }, 'Deadline year must be between 1971 and 2998'),
+]);
+export const WindowDaysSchema = z.number().int().min(1).max(365).default(30);
+export const ItemScheduleSchema = z.object({
+  basis: z.enum(['reminder', 'deadline']),
+  anchorDate: StoredDateOnlySchema,
+  timeZone: z.string().min(1).max(100).refine(timeZone => {
+    try { return !/^[+-]/.test(timeZone) && Boolean(new Intl.DateTimeFormat('en', { timeZone })); }
+    catch { return false; }
+  }, 'Expected an IANA timezone'),
+  leadDays: z.number().int().min(0).max(3650).nullable(),
+  reminderLocalTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable(),
+  surfaceMode: z.enum(['normal', 'forecast_only']).optional(),
+}).strict();
+export type ItemSchedule = z.infer<typeof ItemScheduleSchema>;
+
+export const ItemBillingSchema = z.object({
+  amount: z.string().regex(/^(?:0|[1-9]\d{0,9})(?:\.\d{1,4})?$/).refine(v => Number(v) > 0),
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  paymentAlias: z.string().trim().min(1).max(64).refine(v => v.normalize('NFKC').replace(/\D/g, '').length < 13,
+    'Use a card alias, never a full card number'),
+  settle: z.enum(['auto', 'manual']),
+  mode: z.enum(['notify', 'forecast_only']),
+}).strict();
+export type ItemBilling = z.infer<typeof ItemBillingSchema>;
+
+export const RenewItemInputSchema = z.object({
+  ifMatchEtag: z.string().min(1).max(128),
+  nextDeadline: DateOnlySchema.nullable().optional(),
+  preset: z.enum(['1m', '3m', '1y']).optional(),
+  nextRemindAt: ReminderTimeSchema.nullable().optional(),
+  stopRenewing: z.boolean().optional(),
+}).strict();
+export type RenewItemInput = z.infer<typeof RenewItemInputSchema>;
+
+export const ItemFiltersSchema = z.object({
+  activeOnly: z.boolean().optional(),
+  dueFrom: DateOnlySchema.optional(),
+  dueTo: DateOnlySchema.optional(),
+  hasBilling: z.boolean().optional(),
+  hasRecurrence: z.boolean().optional(),
+});
+export type ItemFilters = z.infer<typeof ItemFiltersSchema>;
+export type TodayReason = 'planned' | 'reminder_today' | 'due_today' | 'due_past';
+
 export const RecurrenceRuleSchema = z.string().max(100)
-  .regex(/^(daily|weekdays|weekly:[1-7](,[1-7])*|monthly:([1-9]|[12]\d|3[01])|after_done:([1-9]\d?|[12]\d\d|3[0-5]\d|36[0-5]))$/)
+  .regex(/^(daily|weekdays|weekly:[1-7](,[1-7])*|monthly:([1-9]|[12]\d|3[01])|every_months:([2-9]|1[0-2]):([1-9]|[12]\d|3[01])|yearly:(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])|after_done:([1-9]\d?|[12]\d\d|3[0-5]\d|36[0-5]))$/)
   .transform(rule => rule.startsWith('weekly:')
     ? 'weekly:' + [...new Set(rule.slice(7).split(','))].sort().join(',')
     : rule);
@@ -532,7 +610,9 @@ export const CreateItemInputSchema = z.object({
   status: z.enum(ITEM_STATUSES).default('open'),
   horizon: z.enum(HORIZONS).default('today'),
   listSlug: z.string().min(1).max(64).default('inbox'),
-  hardDeadlineAt: z.string().nullable().optional(),
+  hardDeadlineAt: HardDeadlineSchema.nullable().optional(),
+  schedule: ItemScheduleSchema.nullable().optional(),
+  billing: ItemBillingSchema.nullable().optional(),
   remindAt: ReminderTimeSchema.nullable().optional(),
   recurrenceRule: RecurrenceRuleSchema.nullable().optional(),
   waitingOn: z.string().max(200).nullable().optional(),
@@ -634,10 +714,12 @@ export const UpdateItemInputSchema = z.object({
   status: z.enum(ITEM_STATUSES).optional(),
   horizon: z.enum(HORIZONS).optional(),
   listSlug: z.string().min(1).max(64).optional(),
-  hardDeadlineAt: z.string().max(64).nullable().optional(),
+  hardDeadlineAt: HardDeadlineSchema.nullable().optional(),
+  schedule: ItemScheduleSchema.nullable().optional(),
+  billing: ItemBillingSchema.nullable().optional(),
   remindAt: ReminderTimeSchema.nullable().optional(),
   recurrenceRule: RecurrenceRuleSchema.nullable().optional(),
-  snoozedUntil: z.string().max(64).nullable().optional(),
+  snoozedUntil: ReminderTimeSchema.nullable().optional(),
   waitingOn: z.string().max(200).nullable().optional(),
   energyLevel: z.enum(ENERGY_LEVELS).nullable().optional(),
   effortMin: z.number().int().min(1).max(600).nullable().optional(),
@@ -709,7 +791,20 @@ export const CreateListInputSchema = z.object({
   reason: z.string().max(500).optional(),
 });
 
+const GroupIdSchema = z.string().startsWith('grp_').max(64);
+export const ListGroupInputSchema = z.object({ name: z.string().trim().min(1).max(80) }).strict();
+export const UpdateGroupInputSchema = ListGroupInputSchema.partial().extend({
+  ifMatchVersion: z.number().int().positive().optional(),
+});
+export const ReorderListsInputSchema = z.object({
+  orderedSlugs: z.array(z.string().min(1).max(64)).optional(),
+  orderedGroupIds: z.array(GroupIdSchema).optional(),
+  moves: z.array(z.object({ slug: z.string().min(1).max(64), groupId: GroupIdSchema.nullable() }).strict()).optional(),
+}).strict();
+
 export const UpdateListInputSchema = z.object({
+  groupId: GroupIdSchema.nullable().optional(),
+  ifMatchVersion: z.number().int().positive().optional(),
   name: z.string().trim().min(1).max(80).optional(),
   icon: z.enum(LIST_ICONS).optional(),
   tone: z.enum(LIST_TONES).optional(),

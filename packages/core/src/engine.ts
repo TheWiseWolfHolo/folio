@@ -1,5 +1,10 @@
+import { itemIndexText, refreshItemIndex } from './db/item-index.js';
 import type { SqlAdapter, SqlParam, SqlStatement } from './db/adapter.js';
-import { nextOccurrence, todayStartMs } from './calendar.js';
+import { agenda, billingSummary, dateWindow, todaySections } from './forecast.js';
+import {
+  nextOccurrence, todayStartMs, localDate, localTime, daysBetween, shiftDate, scheduledReminder, atLocalTime,
+  deadlineDate, instantDate, seriesSchedule, validInstant, renewalSchedule,
+} from './calendar.js';
 import type { BlobArchiveAdapter, ByteRange } from './archive/adapter.js';
 import { NoopArchiveAdapter } from './archive/adapter.js';
 import {
@@ -32,6 +37,9 @@ import {
 import { HlcClock, initialRank, prefixedId, rankAfter } from './ids.js';
 import {
   AddStepInputSchema,
+  ItemBillingSchema, ItemScheduleSchema, WindowDaysSchema, ItemFiltersSchema, RenewItemInputSchema,
+  ListGroupInputSchema, UpdateGroupInputSchema, ReorderListsInputSchema,
+  type ListGroup, type ItemBilling, type ItemFilters, type RenewItemInput,
   AnnotateItemInputSchema,
   CaptureAppendInputSchema,
   CreateItemInputSchema,
@@ -69,6 +77,10 @@ import {
   type Visibility,
   type WorkspaceSettings,
 } from './types.js';
+
+export type WorkspaceSnapshot = NonNullable<Awaited<ReturnType<FolioEngine['getWorkspaceSnapshot']>>['snapshot']>;
+export type Agenda = Awaited<ReturnType<FolioEngine['queryAgenda']>>;
+export type BillingSummary = Awaited<ReturnType<FolioEngine['getBillingSummary']>>;
 
 export interface FolioEngineOptions {
   db: SqlAdapter;
@@ -108,7 +120,46 @@ interface SettingRow {
   value_json: string;
 }
 
+interface BillingRow {
+  item_id: string;
+  payload: string;
+  encrypted: number;
+  updated_at: string;
+}
+
+function canReadBilling(principal: AuthPrincipal) {
+  return isOwnerPrincipal(principal) || principal.scopes.has('billing:read');
+}
+
+function itemColumns(principal: AuthPrincipal) {
+  return canReadBilling(principal) ? `items.*,
+    (SELECT payload FROM item_billing WHERE item_id = items.id) AS billing_payload,
+    (SELECT encrypted FROM item_billing WHERE item_id = items.id) AS billing_encrypted` : 'items.*';
+}
+
+const visibleSurface = "CASE WHEN schedule_json IS NOT NULL AND json_valid(schedule_json) THEN json_extract(schedule_json, '$.surfaceMode') IS NOT 'forecast_only' ELSE 1 END";
+const activeStatus = "status IN ('inbox','open','active','blocked')";
+const closedStatus = "status IN ('done','wont_do','archived')";
+function conflict(message: string, httpStatus = 409) {
+  return new FolioError({ message, type: httpStatus === 412 ? 'etag_mismatch' : 'conflict', httpStatus, exitCode: 5 });
+}
+
+// D1 commits a batch even when a conditional UPDATE matched zero rows. Force
+// rollback on a failed compare-and-swap via the settings.value_json NOT NULL constraint.
+// The guard never writes a row, including on failure.
+const requireOneChange: SqlStatement = {
+  sql: "INSERT INTO settings(key,value_json,updated_at) SELECT 'workspace_rev',NULL,'' WHERE changes() <> 1",
+};
+
+type UpdateResult = { mode: 'applied'; item: FolioItem; runId: string; cancelledTelegramMessageIds: string[]; nextOccurrenceItemId?: string }
+  | { mode: 'proposed'; proposal: ChangeProposal };
+type MutationStatement = SqlStatement & { committed?: (seq: number) => void };
+type Prepared<T> = { statements: SqlStatement[]; finish: () => Promise<T> };
+
 interface ItemRow {
+  schedule_json: string | null;
+  billing_payload?: string | null;
+  billing_encrypted?: number;
   id: string;
   kind: ItemKind;
   title: string;
@@ -214,6 +265,8 @@ interface AuditRow {
 }
 
 interface ListRow {
+  group_id: string | null;
+  version: number;
   id: string;
   slug: string;
   name: string;
@@ -328,7 +381,8 @@ export class FolioEngine {
 
   private async assertListAccessible(principal: AuthPrincipal, listSlug: string): Promise<{ aiHidden: boolean }> {
     const row = await this.db.get<ListRow>(`SELECT * FROM lists WHERE slug = ?1`, [listSlug]);
-    const aiHidden = row ? row.ai_hidden === 1 : listSlug === 'private';
+    if (!row) throw new FolioError({ message: 'List not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    const aiHidden = row.ai_hidden === 1;
     if (!isOwnerPrincipal(principal)) {
       if (aiHidden) {
         // Deliberately return not_found so private lists are completely invisible to non-owner tokens
@@ -351,30 +405,27 @@ export class FolioEngine {
     return { aiHidden };
   }
 
-  private assertPrivateEncryptionAvailable(visibility: Visibility): void {
-    if (visibility === 'private' && !this.encryptionKey) {
+  private requireEncryptionKey(): string {
+    if (!this.encryptionKey) {
       throw new FolioError({
-        message: 'FOLIO_ENCRYPTION_KEY is required before storing private vault records.',
+        message: 'FOLIO_ENCRYPTION_KEY is required for private records and billing data.',
         type: 'encryption_key_missing',
         httpStatus: 400,
         exitCode: 2,
       });
     }
+    return this.encryptionKey;
+  }
+
+  private assertPrivateEncryptionAvailable(visibility: Visibility): void {
+    if (visibility === 'private') this.requireEncryptionKey();
   }
 
   private async maybeEncrypt(text: string, aad: string, shouldEncrypt: boolean): Promise<{ value: string; encrypted: boolean }> {
     if (!shouldEncrypt) {
       return { value: text, encrypted: false };
     }
-    if (!this.encryptionKey) {
-      throw new FolioError({
-        message: 'FOLIO_ENCRYPTION_KEY is required to encrypt private data.',
-        type: 'encryption_key_missing',
-        httpStatus: 400,
-        exitCode: 2,
-      });
-    }
-    return { value: await encryptField(this.encryptionKey, text, aad), encrypted: true };
+    return { value: await encryptField(this.requireEncryptionKey(), text, aad), encrypted: true };
   }
 
   private async maybeDecrypt(text: string, aad: string, isRowEncrypted: boolean): Promise<string> {
@@ -412,9 +463,41 @@ export class FolioEngine {
     };
   }
 
+  private async readBilling(id: string, payload: string, encrypted: number) {
+    const json = encrypted ? await decryptField(this.requireEncryptionKey(), payload, `item:${id}:billing:v1`) : payload;
+    return ItemBillingSchema.parse(JSON.parse(json));
+  }
+
+  private async billingWrite(id: string, billing: ItemBilling | null, now: string): Promise<SqlStatement> {
+    const key = this.requireEncryptionKey();
+    if (!billing) return { sql: 'DELETE FROM item_billing WHERE item_id = ?1', params: [id] };
+    const payload = await encryptField(key, JSON.stringify(billing), `item:${id}:billing:v1`);
+    return {
+      sql: `INSERT INTO item_billing(item_id,payload,encrypted,updated_at) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(item_id) DO UPDATE SET payload=excluded.payload, encrypted=excluded.encrypted, updated_at=excluded.updated_at`,
+      params: [id, payload, 1, now],
+    };
+  }
+
+  private parseStoredSchedule(raw: string | null): FolioItem['schedule'] {
+    if (!raw) return null;
+    try {
+      const parsed = ItemScheduleSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private safeScheduleJson(schedule: FolioItem['schedule']): string | null {
+    if (!schedule) return null;
+    const parsed = ItemScheduleSchema.safeParse(schedule);
+    return parsed.success ? JSON.stringify(parsed.data) : null;
+  }
+
   private async hydrateItem(row: ItemRow, includeChildren: boolean | {
     steps: StepRow[]; annotations: AnnotationRow[];
-  } = false): Promise<FolioItem> {
+  } = false, now = Date.now()): Promise<FolioItem> {
     const isEnc = row.encrypted === 1;
     const title = await this.maybeDecrypt(row.title, `item:${row.id}:title`, isEnc);
     const bodyMd = await this.maybeDecrypt(row.body_md, `item:${row.id}:body_md`, isEnc);
@@ -435,6 +518,8 @@ export class FolioEngine {
       horizon: row.horizon,
       listSlug: row.list_slug,
       hardDeadlineAt: row.hard_deadline_at,
+      schedule: this.parseStoredSchedule(row.schedule_json),
+      ...(row.billing_payload ? { billing: await this.readBilling(row.id, row.billing_payload, row.billing_encrypted!) } : {}),
       remindAt: row.remind_at,
       remindOrigin: row.remind_origin,
       recurrenceRule: row.recurrence_rule,
@@ -460,7 +545,7 @@ export class FolioEngine {
       version: row.version,
       etag: row.etag,
       rolloverCount: row.rollover_count,
-      dwellDays: computeDwellDays(row.created_at),
+      dwellDays: computeDwellDays(row.created_at, now),
       wontDoReason: row.wont_do_reason,
       createdByActorId: row.created_by_actor_id,
       createdAt: row.created_at,
@@ -515,7 +600,11 @@ export class FolioEngine {
     return item;
   }
 
-  private async indexFtsDocument(opts: {
+  private async indexFtsDocument(opts: Parameters<FolioEngine['ftsStatements']>[0]) {
+    await this.db.batch(this.ftsStatements(opts));
+  }
+
+  private ftsStatements(opts: {
     docId: string;
     entityType: 'capture' | 'item';
     entityId: string;
@@ -523,20 +612,27 @@ export class FolioEngine {
     listSlug: string;
     createdAt: string;
     plainTexts: string[];
-  }): Promise<void> {
-    await this.db.run(`DELETE FROM search_fts WHERE doc_id = ?1`, [opts.docId]);
+  }): SqlStatement[] {
+    const statements: SqlStatement[] = [{ sql: 'DELETE FROM search_fts WHERE doc_id = ?1', params: [opts.docId] }];
     // Security invariant: NEVER store private plaintext tokens inside unencrypted FTS index!
-    if (opts.visibility === 'private') return;
+    if (opts.visibility === 'private') return statements;
     const tokens = tokenizeForFts(opts.plainTexts.filter(Boolean).join(' '));
-    if (!tokens) return;
-    await this.db.run(
-      `INSERT INTO search_fts (doc_id, entity_type, entity_id, visibility, list_slug, created_at, tokens)
+    if (tokens) statements.push({
+      sql: `INSERT INTO search_fts (doc_id, entity_type, entity_id, visibility, list_slug, created_at, tokens)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-      [opts.docId, opts.entityType, opts.entityId, opts.visibility, opts.listSlug, opts.createdAt, tokens]
-    );
+      params: [opts.docId, opts.entityType, opts.entityId, opts.visibility, opts.listSlug, opts.createdAt, tokens],
+    });
+    return statements;
   }
 
-  private async recordAuditAndBumpRev(opts: {
+  private async recordAuditAndBumpRev(opts: Parameters<FolioEngine['prepareAudit']>[0]) {
+    const statement = this.prepareAudit(opts);
+    const { lastInsertRowid: seq } = await this.db.run(statement.sql, statement.params);
+    statement.committed?.(seq);
+    return { seq, rev: seq };
+  }
+
+  private prepareAudit(opts: {
     principal: AuthPrincipal;
     runId?: string | null;
     entityType: AuditEvent['entityType'];
@@ -547,44 +643,24 @@ export class FolioEngine {
     reason?: string | null;
     revertsRunId?: string | null;
     summary?: string;
-  }): Promise<{ seq: number; rev: number }> {
+  }): MutationStatement {
     const now = new Date().toISOString();
     const hlc = this.clock.next();
     const eventId = prefixedId('evt');
 
-    const res = await this.db.run(
-      `INSERT INTO audit_events (
+    return {
+      sql: `INSERT INTO audit_events (
         event_id, run_id, hlc, actor_id, token_id, entity_type, entity_id,
         op, before_json, after_json, reason, reverts_run_id, created_at
       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
-      [
-        eventId,
-        opts.runId ?? null,
-        hlc,
-        opts.principal.actorId,
-        opts.principal.tokenId,
-        opts.entityType,
-        opts.entityId,
-        opts.op,
-        opts.before ? JSON.stringify(opts.before) : null,
-        JSON.stringify(opts.after),
-        opts.reason ?? null,
-        opts.revertsRunId ?? null,
-        now,
-      ]
-    );
-
-    // The audit insert and workspace_rev update commit together via trg_audit_workspace_rev.
-    const seq = res.lastInsertRowid;
-    this.onSyncEvent?.({
-      rev: seq,
-      actor: opts.principal.displayName,
-      summary: opts.summary ?? `${opts.op} (${opts.entityId})`,
-      entityType: opts.entityType,
-      entityId: opts.entityId,
-    });
-
-    return { seq, rev: seq };
+      params: [eventId, opts.runId ?? null, hlc, opts.principal.actorId, opts.principal.tokenId,
+        opts.entityType, opts.entityId, opts.op, opts.before ? JSON.stringify(opts.before) : null,
+        JSON.stringify(opts.after), opts.reason ?? null, opts.revertsRunId ?? null, now],
+      committed: seq => this.onSyncEvent?.({
+        rev: seq, actor: opts.principal.displayName, summary: opts.summary ?? `${opts.op} (${opts.entityId})`,
+        entityType: opts.entityType, entityId: opts.entityId,
+      }),
+    };
   }
 
   private async mirrorItemToArchive(item: FolioItem): Promise<void> {
@@ -657,13 +733,13 @@ export class FolioEngine {
     return this.db.all<SettingRow>("SELECT key, value_json FROM settings WHERE key IN ('workspace_rev','timezone')");
   }
 
-  async getSnapshotEtag(principal: AuthPrincipal, state?: { rev: number; settings: WorkspaceSettings }): Promise<string> {
+  async getSnapshotEtag(principal: AuthPrincipal, state?: { rev: number; settings: WorkspaceSettings; workspaceDate?: string }): Promise<string> {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
     const { rev, settings } = state ?? this.parseSettings(await this.snapshotVersionRows());
-    const date = new Intl.DateTimeFormat('sv-SE', { timeZone: settings.timezone }).format(Date.now());
+    const date = state?.workspaceDate ?? localDate(settings.timezone);
     // Runs and proposals can differ even between tokens with identical grants.
     const scope = await sha256Hex(JSON.stringify([
-      isOwnerPrincipal(principal), principal.tokenId, [...principal.scopes].sort(), [...principal.allowedLists].sort(),
+      2, isOwnerPrincipal(principal), principal.tokenId, [...principal.scopes].sort(), [...principal.allowedLists].sort(),
       settings.timezone, settings.encryptionEnabled, settings.r2ArchiveConfigured,
     ]));
     return `"snap:${rev}:${date}:${scope.slice(0, 32)}"`;
@@ -702,6 +778,7 @@ export class FolioEngine {
     }
 
     const after = await this.getSettings();
+    if (after.timezone !== before.timezone) await refreshItemIndex(this.db, after.timezone, true);
     await this.recordAuditAndBumpRev({
       principal,
       entityType: 'setting',
@@ -718,6 +795,8 @@ export class FolioEngine {
     return {
       id: r.id,
       slug: r.slug,
+      groupId: r.group_id,
+      version: r.version,
       name: r.name,
       icon: (r.icon || 'folder') as ListIcon,
       tone: (r.tone || 'ink') as ListTone,
@@ -758,11 +837,147 @@ export class FolioEngine {
     await enforceAgentWriteGuard(this.db, principal, 1);
   }
 
+  private async guardedBatch(statements: MutationStatement[]) {
+    try {
+      const results = await this.db.batch(statements);
+      statements.forEach((stmt, index) => stmt.committed?.(results[index]!.lastInsertRowid));
+    } catch (err) {
+      if (/NOT NULL constraint failed: settings.value_json/i.test(String(err))) {
+        throw conflict('Concurrent change detected. Refresh the affected records.', 412);
+      }
+      throw err;
+    }
+  }
+
+  async listGroups(principal: AuthPrincipal): Promise<ListGroup[]> {
+    assertAnyReadScope(principal, ['lists:manage', 'tasks:read', 'inbox:read']);
+    const params: SqlParam[] = [];
+    let where = '';
+    if (!isOwnerPrincipal(principal)) {
+      const allowed = principal.allowedLists.size > 0;
+      if (allowed) params.push(JSON.stringify([...principal.allowedLists]));
+      where = `WHERE EXISTS (SELECT 1 FROM lists WHERE group_id=g.id AND ai_hidden=0
+          ${allowed ? 'AND slug IN (SELECT value FROM json_each(?1))' : ''})
+          ${!allowed && principal.scopes.has('lists:manage') ? 'OR NOT EXISTS (SELECT 1 FROM lists WHERE group_id=g.id)' : ''}`;
+    }
+    return this.db.all<ListGroup>(`SELECT id,name,sort_rank AS sortRank,version,created_at AS createdAt,updated_at AS updatedAt
+      FROM list_groups g ${where} ORDER BY sort_rank,id`, params);
+  }
+
+  private async requireGroup(principal: AuthPrincipal, id: string) {
+    const group = (await this.listGroups(principal)).find(g => g.id === id);
+    if (!group || (!isOwnerPrincipal(principal) && await this.db.get(
+      'SELECT 1 FROM lists WHERE group_id=?1 AND ai_hidden=1', [id]))) {
+      throw new FolioError({ message: 'Group not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    return group;
+  }
+
+  async createListGroup(principal: AuthPrincipal, raw: unknown) {
+    const { name } = ListGroupInputSchema.parse(raw);
+    await this.assertCanManageLists(principal);
+    const id = prefixedId('grp');
+    const now = new Date().toISOString();
+    const last = await this.db.get<{ sort_rank: string }>('SELECT sort_rank FROM list_groups ORDER BY sort_rank DESC LIMIT 1');
+    await this.guardedBatch([{
+      sql: 'INSERT INTO list_groups(id,name,sort_rank,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)',
+      params: [id, name, rankAfter(last?.sort_rank), now],
+    }, this.prepareAudit({ principal, entityType: 'list', entityId: id, op: 'group.create', before: null, after: { name } })]);
+    return this.requireGroup(principal, id);
+  }
+
+  async updateListGroup(principal: AuthPrincipal, id: string, raw: unknown) {
+    const input = UpdateGroupInputSchema.parse(raw);
+    await this.assertCanManageLists(principal);
+    const group = await this.requireGroup(principal, id);
+    const name = input.name ?? group.name;
+    await this.guardedBatch([{
+      sql: 'UPDATE list_groups SET name=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4',
+      params: [name, new Date().toISOString(), id, input.ifMatchVersion ?? group.version],
+    }, requireOneChange, this.prepareAudit({ principal, entityType: 'list', entityId: id, op: 'group.update',
+      before: { name: group.name }, after: { name } })]);
+    return this.requireGroup(principal, id);
+  }
+
+  async deleteListGroup(principal: AuthPrincipal, id: string, dissolve = false) {
+    await this.assertCanManageLists(principal);
+    const group = await this.requireGroup(principal, id);
+    if (!dissolve && await this.db.get('SELECT 1 FROM lists WHERE group_id=?1', [id])) {
+      throw conflict('Group is not empty. Set dissolve=true to return lists to the root.');
+    }
+    const statements: SqlStatement[] = [];
+    if (dissolve) statements.push({
+      sql: `UPDATE lists SET group_id=NULL,version=version+1,updated_at=?1 WHERE group_id=?2
+        ${isOwnerPrincipal(principal) ? '' : 'AND ai_hidden=0'}`, params: [new Date().toISOString(), id],
+    });
+    await this.guardedBatch([...statements, {
+      sql: 'DELETE FROM list_groups WHERE id=?1 AND version=?2 AND NOT EXISTS (SELECT 1 FROM lists WHERE group_id=?1)',
+      params: [id, group.version],
+    }, requireOneChange, this.prepareAudit({ principal, entityType: 'list', entityId: id, op: 'group.delete',
+      before: { name: group.name }, after: { dissolve } })]);
+    return { deleted: true };
+  }
+
+  async reorderLists(principal: AuthPrincipal, raw: unknown) {
+    const { orderedSlugs = [], orderedGroupIds = [], moves = [] } = ReorderListsInputSchema.parse(raw);
+    await this.assertCanManageLists(principal);
+    const lists = await this.listLists(principal, { includeArchived: true, includeCounts: false });
+    const groups = await this.listGroups(principal);
+    const bySlug = new Map(lists.map(l => [l.slug, l]));
+    const byGroup = new Map(groups.map(g => [g.id, g]));
+    const destinations = new Map(moves.map(m => [m.slug, m.groupId]));
+    const slugs = new Set(orderedSlugs);
+    const ids = new Set(orderedGroupIds);
+    if (slugs.size !== orderedSlugs.length || ids.size !== orderedGroupIds.length || destinations.size !== moves.length ||
+        !(slugs.size || ids.size || destinations.size)) throw conflict('Expected a non-empty order with unique identifiers.');
+    for (const slug of [...slugs, ...destinations.keys()]) {
+      const list = bySlug.get(slug);
+      if (!list || list.kind === 'system' || slug === 'inbox' || slug === 'private') {
+        throw conflict('Unknown or protected list.');
+      }
+    }
+    const protectedGroups = isOwnerPrincipal(principal) ? new Set<string>() : new Set(
+      (await this.db.all<{ group_id: string }>('SELECT DISTINCT group_id FROM lists WHERE ai_hidden=1 AND group_id IS NOT NULL'))
+        .map(row => row.group_id));
+    for (const id of new Set([...ids, ...destinations.values()])) {
+      if (id !== null && (!byGroup.has(id) || protectedGroups.has(id))) throw conflict('Unknown or protected group.');
+    }
+    const now = new Date().toISOString();
+    const statements: SqlStatement[] = [];
+    // Partial orders permute only the selected positions, preserving unmentioned siblings.
+    const positions = orderedSlugs.map(slug => bySlug.get(slug)!.sortRank).sort();
+    const ranks = new Map(orderedSlugs.map((slug, index) => [slug, positions[index]!]));
+    const groupRanks = orderedGroupIds.map(id => byGroup.get(id)!.sortRank).sort();
+    for (const slug of new Set([...slugs, ...destinations.keys()])) {
+      const list = bySlug.get(slug)!;
+      statements.push({
+        sql: 'UPDATE lists SET sort_rank=?1,group_id=?2,version=version+1,updated_at=?3 WHERE id=?4 AND version=?5',
+        params: [ranks.get(slug) ?? list.sortRank, destinations.has(slug) ? destinations.get(slug)! : list.groupId,
+          now, list.id, list.version],
+      }, requireOneChange);
+    }
+    for (const [index, id] of orderedGroupIds.entries()) {
+      statements.push({
+        sql: 'UPDATE list_groups SET sort_rank=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4',
+        params: [groupRanks[index]!, now, id, byGroup.get(id)!.version],
+      }, requireOneChange);
+    }
+    const auditSlug = (slug: string) => bySlug.get(slug)!.aiHidden ? '[private]' : slug;
+    statements.push(this.prepareAudit({ principal, entityType: 'list',
+      entityId: orderedGroupIds[0] ?? bySlug.get(orderedSlugs[0] ?? moves[0]!.slug)!.id,
+      op: 'group.reorder', before: null, after: {
+        orderedSlugs: orderedSlugs.map(auditSlug), orderedGroupIds,
+        moves: moves.map(move => ({ ...move, slug: auditSlug(move.slug) })),
+      } }));
+    await this.guardedBatch(statements);
+    return { lists: await this.listLists(principal), groups: await this.listGroups(principal) };
+  }
+
   async listLists(
     principal: AuthPrincipal,
     opts: { includeArchived?: boolean; includeCounts?: boolean } = {}
   ): Promise<ListBucket[]> {
-    assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read']);
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read', 'lists:manage']);
     const isOwner = isOwnerPrincipal(principal);
     const includeArchived = Boolean(opts.includeArchived);
     const includeCounts = opts.includeCounts !== false;
@@ -770,7 +985,7 @@ export class FolioEngine {
       this.db.all<ListRow>(
         `SELECT * FROM lists
          ORDER BY CASE WHEN slug = 'inbox' THEN 0 WHEN ai_hidden = 1 THEN 2 ELSE 1 END ASC,
-                  pinned DESC, sort_rank ASC`),
+                  pinned DESC, sort_rank ASC, id ASC`),
       includeCounts ? this.db.all<{ list_slug: string; cnt: number }>(
         `SELECT list_slug, COUNT(*) AS cnt FROM items WHERE status NOT IN ('done','wont_do','archived')
          ${isOwner ? '' : "AND visibility = 'standard'"} GROUP BY list_slug`) : [],
@@ -909,6 +1124,8 @@ export class FolioEngine {
     });
     const created: ListBucket = {
       id,
+      groupId: null,
+      version: 1,
       slug: cleanSlug,
       name: input.name.trim(),
       icon,
@@ -965,6 +1182,12 @@ export class FolioEngine {
         exitCode: 4,
       });
     }
+    if (isSystemAnchor && ((input.groupId !== undefined && input.groupId !== row.group_id) ||
+        (input.name !== undefined && input.name !== row.name))) {
+      throw conflict('System lists cannot be renamed or grouped.');
+    }
+    if (input.groupId) await this.requireGroup(principal, input.groupId);
+    const groupId = input.groupId === undefined ? row.group_id : input.groupId;
     if (isSystemAnchor && input.archived === true) {
       throw new FolioError({
         message: `System group '${row.slug}' cannot be archived.`,
@@ -1009,11 +1232,12 @@ export class FolioEngine {
         : 'agent';
     const nextIsStarter = row.is_starter === 1 && !input.name && !input.description && !input.icon && !input.kind ? 1 : 0;
 
-    await this.db.run(
+    const updated = await this.db.run(
       `UPDATE lists
        SET name = ?1, icon = ?2, tone = ?3, kind = ?4, description = ?5,
-           is_starter = ?6, pinned = ?7, archived_at = ?8, authored_by = ?9, updated_at = ?10
-       WHERE id = ?11`,
+           is_starter = ?6, pinned = ?7, archived_at = ?8, authored_by = ?9, updated_at = ?10,
+           group_id = ?12, version = version + 1
+       WHERE id = ?11 AND version = ?13`,
       [
         nextName,
         nextIcon,
@@ -1025,9 +1249,10 @@ export class FolioEngine {
         nextArchivedAt,
         nextAuthoredBy,
         now,
-        row.id,
+        row.id, groupId, input.ifMatchVersion ?? row.version,
       ]
     );
+    if (!updated.changes) throw conflict('List version mismatch.', 412);
 
     const isHidden = row.ai_hidden === 1;
     await this.recordAuditAndBumpRev({
@@ -1037,6 +1262,7 @@ export class FolioEngine {
       entityId: row.id,
       op: 'list.update',
       before: {
+        groupId: row.group_id,
         slug: isHidden ? '[private]' : row.slug,
         name: isHidden ? '[private]' : row.name,
         icon: row.icon,
@@ -1047,6 +1273,7 @@ export class FolioEngine {
         archivedAt: row.archived_at,
       },
       after: {
+        groupId,
         slug: isHidden ? '[private]' : row.slug,
         name: isHidden ? '[private]' : nextName,
         icon: nextIcon,
@@ -1453,7 +1680,8 @@ export class FolioEngine {
     this.assertNotProposeOnly(principal, 'tasks:create');
 
     const input = CreateItemInputSchema.parse(rawInput);
-    if (input.remindAt || input.recurrenceRule) assertScope(principal, 'tasks:organize');
+    if (input.billing !== undefined) assertScope(principal, 'billing:write');
+    if (input.remindAt || input.recurrenceRule || input.schedule) assertScope(principal, 'tasks:organize');
     await this.assertRunIdOwnership(principal, input.runId);
     const { aiHidden } = await this.assertListAccessible(principal, input.listSlug);
 
@@ -1468,6 +1696,7 @@ export class FolioEngine {
       });
     }
     this.assertPrivateEncryptionAvailable(effectiveVisibility);
+    if (input.billing) this.requireEncryptionKey();
 
     if (!internalOpts?.skipQuotaGuard) {
       await enforceAgentWriteGuard(this.db, principal, 1);
@@ -1494,6 +1723,23 @@ export class FolioEngine {
     const id = prefixedId('itm');
     const now = new Date().toISOString();
     const isOwner = isOwnerPrincipal(principal);
+    if (input.schedule?.basis === 'deadline' && input.hardDeadlineAt === undefined) {
+      input.hardDeadlineAt = input.schedule.anchorDate;
+    }
+    if (input.schedule?.basis === 'reminder' && input.schedule.reminderLocalTime && input.remindAt === undefined) {
+      input.remindAt = atLocalTime(input.schedule.anchorDate, input.schedule.timeZone, input.schedule.reminderLocalTime);
+    }
+    if (input.billing?.mode === 'forecast_only' || input.schedule?.surfaceMode === 'forecast_only') {
+      const zone = input.schedule?.timeZone ?? (await this.getSettings()).timezone;
+      if (!input.hardDeadlineAt && input.remindAt) input.hardDeadlineAt = localDate(zone, Date.parse(input.remindAt));
+      input.schedule = { ...(input.schedule ?? {
+        basis: 'deadline', anchorDate: deadlineDate(zone, input.hardDeadlineAt) ?? localDate(zone),
+        timeZone: zone, leadDays: null, reminderLocalTime: null,
+      }), surfaceMode: 'forecast_only' };
+      input.remindAt = null;
+    } else if (input.schedule?.basis === 'deadline') {
+      if (input.hardDeadlineAt && input.remindAt === undefined) input.remindAt = scheduledReminder(input.hardDeadlineAt, input.schedule);
+    }
     const createdAt =
       isOwner && input.createdAt && !Number.isNaN(Date.parse(input.createdAt)) ? input.createdAt : now;
     const completedAt =
@@ -1533,13 +1779,13 @@ export class FolioEngine {
           visibility, encrypted, tags_json, ai_tags_json, contexts_json,
           source_capture_id, source_quote, source_span_start, source_span_end,
           authored_by, sort_rank, version, etag, created_by_actor_id, created_at, moved_at, updated_at, completed_at,
-          remind_origin, recurrence_rule, recurrence_series_id, recurrence_seq
+          remind_origin, recurrence_rule, recurrence_series_id, recurrence_seq, schedule_json
         ) VALUES (
           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
           ?10, ?11, ?12, ?13, ?14, ?15, ?16,
           ?17, ?18, ?19, ?20, ?21,
           ?22, ?23, ?24, ?25,
-          ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38
+          ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39
         )`,
         params: [
           id,
@@ -1576,14 +1822,16 @@ export class FolioEngine {
           now,
           now,
           completedAt,
-          input.remindAt ? authoredBy : 'human',
+          input.remindAt || input.schedule ? authoredBy : 'human',
           input.recurrenceRule ?? null,
           input.recurrenceRule ? prefixedId('rec') : null,
           input.recurrenceRule ? 1 : null,
+          input.schedule ? JSON.stringify(input.schedule) : null,
         ],
       },
     ];
 
+    if (input.billing) stmts.push(await this.billingWrite(id, input.billing, now));
     if (input.steps && input.steps.length > 0) {
       for (let idx = 0; idx < input.steps.length; idx++) {
         const step = input.steps[idx]!;
@@ -1638,23 +1886,8 @@ export class FolioEngine {
     }
 
     if (input.remindAt) await this.onReminderChange?.({ messageIds: [], reason: 'schedule' });
-    await this.indexFtsDocument({
-      docId: `item:${id}`,
-      entityType: 'item',
-      entityId: id,
-      visibility: effectiveVisibility,
-      listSlug: input.listSlug,
-      createdAt,
-      plainTexts: [
-        input.title,
-        input.bodyMd,
-        input.aiSummary ?? '',
-        input.firstStep ?? '',
-        input.sourceQuote ?? '',
-        ...input.tags,
-        ...input.aiTags,
-      ],
-    });
+    const item = await this.getItemDetail(principal, id);
+    await this.indexItem(item);
 
     await this.recordAuditAndBumpRev({
       principal,
@@ -1670,12 +1903,12 @@ export class FolioEngine {
         listSlug: input.listSlug,
         status: input.status,
         sourceCaptureId: input.sourceCaptureId ?? null,
+        ...(input.billing ? { billingChanged: true } : {}),
       },
       reason: input.reason ?? null,
       summary: `Created ${input.kind}: ${effectiveVisibility === 'private' ? '[private]' : input.title}`,
     });
 
-    const item = await this.getItemDetail(principal, id);
     await this.mirrorItemToArchive(item);
     return item;
   }
@@ -1705,7 +1938,8 @@ export class FolioEngine {
     // Pre-validate every derived item's list access & privacy BEFORE charging quota or writing anything!
     // Private captures ALWAYS propagate private visibility to derived items so private content never leaks.
     for (const itemSpec of input.items) {
-      if (itemSpec.remindAt || itemSpec.recurrenceRule) assertScope(principal, 'tasks:organize');
+      if (itemSpec.billing !== undefined) assertScope(principal, 'billing:write');
+      if (itemSpec.remindAt || itemSpec.recurrenceRule || itemSpec.schedule) assertScope(principal, 'tasks:organize');
       const { aiHidden } = await this.assertListAccessible(principal, itemSpec.listSlug);
       const effectiveVisibility: Visibility =
         capture.visibility === 'private' || itemSpec.visibility === 'private' || aiHidden ? 'private' : 'standard';
@@ -1718,6 +1952,7 @@ export class FolioEngine {
         });
       }
       this.assertPrivateEncryptionAvailable(effectiveVisibility);
+      if (itemSpec.billing) this.requireEncryptionKey();
     }
 
     if (input.dryRun) {
@@ -1764,7 +1999,7 @@ export class FolioEngine {
 
   async getItemDetail(principal: AuthPrincipal, itemId: string): Promise<FolioItem> {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read']);
-    const row = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [itemId]);
+    const row = await this.db.get<ItemRow>(`SELECT ${itemColumns(principal)} FROM items WHERE id = ?1`, [itemId]);
     if (!row) {
       throw new FolioError({ message: `Item '${itemId}' not found.`, type: 'not_found', httpStatus: 404, exitCode: 3 });
     }
@@ -1791,19 +2026,19 @@ export class FolioEngine {
     ]);
   }
 
-  private async hydrateItemsWithChildren(rows: ItemRow[], preloaded?: [StepRow[], AnnotationRow[]]) {
+  private async hydrateItemsWithChildren(rows: ItemRow[], preloaded?: [StepRow[], AnnotationRow[]], now = Date.now()) {
     if (!rows.length) return [];
     const [steps, annotations] = preloaded ?? await this.readItemChildren(rows);
     const children = new Map<string, { steps: StepRow[]; annotations: AnnotationRow[] }>();
     for (const row of rows) children.set(row.id, { steps: [], annotations: [] });
     for (const step of steps) children.get(step.item_id)?.steps.push(step);
     for (const annotation of annotations) children.get(annotation.target_id)?.annotations.push(annotation);
-    return Promise.all(rows.map(row => this.hydrateItem(row, children.get(row.id)!)));
+    return Promise.all(rows.map(row => this.hydrateItem(row, children.get(row.id)!, now)));
   }
 
   async queryItems(
     principal: AuthPrincipal,
-    filter: {
+    filter: ItemFilters & {
       kind?: ItemKind;
       status?: ItemStatus | 'active_all';
       horizon?: Horizon;
@@ -1820,6 +2055,7 @@ export class FolioEngine {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read']);
     if (filter.query && filter.query.trim().length > 0) {
       const searchRes = await this.recallSearch(principal, filter.query, {
+        ...filter,
         entityType: 'item',
         limit: sanitizeLimit(filter.limit, 50, 100),
       });
@@ -1836,19 +2072,32 @@ export class FolioEngine {
       it.tags.some(t => t.toLowerCase() === needle) || it.aiTags.some(t => t.toLowerCase() === needle));
   }
 
-  private async queryItemRows(principal: AuthPrincipal, filter: NonNullable<Parameters<FolioEngine['queryItems']>[1]>) {
-    const limit = sanitizeLimit(filter.limit, 100, 200);
+  private itemConditions(principal: AuthPrincipal, filters: ItemFilters, params: SqlParam[]) {
     const where: string[] = [];
-    const params: SqlParam[] = [];
-    let idx = 1;
-
+    const filter = ItemFiltersSchema.parse(filters);
     if (!isOwnerPrincipal(principal)) {
       where.push("visibility = 'standard'", 'list_slug NOT IN (SELECT slug FROM lists WHERE ai_hidden = 1)');
-      if (principal.allowedLists.size > 0) {
-        where.push(`list_slug IN (SELECT value FROM json_each(?${idx++}))`);
-        params.push(JSON.stringify([...principal.allowedLists]));
+      if (principal.allowedLists.size) {
+        where.push(`list_slug IN (SELECT value FROM json_each(?${params.push(JSON.stringify([...principal.allowedLists]))}))`);
       }
-    } else if (filter.visibility) {
+    }
+    if (filter.activeOnly) where.push(activeStatus);
+    if (filter.hasBilling !== undefined) {
+      assertScope(principal, 'billing:read');
+      where.push(`${filter.hasBilling ? '' : 'NOT '}EXISTS (SELECT 1 FROM item_billing WHERE item_id = items.id)`);
+    }
+    if (filter.hasRecurrence !== undefined) where.push('recurrence_rule IS ' + (filter.hasRecurrence ? 'NOT NULL' : 'NULL'));
+    if (filter.dueFrom) where.push(`substr(hard_deadline_at,1,10) >= ?${params.push(filter.dueFrom)}`);
+    if (filter.dueTo) where.push(`substr(hard_deadline_at,1,10) <= ?${params.push(filter.dueTo)}`);
+    return where;
+  }
+
+  private async queryItemRows(principal: AuthPrincipal, filter: NonNullable<Parameters<FolioEngine['queryItems']>[1]>) {
+    const limit = sanitizeLimit(filter.limit, 100, 200);
+    const params: SqlParam[] = [];
+    const where = this.itemConditions(principal, filter, params);
+    let idx = params.length + 1;
+    if (isOwnerPrincipal(principal) && filter.visibility) {
       where.push(`visibility = ?${idx++}`);
       params.push(filter.visibility);
     }
@@ -1880,7 +2129,7 @@ export class FolioEngine {
       params.push(filter.sourceCaptureId);
     }
 
-    const sql = `SELECT * FROM items ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY sort_rank ASC, created_at DESC LIMIT ?${idx}`;
+    const sql = `SELECT ${itemColumns(principal)} FROM items ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY sort_rank ASC, created_at DESC LIMIT ?${idx}`;
     params.push(limit);
 
     return this.db.all<ItemRow>(sql, params);
@@ -2059,42 +2308,65 @@ export class FolioEngine {
   }
 
   private async indexItem(item: FolioItem) {
-    await this.indexFtsDocument({
+    await this.db.batch(await this.itemIndexStatements(item));
+  }
+
+  private async itemIndexStatements(item: FolioItem) {
+    const timezone = (item.remindAt || item.hardDeadlineAt) && item.visibility === 'standard'
+      ? (await this.getSettings()).timezone : 'UTC';
+    return this.ftsStatements({
       docId: `item:${item.id}`, entityType: 'item', entityId: item.id, visibility: item.visibility,
       listSlug: item.listSlug, createdAt: item.createdAt,
-      plainTexts: [item.title, item.bodyMd, item.aiSummary ?? '', item.firstStep ?? '',
-        item.sourceQuote ?? '', ...item.tags, ...item.aiTags],
+      plainTexts: item.visibility === 'private' ? [] : itemIndexText(item, timezone),
     });
   }
 
   private async prepareOccurrence(
     item: FolioItem,
-    rule: string,
+    rule: string | null,
     series: string,
     seq: number,
     now: string,
-    creatorActorId: string
+    creatorActorId: string,
+    renewal?: RenewItemInput
   ) {
     const id = prefixedId('itm');
     const { timezone } = await this.getSettings();
-    const target = nextOccurrence(rule, item.remindAt, timezone, Date.parse(now), item.snoozedUntil);
+    const deadline = deadlineDate(timezone, item.hardDeadlineAt);
+    let schedule = seriesSchedule(rule ?? '', timezone, item.schedule, item.remindAt, deadline, item.snoozedUntil);
+    const zone = schedule?.timeZone ?? timezone;
+    let target = rule ? nextOccurrence(rule, item.remindAt, timezone, Date.parse(now),
+      item.snoozedUntil, schedule, deadline) : { hardDeadlineAt: null, remindAt: null, startsAt: now };
+    if (renewal) {
+      if (renewal.nextDeadline === null) {
+        target.hardDeadlineAt = target.remindAt = null;
+        schedule = schedule?.surfaceMode === 'forecast_only' ? schedule : null;
+      } else if (renewal.nextDeadline || renewal.preset || !rule) {
+        const renewed = renewalSchedule(rule, zone, schedule, deadline, item.remindAt, renewal, Date.parse(now));
+        schedule = renewed.schedule;
+        rule = renewed.rule;
+        target = renewed;
+      }
+      if (renewal.nextRemindAt !== undefined) target.remindAt = renewal.nextRemindAt;
+      if (schedule?.surfaceMode === 'forecast_only') target.remindAt = null;
+    }
     const horizon = item.horizon === 'today' || item.horizon === 'now' ? 'soon' : item.horizon;
     // Each encrypted field is bound to its own item id. Never reuse the parent's ciphertext.
     const encrypt = async (field: string, text: string | null) => text === null ? null :
       (await this.maybeEncrypt(text, `item:${id}:${field}`, item.visibility === 'private')).value;
     const insert: SqlStatement = {
-      sql: `INSERT OR IGNORE INTO items (
+      sql: `INSERT INTO items (
         id, kind, title, body_md, ai_summary, first_step, status, horizon, list_slug,
         remind_at, remind_origin, recurrence_rule, recurrence_series_id, recurrence_seq,
         snoozed_until, waiting_on, energy_level, effort_min, stance, confidence,
         visibility, encrypted, tags_json, ai_tags_json, contexts_json,
         source_capture_id, source_quote, source_span_start, source_span_end, authored_by,
-        sort_rank, etag, created_by_actor_id, created_at, moved_at, updated_at
+        sort_rank, etag, created_by_actor_id, created_at, moved_at, updated_at, hard_deadline_at, schedule_json
       ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9, ?10, ?11, ?12,
         COALESCE((SELECT MAX(recurrence_seq) FROM items WHERE recurrence_series_id = ?12), ?13) + 1,
         ?14, ?15, ?16, ?17, stance, confidence, ?18, ?19, ?20, ?21, contexts_json,
         source_capture_id, ?22, source_span_start, source_span_end, ?23,
-        sort_rank, ?24, ?28, ?25, ?25, ?25
+        sort_rank, ?24, ?28, ?25, ?25, ?25, ?29, ?30
         FROM items WHERE id = ?26 AND version = ?27
         AND NOT EXISTS (SELECT 1 FROM items WHERE recurrence_series_id = ?12 AND id <> ?26
           AND status NOT IN ('done','wont_do','archived'))`,
@@ -2105,10 +2377,14 @@ export class FolioEngine {
         target.startsAt, item.waitingOn, item.energyLevel, item.effortMin, item.visibility,
         item.visibility === 'private' ? 1 : 0, JSON.stringify(item.tags), JSON.stringify(item.aiTags),
         await encrypt('source_quote', item.sourceQuote), item.authoredBy, makeEtag(id, 1), now, item.id, item.version,
-        creatorActorId,
+        creatorActorId, target.hardDeadlineAt, this.safeScheduleJson(schedule),
       ],
     };
-    return { id, insert };
+    const statements = [insert, requireOneChange];
+    if (item.billing) statements.push(await this.billingWrite(id, item.billing, now));
+    statements.push(...await this.itemIndexStatements({ ...item, id, createdAt: now, remindAt: target.remindAt,
+      hardDeadlineAt: target.hardDeadlineAt, recurrenceRule: rule }));
+    return { id, statements, horizon };
   }
 
   private async reminderChanged(current: FolioItem, remindAt: string | null, status: ItemStatus) {
@@ -2138,9 +2414,51 @@ export class FolioEngine {
     itemId: string,
     rawPatch: unknown,
     opts?: { skipQuotaGuard?: boolean; refreshMovedAt?: boolean }
-  ): Promise<{ mode: 'applied'; item: FolioItem; runId: string; cancelledTelegramMessageIds: string[]; nextOccurrenceItemId?: string }
-    | { mode: 'proposed'; proposal: ChangeProposal }> {
+  ): Promise<UpdateResult> {
+    const prepared = await this.prepareUpdate(principal, itemId, rawPatch, opts);
+    await this.guardedBatch(prepared.statements);
+    return prepared.finish();
+  }
+
+  async organizeItems(principal: AuthPrincipal, updates: { itemId: string; ifMatchEtag: string }[], reason?: string) {
+    const runId = prefixedId('run');
+    if (new Set(updates.map(u => u.itemId)).size !== updates.length || !updates.length || updates.length > 30) {
+      throw conflict('Expected 1 to 30 unique items.');
+    }
+    const plans: Prepared<UpdateResult>[] = [];
+    for (const update of updates) {
+      plans.push(await this.prepareUpdate(principal, update.itemId, { ...update, runId, reason }, { skipQuotaGuard: true }));
+    }
+    await enforceAgentWriteGuard(this.db, principal, plans.length);
+    await this.guardedBatch(plans.flatMap(plan => plan.statements));
+    const results: UpdateResult[] = [];
+    for (const plan of plans) results.push(await plan.finish());
+    return { runId, results };
+  }
+
+  async renewItem(principal: AuthPrincipal, itemId: string, raw: unknown) {
+    this.assertDeviceOwner(principal);
+    const renewal = RenewItemInputSchema.parse(raw);
+    const plan = await this.prepareUpdate(principal, itemId, {
+      status: 'done', ifMatchEtag: renewal.ifMatchEtag,
+      ...(renewal.stopRenewing ? { recurrenceRule: null, schedule: null } : {}),
+    }, { renewal });
+    await this.guardedBatch(plan.statements);
+    const result = await plan.finish();
+    if (result.mode !== 'applied') throw conflict('Renewal requires owner access.');
+    return { completedItem: result.item,
+      nextItem: result.nextOccurrenceItemId ? await this.getItemDetail(principal, result.nextOccurrenceItemId) : null };
+  }
+
+  private async prepareUpdate(
+    principal: AuthPrincipal, itemId: string, rawPatch: unknown,
+    opts?: { skipQuotaGuard?: boolean; refreshMovedAt?: boolean; renewal?: RenewItemInput }
+  ): Promise<Prepared<UpdateResult>> {
     const patch = UpdateItemInputSchema.parse(rawPatch);
+    if (patch.billing !== undefined) {
+      assertScope(principal, 'billing:write');
+      this.requireEncryptionKey();
+    }
     const isOwner = isOwnerPrincipal(principal);
 
     // Check EVERY mutated field's scope independently so setting `status: 'done'` can never piggyback `title`/`listSlug`!
@@ -2159,6 +2477,8 @@ export class FolioEngine {
       patch.hardDeadlineAt !== undefined ||
       patch.remindAt !== undefined ||
       patch.recurrenceRule !== undefined ||
+      patch.schedule !== undefined ||
+      patch.billing !== undefined ||
       patch.snoozedUntil !== undefined ||
       patch.waitingOn !== undefined ||
       patch.energyLevel !== undefined ||
@@ -2179,6 +2499,10 @@ export class FolioEngine {
     }
 
     const current = await this.getItemDetail(principal, itemId);
+
+    if (opts?.renewal && ['done', 'archived', 'wont_do'].includes(current.status)) {
+      throw conflict('Only active items can be renewed.');
+    }
 
     // Optimistic concurrency guard (mandatory for non-owner tokens!)
     if (!isOwner && !patch.ifMatchEtag) {
@@ -2216,41 +2540,6 @@ export class FolioEngine {
       });
     }
 
-    // Tier-2 automatic safety gate for Agents:
-    // If token is `propose_only`, OR Agent tries to rewrite human-authored title/body, hardDeadlineAt,
-    // human-owned remindAt, or recurrenceRule on human/scheduled/recurring items
-    const touchesSensitiveHumanField =
-      (current.authoredBy === 'human' &&
-        ((patch.title !== undefined && patch.title !== current.title) ||
-          (patch.bodyMd !== undefined && patch.bodyMd !== current.bodyMd))) ||
-      (patch.hardDeadlineAt !== undefined && patch.hardDeadlineAt !== current.hardDeadlineAt) ||
-      (current.remindAt !== null && current.remindOrigin === 'human' &&
-        patch.remindAt !== undefined && patch.remindAt !== current.remindAt) ||
-      ((current.authoredBy === 'human' ||
-        (current.remindAt !== null && current.remindOrigin === 'human')) &&
-        patch.recurrenceRule !== undefined && patch.recurrenceRule !== current.recurrenceRule);
-
-    if (!isOwner && (principal.writeMode === 'propose_only' || touchesSensitiveHumanField)) {
-      const { ifMatchEtag: _e, runId: _r, reason: _rsn, ...proposedPatch } = patch;
-      const proposal = await this.createProposal(
-        principal,
-        {
-          runId: patch.runId,
-          agentReason: patch.reason ?? 'High-impact change routed to human review',
-          operations: [
-            {
-              op: patch.hardDeadlineAt !== undefined ? 'set_hard_deadline' : 'update_item',
-              itemId: current.id,
-              ifMatchEtag: current.etag,
-              patch: proposedPatch,
-            },
-          ],
-        },
-        { skipQuotaGuard: true }
-      );
-      return { mode: 'proposed', proposal };
-    }
-
     const runId = patch.runId ?? prefixedId('run');
     const now = new Date().toISOString();
     const nextTitle = patch.title ?? current.title;
@@ -2261,14 +2550,101 @@ export class FolioEngine {
     const nextStatus = patch.status ?? current.status;
     const nextHorizon = patch.horizon ?? current.horizon;
     const nextListSlug = patch.listSlug ?? current.listSlug;
-    const nextHardDeadline = patch.hardDeadlineAt !== undefined ? patch.hardDeadlineAt : current.hardDeadlineAt;
-    const nextRemindAt = patch.remindAt !== undefined ? patch.remindAt : current.remindAt;
-    const remindOrigin = patch.remindAt === undefined || (!isOwner && nextRemindAt === current.remindAt)
-      ? current.remindOrigin : isOwner ? 'human' : 'agent';
+    let nextHardDeadline = patch.hardDeadlineAt !== undefined ? patch.hardDeadlineAt : current.hardDeadlineAt;
+    let nextRemindAt = patch.remindAt !== undefined ? patch.remindAt : current.remindAt;
+    let schedule = patch.schedule === undefined ? current.schedule : patch.schedule;
     const rule = patch.recurrenceRule === undefined ? current.recurrenceRule : patch.recurrenceRule;
-    const series = rule ? current.recurrenceSeriesId ?? prefixedId('rec') : null;
-    const seq = rule ? current.recurrenceSeq ?? 1 : null;
+    if (rule && rule === current.recurrenceRule && JSON.stringify(schedule) === JSON.stringify(current.schedule) &&
+        patch.remindAt !== undefined && nextRemindAt !== current.remindAt && nextHardDeadline === current.hardDeadlineAt) {
+      const zone = schedule?.timeZone ?? (await this.getSettings()).timezone;
+      if (current.remindAt !== null) {
+        const frozen = seriesSchedule(rule, zone, current.schedule,
+          current.remindAt, current.hardDeadlineAt, current.snoozedUntil);
+        if (nextRemindAt !== null) {
+          schedule = frozen;
+        } else if (frozen) {
+          schedule = { ...frozen, reminderLocalTime: null };
+        }
+      } else if (nextRemindAt !== null && schedule) {
+        const tz = schedule.timeZone;
+        const newTime = localTime(tz, nextRemindAt);
+        const due = deadlineDate(tz, current.hardDeadlineAt);
+        const remDay = localDate(tz, Date.parse(nextRemindAt));
+        const nextLead = schedule.basis === 'deadline' && due
+          ? Math.max(0, Math.min(3650, daysBetween(remDay, due)))
+          : schedule.leadDays;
+        schedule = { ...schedule, reminderLocalTime: newTime, leadDays: nextLead };
+      }
+    }
+    let billing = patch.billing === undefined ? current.billing : patch.billing;
+    if (opts?.renewal && billing) this.requireEncryptionKey();
+    // Copying a successor is an internal operation. Never expose this value to a write-only caller.
+    if (patch.billing === undefined && !canReadBilling(principal) &&
+        (nextStatus === 'done' || patch.schedule !== undefined || patch.remindAt !== undefined)) {
+      const stored = await this.db.get<BillingRow>('SELECT * FROM item_billing WHERE item_id=?1', [itemId]);
+      if (stored) billing = await this.readBilling(itemId, stored.payload, stored.encrypted);
+    }
+    if (patch.billing !== undefined && billing?.mode !== 'forecast_only' && schedule?.surfaceMode === 'forecast_only') {
+      schedule = { ...schedule, surfaceMode: 'normal' };
+    }
+    if (patch.schedule?.basis === 'reminder' && patch.schedule.reminderLocalTime && patch.remindAt === undefined) {
+      nextRemindAt = atLocalTime(patch.schedule.anchorDate, patch.schedule.timeZone, patch.schedule.reminderLocalTime);
+    }
+    if (billing?.mode === 'forecast_only' || schedule?.surfaceMode === 'forecast_only') {
+      const zone = schedule?.timeZone ?? (await this.getSettings()).timezone;
+      if (patch.schedule?.basis === 'deadline' && patch.hardDeadlineAt === undefined) nextHardDeadline ??= patch.schedule.anchorDate;
+      if (!nextHardDeadline && nextRemindAt) nextHardDeadline = instantDate(zone, nextRemindAt);
+      schedule = { ...(schedule ?? { basis: 'deadline', anchorDate: deadlineDate(zone, nextHardDeadline) ?? localDate(zone),
+        timeZone: zone, leadDays: null, reminderLocalTime: null }), surfaceMode: 'forecast_only' };
+      nextRemindAt = null;
+    } else if (schedule?.basis === 'deadline' && (patch.schedule || patch.hardDeadlineAt || patch.billing?.mode === 'notify')) {
+      if (patch.schedule && patch.hardDeadlineAt === undefined) nextHardDeadline ??= schedule.anchorDate;
+      if (nextHardDeadline && patch.remindAt === undefined) nextRemindAt = scheduledReminder(nextHardDeadline, schedule);
+    }
+    const remindOrigin = nextRemindAt === current.remindAt && (patch.remindAt === undefined || !isOwner)
+      ? current.remindOrigin : isOwner ? 'human' : 'agent';
+    const generate = !!opts?.renewal && !opts.renewal.stopRenewing;
+    const series = rule || generate ? current.recurrenceSeriesId ?? prefixedId('rec')
+      : patch.recurrenceRule === undefined ? current.recurrenceSeriesId : null;
+    const seq = series ? current.recurrenceSeq ?? 1 : null;
     const nextSnoozedUntil = patch.snoozedUntil !== undefined ? patch.snoozedUntil : current.snoozedUntil;
+    // Review effective values, including changes derived from billing and schedule.
+    const humanReminder = current.remindAt !== null && current.remindOrigin === 'human';
+    const hasBilling = !!current.billing || (patch.billing === undefined && !!billing) ||
+      (!isOwner && !canReadBilling(principal) &&
+      (patch.billing !== undefined || patch.snoozedUntil !== undefined || patch.recurrenceRule !== undefined) &&
+      !!await this.db.get('SELECT 1 FROM item_billing WHERE item_id=?1', [itemId]));
+    const protectedSchedule = current.authoredBy === 'human' || humanReminder || hasBilling;
+    const deadlineChanged = nextHardDeadline !== current.hardDeadlineAt;
+    const scheduleChanged = schedule !== current.schedule && JSON.stringify(schedule) !== JSON.stringify(current.schedule);
+    const touchesSensitiveHumanField = deadlineChanged ||
+      (current.authoredBy === 'human' && (nextTitle !== current.title || nextBodyMd !== current.bodyMd)) ||
+      (protectedSchedule && (patch.billing !== undefined || nextRemindAt !== current.remindAt ||
+        rule !== current.recurrenceRule || nextSnoozedUntil !== current.snoozedUntil)) ||
+      (scheduleChanged && (protectedSchedule || !!current.schedule || !!current.remindAt || !!current.recurrenceRule || current.hardDeadlineAt !== null)) ||
+      ((current.schedule !== null || current.hardDeadlineAt !== null) && rule !== current.recurrenceRule);
+
+    if (!isOwner && (principal.writeMode === 'propose_only' || touchesSensitiveHumanField)) {
+      const { ifMatchEtag: _e, runId: _r, reason: _rsn, ...proposedPatch } = patch;
+      const proposal = await this.prepareProposal(
+        principal,
+        {
+          runId: patch.runId,
+          agentReason: patch.reason ?? 'High-impact change routed to human review',
+          operations: [
+            {
+              op: deadlineChanged ? 'set_hard_deadline' : 'update_item',
+              itemId: current.id,
+              ifMatchEtag: current.etag,
+              patch: deadlineChanged ? { ...proposedPatch, hardDeadlineAt: nextHardDeadline } : proposedPatch,
+            },
+          ],
+        },
+        { skipQuotaGuard: true }
+      );
+      return { statements: proposal.statements, finish: async () => ({ mode: 'proposed', proposal: await proposal.finish() }) };
+    }
+
     const nextWaitingOn = patch.waitingOn !== undefined ? patch.waitingOn : current.waitingOn;
     const nextEnergy = patch.energyLevel !== undefined ? patch.energyLevel : current.energyLevel;
     const nextEffort = patch.effortMin !== undefined ? patch.effortMin : current.effortMin;
@@ -2296,7 +2672,7 @@ export class FolioEngine {
       (patch.title !== undefined ||
         patch.bodyMd !== undefined ||
         patch.firstStep !== undefined ||
-        patch.recurrenceRule !== undefined)
+        patch.recurrenceRule !== undefined || patch.schedule !== undefined || patch.billing !== undefined)
         ? 'human'
         : current.authoredBy;
 
@@ -2335,7 +2711,7 @@ export class FolioEngine {
            tags_json = ?17, ai_tags_json = ?18, source_quote = ?19, authored_by = ?20,
            version = ?21, etag = ?22, rollover_count = ?23, wont_do_reason = ?24,
            moved_at = ?25, updated_at = ?26, completed_at = ?27, remind_origin = ?30,
-           recurrence_rule = ?31, recurrence_series_id = ?32, recurrence_seq = ?33
+           recurrence_rule = ?31, recurrence_series_id = ?32, recurrence_seq = ?33, schedule_json = ?34
        WHERE id = ?28 AND version = ?29`,
       params: [
         nextKind,
@@ -2367,176 +2743,63 @@ export class FolioEngine {
         nextCompletedAt,
         current.id,
         current.version,
-        remindOrigin, rule, series, seq,
+        remindOrigin, rule, series, seq, this.safeScheduleJson(schedule),
       ],
     };
-    let occurrence: { id: string; insert: SqlStatement } | undefined;
-    if (nextStatus === 'done' && current.status !== 'done' && rule && series && seq) {
+    let occurrence: { id: string; statements: SqlStatement[]; horizon: Horizon } | undefined;
+    if (nextStatus === 'done' && current.status !== 'done' && (rule || generate) && series && seq) {
       occurrence = await this.prepareOccurrence({
-        ...current, title: nextTitle, bodyMd: nextBodyMd, aiSummary: nextAiSummary, firstStep: nextFirstStep,
+        ...current, billing: billing ?? undefined, schedule, hardDeadlineAt: nextHardDeadline,
+        title: nextTitle, bodyMd: nextBodyMd, aiSummary: nextAiSummary, firstStep: nextFirstStep,
         kind: nextKind, horizon: nextHorizon, listSlug: nextListSlug, remindAt: nextRemindAt, remindOrigin,
         waitingOn: nextWaitingOn, energyLevel: nextEnergy, effortMin: nextEffort, visibility: nextVisibility,
         tags: nextTags, aiTags: nextAiTags, authoredBy: nextAuthoredBy,
-      }, rule, series, seq, now, principal.actorId);
+      }, rule, series, seq, now, principal.actorId, opts?.renewal);
     }
     // Reopening a completed recurring item archives any untouched auto-generated future open sibling so max 1 stays open
     const reopeningRecurring =
-      current.status === 'done' &&
+      ['done', 'wont_do', 'archived'].includes(current.status) &&
       !['done', 'wont_do', 'archived'].includes(nextStatus) &&
       Boolean(current.recurrenceSeriesId);
     const futureOpenSiblings = reopeningRecurring
       ? await this.db.all<ItemRow>(
           `SELECT * FROM items
-           WHERE recurrence_series_id = ?1 AND id <> ?2 AND recurrence_seq > ?3
-             AND status NOT IN ('done','wont_do','archived') AND version = 1`,
-          [current.recurrenceSeriesId!, current.id, current.recurrenceSeq ?? 0]
+           WHERE recurrence_series_id = ?1 AND id <> ?2
+             AND status NOT IN ('done','wont_do','archived')`,
+          [current.recurrenceSeriesId!, current.id]
         )
       : [];
+    if (reopeningRecurring) {
+      cas.sql += ` AND NOT EXISTS (SELECT 1 FROM items other WHERE other.recurrence_series_id=?35
+        AND other.id<>?28 AND other.status NOT IN ('done','wont_do','archived'))`;
+      cas.params!.push(current.recurrenceSeriesId);
+    }
+    if (futureOpenSiblings.some(s => s.version > 1 || (s.recurrence_seq ?? 0) <= (current.recurrenceSeq ?? 0))) {
+      throw conflict('下一期已被修改，请先处理同系列中仍在进行的事项。');
+    }
     const reopenArchiveStmts: SqlStatement[] = futureOpenSiblings.map((sib) => ({
       sql: `UPDATE items SET status = 'archived', wont_do_reason = 'Reopened prior occurrence', version = version + 1, etag = ?1, updated_at = ?2
             WHERE id = ?3 AND version = ?4`,
       params: [makeEtag(sib.id, sib.version + 1), now, sib.id, sib.version],
     }));
 
-    // The insert checks the same source version as the following CAS in one D1/SQLite transaction.
-    const batchStmts = occurrence ? [occurrence.insert, cas] : [cas, ...reopenArchiveStmts];
-    const results = await this.db.batch(batchStmts);
-    const casRes = occurrence ? results[1]! : results[0]!;
-    if (casRes.changes !== 1) {
-      throw new FolioError({
-        message: `ETag conflict for item '${current.id}': item was modified concurrently.`,
-        type: 'etag_mismatch',
-        httpStatus: 412,
-        exitCode: 5,
-        recoverable: true,
-        suggestions: [`Re-read item '${current.id}' and retry with its latest ETag.`],
-      });
+    const statements: SqlStatement[] = [...(occurrence?.statements ?? []),
+      ...reopenArchiveStmts.flatMap(stmt => [stmt, requireOneChange]), cas, requireOneChange];
+    if (patch.billing !== undefined || (shouldEncrypt && !current.encrypted && billing)) {
+      statements.push(await this.billingWrite(itemId, billing ?? null, now));
     }
-
-    for (const sib of futureOpenSiblings) {
-      if (sib.remind_at) {
-        await this.reminderChanged(await this.hydrateItem(sib, false), sib.remind_at, 'archived');
-      }
-    }
-
-    const nextOccurrenceItemId = occurrence && results[0]!.changes === 1 ? occurrence.id : undefined;
-    const cancelledTelegramMessageIds = await this.reminderChanged(current, nextRemindAt, nextStatus);
-    if (nextOccurrenceItemId) {
-      const child = await this.getItemDetail(OWNER_PRINCIPAL, nextOccurrenceItemId);
-      await this.indexItem(child);
-      await this.mirrorItemToArchive(child);
-      await this.recordAuditAndBumpRev({
-        principal, runId, entityType: 'item', entityId: child.id, op: 'item.create', before: null,
-        after: { status: child.status, horizon: child.horizon, recurrenceSeq: child.recurrenceSeq, autoGeneratedRecurrence: true },
-        summary: 'Created next occurrence',
-      });
-    }
-    const stmts: SqlStatement[] = [];
-
-    // If visibility changed between standard <-> private, re-encrypt/decrypt child steps & annotations
-    if (nextVisibility !== current.visibility) {
-      for (const s of current.steps ?? []) {
-        const sEnc = await this.maybeEncrypt(s.title, `step:${s.id}:title`, shouldEncrypt);
-        stmts.push({ sql: `UPDATE steps SET title = ?1 WHERE id = ?2`, params: [sEnc.value, s.id] });
-      }
-      for (const a of current.annotations ?? []) {
-        const aEnc = await this.maybeEncrypt(a.content, `annotation:${a.id}:content`, shouldEncrypt);
-        stmts.push({ sql: `UPDATE annotations SET content = ?1 WHERE id = ?2`, params: [aEnc.value, a.id] });
-      }
-    }
-
-    // When moving an item into private vault, redact plaintext fields from prior audit_events for this item
-    if (current.visibility !== 'private' && nextVisibility === 'private') {
-      const priorAuditRows = await this.db.all<{ seq: number; before_json: string | null; after_json: string }>(
-        `SELECT seq, before_json, after_json FROM audit_events WHERE entity_type = 'item' AND entity_id = ?1`,
-        [current.id]
-      );
-      const redactObj = (raw: string | null): string | null => {
-        if (!raw) return null;
-        try {
-          const obj = JSON.parse(raw) as Record<string, unknown>;
-          for (const k of ['title', 'bodyMd', 'aiSummary', 'firstStep', 'sourceQuote', 'wontDoReason']) {
-            if (k in obj && obj[k] !== null && obj[k] !== undefined) obj[k] = '[private]';
-          }
-          return JSON.stringify(obj);
-        } catch {
-          return raw;
-        }
-      };
-      for (const ar of priorAuditRows) {
-        stmts.push({
-          sql: `UPDATE audit_events SET before_json = ?1, after_json = ?2 WHERE seq = ?3`,
-          params: [redactObj(ar.before_json), redactObj(ar.after_json) ?? '{}', ar.seq],
-        });
-      }
-      // Also redact any proposals referencing this item so historical serverDiffSummary/beforeSnapshot never leak plaintext
-      const allProposals = await this.db.all<{ id: string; operations_json: string }>(
-        `SELECT id, operations_json FROM proposals`
-      );
-      for (const pr of allProposals) {
-        try {
-          const ops = JSON.parse(pr.operations_json) as ProposalOperation[];
-          if (!ops.some((op) => op.itemId === current.id)) continue;
-          const redactedOps = ops.map((op) => {
-            if (op.itemId !== current.id) return op;
-            const cleanPatch = { ...op.patch };
-            const cleanBefore = op.beforeSnapshot ? { ...op.beforeSnapshot } : undefined;
-            for (const k of ['title', 'bodyMd', 'aiSummary', 'firstStep', 'wontDoReason']) {
-              if (k in cleanPatch && cleanPatch[k] != null) cleanPatch[k] = '[private]';
-              if (cleanBefore && k in cleanBefore && cleanBefore[k] != null) cleanBefore[k] = '[private]';
-            }
-            return { ...op, patch: cleanPatch, ...(cleanBefore ? { beforeSnapshot: cleanBefore } : {}) };
-          });
-          stmts.push({
-            sql: `UPDATE proposals SET server_diff_summary = ?1, operations_json = ?2 WHERE id = ?3`,
-            params: ['涉及私密条目，内容已脱敏', JSON.stringify(redactedOps), pr.id],
-          });
-        } catch {
-          // ignore malformed legacy JSON
-        }
-      }
-      // Re-encrypt any plaintext attachments linked to this item when moving standard -> private!
-      const plainAtts = await this.db.all<AttachmentRow>(
-        `SELECT * FROM attachments WHERE item_id = ?1 AND encrypted = 0`,
-        [current.id]
-      );
-      for (const att of plainAtts) {
-        const oldKey = att.storage_key;
-        const newKey = `attachments/${att.id}.enc`;
-        if (this.archive.backendName !== 'none') {
-          const rawBytes = await this.archive.get(oldKey);
-          if (rawBytes) {
-            const encBlob = await encryptBinaryBlob(this.encryptionKey!, rawBytes, `attachment:${att.id}`);
-            await this.archive.put(newKey, encBlob, { contentType: 'application/octet-stream' });
-            if (oldKey !== newKey) {
-              await this.archive.delete(oldKey).catch(() => {});
-            }
-          }
-        }
-        const encFn = await this.maybeEncrypt(att.filename, `attachment:${att.id}:filename`, true);
-        const encTr = att.transcript
-          ? await this.maybeEncrypt(att.transcript, `attachment:${att.id}:transcript`, true)
-          : { value: null };
-        stmts.push({
-          sql: `UPDATE attachments SET visibility = 'private', encrypted = 1, storage_key = ?1, filename = ?2, transcript = ?3 WHERE id = ?4`,
-          params: [newKey, encFn.value, encTr.value, att.id],
-        });
-      }
-    }
-
-    if (stmts.length > 0) {
-      await this.db.batch(stmts);
-    }
-
-    // Delete old plaintext mirror if moved into private vault OR moved to another horizon
-    if (this.archive.backendName !== 'none' && (nextVisibility === 'private' || nextHorizon !== current.horizon)) {
-      await this.archive.delete(`mirror/items/${current.horizon}/${current.id}.md`).catch(() => {});
-    }
-
-    const updated = await this.getItemDetail(principal, current.id);
-    await this.indexItem(updated);
-
-    await this.recordAuditAndBumpRev({
+    const changed = { ...current, title: nextTitle, bodyMd: nextBodyMd, aiSummary: nextAiSummary, firstStep: nextFirstStep,
+      visibility: nextVisibility, listSlug: nextListSlug, hardDeadlineAt: nextHardDeadline, remindAt: nextRemindAt,
+      tags: nextTags, aiTags: nextAiTags, recurrenceRule: rule, recurrenceSeriesId: series, recurrenceSeq: seq,
+      schedule, status: nextStatus, horizon: nextHorizon, remindOrigin, energyLevel: nextEnergy,
+      effortMin: nextEffort, wontDoReason: nextWontDoReason };
+    statements.push(...await this.itemIndexStatements(changed));
+    if (occurrence) statements.push(this.prepareAudit({
+      principal, runId, entityType: 'item', entityId: occurrence.id, op: 'item.create', before: null,
+      after: { status: 'open', horizon: occurrence.horizon, autoGeneratedRecurrence: true },
+      summary: 'Created next occurrence',
+    }));
+    statements.push(this.prepareAudit({
       principal,
       runId,
       entityType: 'item',
@@ -2547,7 +2810,7 @@ export class FolioEngine {
         status: current.status,
         horizon: current.horizon,
         listSlug: current.listSlug,
-        hardDeadlineAt: current.hardDeadlineAt,
+        hardDeadlineAt: current.hardDeadlineAt, schedule: current.schedule,
         remindAt: current.remindAt, remindOrigin: current.remindOrigin, recurrenceRule: current.recurrenceRule,
         recurrenceSeriesId: current.recurrenceSeriesId, recurrenceSeq: current.recurrenceSeq,
         energyLevel: current.energyLevel,
@@ -2556,24 +2819,143 @@ export class FolioEngine {
         wontDoReason: current.wontDoReason,
       },
       after: {
-        title: updated.visibility === 'private' ? '[private]' : updated.title,
-        status: updated.status,
-        horizon: updated.horizon,
-        listSlug: updated.listSlug,
-        hardDeadlineAt: updated.hardDeadlineAt,
-        remindAt: updated.remindAt, remindOrigin: updated.remindOrigin, recurrenceRule: updated.recurrenceRule,
-        recurrenceSeriesId: updated.recurrenceSeriesId, recurrenceSeq: updated.recurrenceSeq,
-        energyLevel: updated.energyLevel,
-        effortMin: updated.effortMin,
-        tags: updated.tags,
-        wontDoReason: updated.wontDoReason,
+        title: changed.visibility === 'private' ? '[private]' : changed.title,
+        status: changed.status,
+        horizon: changed.horizon,
+        listSlug: changed.listSlug,
+        hardDeadlineAt: changed.hardDeadlineAt, schedule: changed.schedule,
+        ...(patch.billing !== undefined ? { billingChanged: true } : {}),
+        remindAt: changed.remindAt, remindOrigin: changed.remindOrigin, recurrenceRule: changed.recurrenceRule,
+        recurrenceSeriesId: changed.recurrenceSeriesId, recurrenceSeq: changed.recurrenceSeq,
+        energyLevel: changed.energyLevel,
+        effortMin: changed.effortMin,
+        tags: changed.tags,
+        wontDoReason: changed.wontDoReason,
       },
       reason: patch.reason ?? null,
-      summary: `Updated ${updated.visibility === 'private' ? '[private]' : updated.title}`,
-    });
+      summary: `Updated ${changed.visibility === 'private' ? '[private]' : changed.title}`,
+    }));
 
-    await this.mirrorItemToArchive(updated);
-    return { mode: 'applied', item: updated, runId, cancelledTelegramMessageIds, nextOccurrenceItemId };
+    const finish = async (): Promise<UpdateResult> => {
+      for (const sib of futureOpenSiblings) {
+        if (sib.remind_at) {
+          await this.reminderChanged(await this.hydrateItem(sib, false), sib.remind_at, 'archived');
+        }
+      }
+
+      const nextOccurrenceItemId = occurrence?.id;
+      const cancelledTelegramMessageIds = await this.reminderChanged(current, nextRemindAt, nextStatus);
+      if (nextOccurrenceItemId) {
+        const child = await this.getItemDetail(OWNER_PRINCIPAL, nextOccurrenceItemId);
+        await this.mirrorItemToArchive(child);
+      }
+      const stmts: SqlStatement[] = [];
+
+      // If visibility changed between standard <-> private, re-encrypt/decrypt child steps & annotations
+      if (nextVisibility !== current.visibility) {
+        for (const s of current.steps ?? []) {
+          const sEnc = await this.maybeEncrypt(s.title, `step:${s.id}:title`, shouldEncrypt);
+          stmts.push({ sql: `UPDATE steps SET title = ?1 WHERE id = ?2`, params: [sEnc.value, s.id] });
+        }
+        for (const a of current.annotations ?? []) {
+          const aEnc = await this.maybeEncrypt(a.content, `annotation:${a.id}:content`, shouldEncrypt);
+          stmts.push({ sql: `UPDATE annotations SET content = ?1 WHERE id = ?2`, params: [aEnc.value, a.id] });
+        }
+      }
+
+      // When moving an item into private vault, redact plaintext fields from prior audit_events for this item
+      if (current.visibility !== 'private' && nextVisibility === 'private') {
+        const priorAuditRows = await this.db.all<{ seq: number; before_json: string | null; after_json: string }>(
+          `SELECT seq, before_json, after_json FROM audit_events WHERE entity_type = 'item' AND entity_id = ?1`,
+          [current.id]
+        );
+        const redactObj = (raw: string | null): string | null => {
+          if (!raw) return null;
+          try {
+            const obj = JSON.parse(raw) as Record<string, unknown>;
+            for (const k of ['title', 'bodyMd', 'aiSummary', 'firstStep', 'sourceQuote', 'wontDoReason']) {
+              if (k in obj && obj[k] !== null && obj[k] !== undefined) obj[k] = '[private]';
+            }
+            return JSON.stringify(obj);
+          } catch {
+            return raw;
+          }
+        };
+        for (const ar of priorAuditRows) {
+          stmts.push({
+            sql: `UPDATE audit_events SET before_json = ?1, after_json = ?2 WHERE seq = ?3`,
+            params: [redactObj(ar.before_json), redactObj(ar.after_json) ?? '{}', ar.seq],
+          });
+        }
+        // Also redact any proposals referencing this item so historical serverDiffSummary/beforeSnapshot never leak plaintext
+        const allProposals = await this.db.all<{ id: string; operations_json: string }>(
+          `SELECT id, operations_json FROM proposals`
+        );
+        for (const pr of allProposals) {
+          try {
+            const ops = JSON.parse(pr.operations_json) as ProposalOperation[];
+            if (!ops.some((op) => op.itemId === current.id)) continue;
+            const redactedOps = ops.map((op) => {
+              if (op.itemId !== current.id) return op;
+              const cleanPatch = { ...op.patch };
+              const cleanBefore = op.beforeSnapshot ? { ...op.beforeSnapshot } : undefined;
+              for (const k of ['title', 'bodyMd', 'aiSummary', 'firstStep', 'wontDoReason']) {
+                if (k in cleanPatch && cleanPatch[k] != null) cleanPatch[k] = '[private]';
+                if (cleanBefore && k in cleanBefore && cleanBefore[k] != null) cleanBefore[k] = '[private]';
+              }
+              return { ...op, patch: cleanPatch, ...(cleanBefore ? { beforeSnapshot: cleanBefore } : {}) };
+            });
+            stmts.push({
+              sql: `UPDATE proposals SET server_diff_summary = ?1, operations_json = ?2 WHERE id = ?3`,
+              params: ['涉及私密条目，内容已脱敏', JSON.stringify(redactedOps), pr.id],
+            });
+          } catch {
+            // ignore malformed legacy JSON
+          }
+        }
+        // Re-encrypt any plaintext attachments linked to this item when moving standard -> private!
+        const plainAtts = await this.db.all<AttachmentRow>(
+          `SELECT * FROM attachments WHERE item_id = ?1 AND encrypted = 0`,
+          [current.id]
+        );
+        for (const att of plainAtts) {
+          const oldKey = att.storage_key;
+          const newKey = `attachments/${att.id}.enc`;
+          if (this.archive.backendName !== 'none') {
+            const rawBytes = await this.archive.get(oldKey);
+            if (rawBytes) {
+              const encBlob = await encryptBinaryBlob(this.encryptionKey!, rawBytes, `attachment:${att.id}`);
+              await this.archive.put(newKey, encBlob, { contentType: 'application/octet-stream' });
+              if (oldKey !== newKey) {
+                await this.archive.delete(oldKey).catch(() => {});
+              }
+            }
+          }
+          const encFn = await this.maybeEncrypt(att.filename, `attachment:${att.id}:filename`, true);
+          const encTr = att.transcript
+            ? await this.maybeEncrypt(att.transcript, `attachment:${att.id}:transcript`, true)
+            : { value: null };
+          stmts.push({
+            sql: `UPDATE attachments SET visibility = 'private', encrypted = 1, storage_key = ?1, filename = ?2, transcript = ?3 WHERE id = ?4`,
+            params: [newKey, encFn.value, encTr.value, att.id],
+          });
+        }
+      }
+
+      if (stmts.length > 0) {
+        await this.db.batch(stmts);
+      }
+
+      // Delete old plaintext mirror if moved into private vault OR moved to another horizon
+      if (this.archive.backendName !== 'none' && (nextVisibility === 'private' || nextHorizon !== current.horizon)) {
+        await this.archive.delete(`mirror/items/${current.horizon}/${current.id}.md`).catch(() => {});
+      }
+
+      const updated = await this.getItemDetail(principal, current.id);
+      await this.mirrorItemToArchive(updated);
+      return { mode: 'applied', item: updated, runId, cancelledTelegramMessageIds, nextOccurrenceItemId };
+    };
+    return { statements, finish };
   }
 
   async toggleStep(
@@ -2717,6 +3099,25 @@ export class FolioEngine {
     rawInput: unknown,
     internalOpts?: { skipQuotaGuard?: boolean }
   ): Promise<ChangeProposal> {
+    const plan = await this.prepareProposal(principal, rawInput, internalOpts);
+    await this.guardedBatch(plan.statements);
+    return plan.finish();
+  }
+
+  private async proposalOperations(principal: AuthPrincipal, id: string, ops: ProposalOperation[]) {
+    return Promise.all(ops.map(async (op, index) => {
+      const patch = { ...op.patch };
+      if (!canReadBilling(principal)) delete patch.billing;
+      else if (typeof patch.billing === 'string') {
+        patch.billing = ItemBillingSchema.parse(JSON.parse(await decryptField(this.requireEncryptionKey(), patch.billing,
+          `proposal:${id}:${index}:billing:v1`)));
+      }
+      return { ...op, patch };
+    }));
+  }
+
+  private async prepareProposal(principal: AuthPrincipal, rawInput: unknown, internalOpts?: { skipQuotaGuard?: boolean })
+    : Promise<Prepared<ChangeProposal>> {
     const isOwner = isOwnerPrincipal(principal);
     if (!isOwner) {
       if (!principal.scopes.has('proposals:create') && !principal.scopes.has('tasks:organize')) {
@@ -2750,6 +3151,12 @@ export class FolioEngine {
       const beforeSnapshot: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(op.patch)) {
         if (v === undefined) continue;
+        if (k === 'billing') {
+          assertScope(principal, 'billing:write');
+          this.requireEncryptionKey();
+          changedFields.push('账单信息已变更');
+          continue;
+        }
         const oldVal = (target as unknown as Record<string, unknown>)[k];
         beforeSnapshot[k] = oldVal ?? null;
         if (JSON.stringify(oldVal) !== JSON.stringify(v)) {
@@ -2774,46 +3181,30 @@ export class FolioEngine {
     const now = new Date().toISOString();
     const serverDiffSummary = summaryLines.join('\n');
 
-    await this.db.run(
-      `INSERT INTO proposals (
+    const stored = await Promise.all(enrichedOps.map(async (op, index) => {
+      if (!op.patch.billing) return op;
+      const billing = await encryptField(this.requireEncryptionKey(), JSON.stringify(op.patch.billing), `proposal:${id}:${index}:billing:v1`);
+      return { ...op, patch: { ...op.patch, billing } };
+    }));
+    const statements: SqlStatement[] = [{
+      sql: `INSERT INTO proposals (
         id, run_id, actor_id, token_id, status, server_diff_summary, agent_reason, operations_json, created_at
       ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8)`,
-      [
-        id,
-        runId,
-        principal.actorId,
-        principal.tokenId,
-        serverDiffSummary,
-        input.agentReason ?? null,
-        JSON.stringify(enrichedOps),
-        now,
-      ]
-    );
-
-    await this.recordAuditAndBumpRev({
-      principal,
-      runId,
-      entityType: 'proposal',
-      entityId: id,
-      op: 'proposal.create',
-      before: null,
-      after: { operationCount: enrichedOps.length, serverDiffSummary },
-      reason: input.agentReason ?? null,
+      params: [id, runId, principal.actorId, principal.tokenId, serverDiffSummary,
+        input.agentReason ?? null, JSON.stringify(stored), now],
+    }];
+    statements.push(this.prepareAudit({
+      principal, runId, entityType: 'proposal', entityId: id, op: 'proposal.create', before: null,
+      after: { operationCount: enrichedOps.length, serverDiffSummary }, reason: input.agentReason ?? null,
       summary: `Agent proposed ${enrichedOps.length} change(s)`,
-    });
-
-    return {
-      id,
-      runId,
-      actorId: principal.actorId,
-      tokenId: principal.tokenId,
-      status: 'pending',
-      serverDiffSummary,
-      agentReason: input.agentReason ?? null,
-      operations: enrichedOps,
-      createdAt: now,
-      resolvedAt: null,
-    };
+    }));
+    return { statements, finish: async () => {
+      return {
+        id, runId, actorId: principal.actorId, tokenId: principal.tokenId, status: 'pending',
+        serverDiffSummary, agentReason: input.agentReason ?? null,
+        operations: await this.proposalOperations(principal, id, enrichedOps), createdAt: now, resolvedAt: null,
+      };
+    } };
   }
 
   async listProposals(principal: AuthPrincipal, status?: ChangeProposal['status']): Promise<ChangeProposal[]> {
@@ -2843,7 +3234,7 @@ export class FolioEngine {
     const out: ChangeProposal[] = [];
 
     for (const { row: r, ops } of parsed) {
-      if (ops.some(op => visibility.get(op.itemId) === false)) continue;
+      if (!isOwner && ops.some(op => !visibility.get(op.itemId))) continue;
       out.push({
         id: r.id,
         runId: r.run_id,
@@ -2852,7 +3243,7 @@ export class FolioEngine {
         status: r.status,
         serverDiffSummary: r.server_diff_summary,
         agentReason: r.agent_reason,
-        operations: ops,
+        operations: await this.proposalOperations(principal, r.id, ops),
         createdAt: r.created_at,
         resolvedAt: r.resolved_at,
       });
@@ -2875,7 +3266,9 @@ export class FolioEngine {
       });
     }
 
-    const ops = JSON.parse(row.operations_json) as ProposalOperation[];
+    const stored = JSON.parse(row.operations_json) as ProposalOperation[];
+    if (stored.some(op => op.patch.billing !== undefined)) assertScope(principal, 'billing:write');
+    const ops = await this.proposalOperations(OWNER_PRINCIPAL, row.id, stored);
     // Pre-verify every operation's ETag before mutating anything (fail-closed)
     for (const op of ops) {
       const target = await this.getItemDetail(OWNER_PRINCIPAL, op.itemId);
@@ -2911,6 +3304,7 @@ export class FolioEngine {
       });
       if (res.mode === 'applied') {
         latestEtagByItem.set(op.itemId, res.item.etag);
+        if (!canReadBilling(principal)) delete res.item.billing;
         appliedItems.push(res.item);
       }
     }
@@ -2947,7 +3341,7 @@ export class FolioEngine {
         status: 'approved',
         serverDiffSummary: row.server_diff_summary,
         agentReason: row.agent_reason,
-        operations: ops,
+        operations: await this.proposalOperations(principal, row.id, ops),
         createdAt: row.created_at,
         resolvedAt: now,
       },
@@ -2999,7 +3393,7 @@ export class FolioEngine {
       status: 'rejected',
       serverDiffSummary: row.server_diff_summary,
       agentReason: row.agent_reason,
-      operations: JSON.parse(row.operations_json) as ProposalOperation[],
+      operations: await this.proposalOperations(principal, row.id, JSON.parse(row.operations_json) as ProposalOperation[]),
       createdAt: row.created_at,
       resolvedAt: now,
     };
@@ -3127,6 +3521,9 @@ export class FolioEngine {
     const deferredCaptureEvents: AuditRow[] = [];
     const now = new Date().toISOString();
 
+    // Archive generated children before restoring a completed parent.
+    const generated = (evt: AuditRow) => evt.op === 'item.create' && JSON.parse(evt.after_json).autoGeneratedRecurrence === true;
+    events.sort((a, b) => Number(generated(b)) - Number(generated(a)));
     for (const evt of events) {
       if (evt.entity_type === 'capture' && evt.op === 'capture.triage_state') {
         deferredCaptureEvents.push(evt);
@@ -3149,7 +3546,8 @@ export class FolioEngine {
           skippedConflicts.push({ entityId: evt.entity_id, reason: 'Item moved to protected/private partition; preserved safely.' });
           continue;
         }
-        if ((row.authored_by === 'human' && (row.version > 1 || evt.actor_id !== row.created_by_actor_id)) ||
+        if ((after.autoGeneratedRecurrence && row.version > 1) ||
+            (row.authored_by === 'human' && (row.version > 1 || evt.actor_id !== row.created_by_actor_id)) ||
             (!isOwner && row.remind_at && row.remind_origin === 'human' && row.version > 1)) {
           if (typeof after.sourceCaptureId === 'string') skippedSourceCaptures.add(after.sourceCaptureId);
           skippedConflicts.push({ entityId: evt.entity_id, reason: 'Human subsequently edited this item; preserved safely.' });
@@ -3192,7 +3590,9 @@ export class FolioEngine {
 
         // Verify ALL recorded fields still match `after` before restoring `before`
         let conflictField: string | null = null;
-        if (after.horizon !== undefined && hydrated.horizon !== after.horizon) conflictField = 'horizon';
+        if (after.billingChanged) conflictField = 'billing';
+        else if (after.schedule !== undefined && JSON.stringify(hydrated.schedule) !== JSON.stringify(after.schedule)) conflictField = 'schedule';
+        else if (after.horizon !== undefined && hydrated.horizon !== after.horizon) conflictField = 'horizon';
         else if (after.status !== undefined && hydrated.status !== after.status) conflictField = 'status';
         else if (after.listSlug !== undefined && hydrated.listSlug !== after.listSlug) conflictField = 'listSlug';
         else if (after.title !== undefined && hydrated.title !== after.title) conflictField = 'title';
@@ -3249,8 +3649,9 @@ export class FolioEngine {
                version = version + 1,
                etag = ?15,
                updated_at = ?16, remind_at = ?18, remind_origin = ?19, recurrence_rule = ?20,
-               recurrence_series_id = ?21, recurrence_seq = ?22
-           WHERE id = ?17 AND version = ?23`,
+               recurrence_series_id = ?21, recurrence_seq = ?22, schedule_json = ?24
+           WHERE id = ?17 AND version = ?23 AND (?21 IS NULL OR ?2 IS NULL OR ?2 IN ('done','wont_do','archived')
+             OR NOT EXISTS (SELECT 1 FROM items WHERE recurrence_series_id=?21 AND id<>?17 AND status NOT IN ('done','wont_do','archived')))`,
           [
             restoredTitle,
             (before.status as string | undefined) ?? null,
@@ -3275,6 +3676,7 @@ export class FolioEngine {
             before.recurrenceSeriesId !== undefined ? before.recurrenceSeriesId as string | null : row.recurrence_series_id,
             before.recurrenceSeq !== undefined ? before.recurrenceSeq as number | null : row.recurrence_seq,
             row.version,
+            before.schedule === undefined ? row.schedule_json : before.schedule ? JSON.stringify(before.schedule) : null,
           ]
         );
         if (!restored.changes) {
@@ -3289,23 +3691,7 @@ export class FolioEngine {
         const refreshedRow = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [row.id]);
         if (refreshedRow) {
           const refreshed = await this.hydrateItem(refreshedRow, false);
-          await this.indexFtsDocument({
-            docId: `item:${refreshed.id}`,
-            entityType: 'item',
-            entityId: refreshed.id,
-            visibility: refreshed.visibility,
-            listSlug: refreshed.listSlug,
-            createdAt: refreshed.createdAt,
-            plainTexts: [
-              refreshed.title,
-              refreshed.bodyMd,
-              refreshed.aiSummary ?? '',
-              refreshed.firstStep ?? '',
-              refreshed.sourceQuote ?? '',
-              ...refreshed.tags,
-              ...refreshed.aiTags,
-            ],
-          });
+          await this.indexItem(refreshed);
           await this.mirrorItemToArchive(refreshed);
         }
         revertedCount += 1;
@@ -3329,7 +3715,7 @@ export class FolioEngine {
           skippedConflicts.push({ entityId: evt.entity_id, reason: 'Group still contains active items; preserved safely.' });
           continue;
         }
-        await this.db.run(`UPDATE lists SET archived_at = ?1, updated_at = ?1 WHERE id = ?2`, [now, row.id]);
+        await this.db.run(`UPDATE lists SET archived_at = ?1, updated_at = ?1, version=version+1 WHERE id = ?2`, [now, row.id]);
         revertedCount += 1;
       } else if (evt.entity_type === 'list' && evt.op === 'list.update' && before) {
         const row = await this.db.get<ListRow>(`SELECT * FROM lists WHERE id = ?1`, [evt.entity_id]);
@@ -3339,7 +3725,9 @@ export class FolioEngine {
           continue;
         }
         let conflictField: string | null = null;
-        if (after.name !== undefined && after.name !== '[private]' && row.name !== after.name) conflictField = 'name';
+        if (after.groupId !== undefined && row.group_id !== after.groupId) conflictField = 'groupId';
+        else if (typeof before.groupId === 'string' && !await this.db.get('SELECT 1 FROM list_groups WHERE id=?1', [before.groupId])) conflictField = 'groupId';
+        else if (after.name !== undefined && after.name !== '[private]' && row.name !== after.name) conflictField = 'name';
         else if (after.icon !== undefined && row.icon !== after.icon) conflictField = 'icon';
         else if (after.tone !== undefined && row.tone !== after.tone) conflictField = 'tone';
         else if (after.kind !== undefined && row.kind !== after.kind) conflictField = 'kind';
@@ -3365,7 +3753,7 @@ export class FolioEngine {
                kind = COALESCE(?4, kind),
                description = COALESCE(?5, description),
                pinned = COALESCE(?6, pinned),
-               archived_at = ?7,
+               archived_at = ?7, group_id = ?10, version=version+1,
                updated_at = ?8
            WHERE id = ?9`,
           [
@@ -3378,6 +3766,7 @@ export class FolioEngine {
             before.archivedAt !== undefined ? (before.archivedAt as string | null) : row.archived_at,
             now,
             row.id,
+            before.groupId === undefined ? row.group_id : before.groupId as string | null,
           ]
         );
         revertedCount += 1;
@@ -3420,7 +3809,7 @@ export class FolioEngine {
   async recallSearch(
     principal: AuthPrincipal,
     rawQuery: string,
-    opts: { entityType?: 'all' | 'item' | 'capture'; limit?: number } = {}
+    opts: ItemFilters & { entityType?: 'all' | 'item' | 'capture'; limit?: number } = {}
   ): Promise<{ items: FolioItem[]; captures: RawCapture[]; softTimeHint: string | null }> {
     assertAnyReadScope(principal, ['tasks:read', 'vault:read', 'capture:read']);
     const isOwner = isOwnerPrincipal(principal);
@@ -3436,6 +3825,13 @@ export class FolioEngine {
     const matchedItems: Array<{ item: FolioItem; score: number }> = [];
     const matchedCaptures: Array<{ capture: RawCapture; score: number }> = [];
 
+    const searchParams: SqlParam[] = [ftsQuery];
+    const conditions = this.itemConditions(principal, opts, searchParams);
+    const itemMatch = conditions.length
+      ? `AND (entity_type <> 'item' OR EXISTS (SELECT 1 FROM items WHERE id=search_fts.entity_id AND ${conditions.join(' AND ')}))` : '';
+    if (!rawQuery.trim() && canReadItems && entityFilter !== 'capture') {
+      return { items: await this.queryItems(principal, { ...ItemFiltersSchema.parse(opts), limit }), captures: [], softTimeHint: null };
+    }
     if (ftsQuery) {
       const ftsRows = await this.db.all<{
         entity_type: 'capture' | 'item';
@@ -3447,10 +3843,11 @@ export class FolioEngine {
       }>(
         `SELECT entity_type, entity_id, visibility, list_slug, created_at, bm25(search_fts) AS rank_score
          FROM search_fts
-         WHERE search_fts MATCH ?1
+         WHERE search_fts MATCH ?1 ${itemMatch}
+         ${entityFilter === 'item' ? "AND entity_type='item'" : entityFilter === 'capture' ? "AND entity_type='capture'" : ''}
          ORDER BY rank_score ASC
          LIMIT 120`,
-        [ftsQuery]
+        searchParams
       );
 
       for (let i = 0; i < ftsRows.length; i++) {
@@ -3462,7 +3859,7 @@ export class FolioEngine {
         }
         const score = computeRecallScore(i, row.created_at, softTime);
         if (row.entity_type === 'item' && canReadItems) {
-          const itemRow = await this.db.get<ItemRow>(`SELECT * FROM items WHERE id = ?1`, [row.entity_id]);
+          const itemRow = await this.db.get<ItemRow>(`SELECT ${itemColumns(principal)} FROM items WHERE id = ?1`, [row.entity_id]);
           if (!itemRow) continue;
           // Authoritative re-check against DB row (never trust potentially stale FTS columns alone!)
           if (!isOwner) {
@@ -3483,7 +3880,9 @@ export class FolioEngine {
     if (isOwner && rawQuery.trim().length > 0) {
       const needle = rawQuery.trim().toLowerCase();
       if (entityFilter === 'all' || entityFilter === 'item') {
-        const privItems = await this.db.all<ItemRow>(`SELECT * FROM items WHERE visibility = 'private' ORDER BY updated_at DESC LIMIT 200`);
+        const params: SqlParam[] = [];
+        const where = ["visibility = 'private'", ...this.itemConditions(principal, opts, params)];
+        const privItems = await this.db.all<ItemRow>(`SELECT ${itemColumns(principal)} FROM items WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT 200`, params);
         for (const row of privItems) {
           const hydrated = await this.hydrateItem(row, false);
           const hay = `${hydrated.title} ${hydrated.bodyMd} ${hydrated.tags.join(' ')}`.toLowerCase();
@@ -3559,9 +3958,9 @@ export class FolioEngine {
     return results[1]!.changes;
   }
 
-  private async carryoverRows(principal: AuthPrincipal, timezone: string, preview: boolean, ids?: string[]) {
-    const params: SqlParam[] = [new Date(todayStartMs(timezone)).toISOString()];
-    const filters = ["status NOT IN ('done','wont_do','archived')", "horizon IN ('today','now')", 'moved_at < ?1'];
+  private async carryoverRows(principal: AuthPrincipal, startAt: string, preview: boolean, ids?: string[]) {
+    const params: SqlParam[] = [startAt];
+    const filters = [visibleSurface, "status NOT IN ('done','wont_do','archived')", "horizon IN ('today','now')", 'moved_at < ?1'];
     if (!isOwnerPrincipal(principal)) {
       filters.push("visibility = 'standard'", 'list_slug NOT IN (SELECT slug FROM lists WHERE ai_hidden = 1)');
       if (principal.allowedLists.size) {
@@ -3574,13 +3973,14 @@ export class FolioEngine {
       filters.push(`id IN (SELECT value FROM json_each(?${params.length}))`);
     }
     return this.db.all<ItemRow & { total: number }>(
-      `SELECT *, COUNT(*) OVER () AS total FROM items WHERE ${filters.join(' AND ')}
+      `SELECT ${itemColumns(principal)}, COUNT(*) OVER () AS total FROM items WHERE ${filters.join(' AND ')}
        ORDER BY moved_at, id ${preview ? 'LIMIT 10' : ''}`, params);
   }
 
   async carryover(principal: AuthPrincipal, action: 'keep_today' | 'defer_soon' | 'defer_someday', ids?: string[]) {
     this.assertDeviceOwner(principal);
-    const rows = await this.carryoverRows(principal, (await this.getSettings()).timezone, false, ids);
+    const startAt = new Date(todayStartMs((await this.getSettings()).timezone)).toISOString();
+    const rows = await this.carryoverRows(principal, startAt, false, ids);
     const items: FolioItem[] = [];
     const runId = prefixedId('run');
     for (const row of rows) {
@@ -3595,17 +3995,20 @@ export class FolioEngine {
 
   async getResurfaceBrief(principal: AuthPrincipal): Promise<ResurfaceBrief> {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
-    return this.loadResurfaceBrief(principal, this.getSettings(), this.queryItems(principal, { status: 'active_all', limit: 200 }));
+    const settings = await this.getSettings();
+    const now = Date.now();
+    const window = dateWindow(settings.timezone, 1, now);
+    const data = await this.snapshotItems(principal, false, settings.timezone, window, now);
+    return this.loadResurfaceBrief(principal, settings, data, window, now);
   }
 
   private async loadResurfaceBrief(
-    principal: AuthPrincipal, settingsPromise: Promise<WorkspaceSettings>, activePromise: Promise<FolioItem[]>
+    principal: AuthPrincipal, settings: WorkspaceSettings, data: { active: FolioItem[]; todayItems: FolioItem[] },
+    window: ReturnType<typeof dateWindow>, now: number
   ): Promise<ResurfaceBrief> {
     const isOwner = isOwnerPrincipal(principal);
-    const [settings, activeItems, carryover, rawCapRow, propRow] = await Promise.all([
-      settingsPromise,
-      activePromise,
-      settingsPromise.then(settings => this.carryoverRows(principal, settings.timezone, true)),
+    const [carryover, rawCapRow, propRow] = await Promise.all([
+      this.carryoverRows(principal, window.startAt, true),
       isOwner || principal.scopes.has('capture:read')
         ? this.db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM raw_captures WHERE triage_state = 'raw'
             ${isOwner ? '' : "AND visibility = 'standard'"}`)
@@ -3615,8 +4018,13 @@ export class FolioEngine {
             ${isOwner ? '' : 'AND token_id = ?1'}`, isOwner ? [] : [principal.tokenId])
         : null,
     ]);
-    const todayItems = activeItems.filter((i) => i.horizon === 'now' || i.horizon === 'today');
-    const morningCarryover = await Promise.all(carryover.map(row => this.hydrateItem(row)));
+    const activeItems = data.active.filter(item => {
+      const reminder = validInstant(item.remindAt);
+      const due = deadlineDate(settings.timezone, item.hardDeadlineAt);
+      return item.schedule?.surfaceMode !== 'forecast_only' &&
+        (!reminder || Date.parse(reminder) <= now) && (!due || due <= window.workspaceDate);
+    });
+    const morningCarryover = await Promise.all(carryover.map(row => this.hydrateItem(row, false, now)));
     const staleNudges = activeItems
       .filter(
         (i) =>
@@ -3639,27 +4047,56 @@ export class FolioEngine {
       forgottenGems,
       unprocessedCapturesCount: Number(rawCapRow?.cnt ?? 0),
       pendingProposalsCount: Number(propRow?.cnt ?? 0),
-      todayCount: todayItems.length,
+      todayCount: data.todayItems.length,
       todayCapacityLimit: settings.todayCapacityLimit,
     };
   }
 
-  private async snapshotItems(principal: AuthPrincipal, full: boolean) {
-    // Each horizon has an independent limit and can contain items beyond the first 200.
-    const [now, today, evening, all] = await Promise.all([
-      this.queryItemRows(principal, { status: 'active_all', horizon: 'now', limit: 20 }),
-      this.queryItemRows(principal, { status: 'active_all', horizon: 'today', limit: 50 }),
-      this.queryItemRows(principal, { status: 'active_all', horizon: 'evening', limit: 50 }),
-      full ? this.queryItemRows(principal, { limit: 200 }) : [],
+  private workspaceRows(principal: AuthPrincipal, conditions: string[], params: SqlParam[], order: string) {
+    const where = [...conditions, ...this.itemConditions(principal, {}, params)];
+    return this.db.all<ItemRow>(`SELECT ${itemColumns(principal)} FROM items WHERE ${where.join(' AND ')} ORDER BY ${order}`, params);
+  }
+
+  async queryAgenda(principal: AuthPrincipal, days = 30) {
+    assertScope(principal, 'tasks:read');
+    const { timezone } = await this.getSettings();
+    const now = Date.now();
+    const window = dateWindow(timezone, WindowDaysSchema.parse(days), now);
+    // Agenda includes today separately and then the next N complete days.
+    window.windowEndDate = shiftDate(window.windowEndDate, 1);
+    const rows = await this.workspaceRows(principal, [activeStatus, visibleSurface,
+      "(horizon IN ('now','today') OR remind_at < ?1 OR hard_deadline_at < ?2 OR length(hard_deadline_at)>10 OR recurrence_rule IS NOT NULL)"],
+      [atLocalTime(window.windowEndDate, timezone), window.windowEndDate], "horizon <> 'now', sort_rank, id");
+    return agenda(await Promise.all(rows.map(row => this.hydrateItem(row))), window, timezone, new Date(now).toISOString());
+  }
+
+  async getBillingSummary(principal: AuthPrincipal, days = 30) {
+    assertScope(principal, 'billing:read');
+    const { timezone } = await this.getSettings();
+    const window = dateWindow(timezone, WindowDaysSchema.parse(days));
+    const rows = await this.workspaceRows(principal, [activeStatus,
+      'EXISTS (SELECT 1 FROM item_billing WHERE item_id=items.id)'], [], 'sort_rank, id');
+    return billingSummary(await Promise.all(rows.map(row => this.hydrateItem(row))), window, timezone);
+  }
+
+  private async snapshotItems(principal: AuthPrincipal, full: boolean, timezone: string, window: ReturnType<typeof dateWindow>, now: number) {
+    const [today, evening, active, recent] = await Promise.all([
+      this.workspaceRows(principal, [visibleSurface, activeStatus,
+        "(horizon IN ('now','today') OR remind_at < ?1 OR hard_deadline_at < ?2 OR length(hard_deadline_at)>10)"],
+        [window.nextDayAt, window.windowEndDate], "horizon <> 'now', sort_rank, created_at DESC"),
+      this.workspaceRows(principal, [activeStatus, "horizon = 'evening'", visibleSurface], [], 'sort_rank, created_at DESC LIMIT 50'),
+      this.workspaceRows(principal, [activeStatus], [], 'sort_rank, created_at DESC LIMIT 500'),
+      full ? this.workspaceRows(principal, [closedStatus], [], 'updated_at DESC, id DESC LIMIT 60') : [],
     ]);
-    const rows = new Map([...all, ...now, ...today, ...evening].map(row => [row.id, row]));
-    const hydrated = await this.hydrateItemsWithChildren([...rows.values()]);
+    const rows = new Map([...active, ...recent, ...today, ...evening].map(row => [row.id, row]));
+    const hydrated = await this.hydrateItemsWithChildren([...rows.values()], undefined, now);
     const byId = new Map(hydrated.map(item => [item.id, item]));
     const itemFor = (row: ItemRow) => byId.get(row.id)!;
     return {
-      todayItems: [...now, ...today].map(itemFor),
+      ...todaySections(today.map(itemFor), window, timezone),
       eveningItems: evening.map(itemFor),
-      allItems: all.map(itemFor),
+      active: active.map(itemFor),
+      allItems: full ? [...active, ...recent].map(itemFor) : [],
     };
   }
 
@@ -3670,16 +4107,20 @@ export class FolioEngine {
 
   async getWorkspaceSnapshot(principal: AuthPrincipal, matches?: (etag: string) => boolean) {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
+    const now = Date.now();
     let versionRows: SettingRow[] | undefined;
+    let window: ReturnType<typeof dateWindow> | undefined;
     let etag: string | undefined;
     if (matches) {
       versionRows = await this.snapshotVersionRows();
-      etag = await this.getSnapshotEtag(principal, this.parseSettings(versionRows));
+      const state = this.parseSettings(versionRows);
+      window = dateWindow(state.settings.timezone, 1, now);
+      etag = await this.getSnapshotEtag(principal, { ...state, workspaceDate: window.workspaceDate });
       if (matches(etag)) return { etag, snapshot: null };
     }
     const owner = isOwnerPrincipal(principal);
     const [{ context, allItems }, allCaptures, runs, attachments] = await Promise.all([
-      this.loadContext(principal, true, versionRows),
+      this.loadContext(principal, true, now, versionRows, window),
       owner || principal.scopes.has('capture:read') ? this.listCaptures(principal, { limit: 100 }) : [],
       owner || principal.scopes.has('tasks:read') ? this.listAgentRuns(principal, 30) : [],
       this.listAttachments(principal, { limit: 200 }),
@@ -3690,21 +4131,24 @@ export class FolioEngine {
     };
   }
 
-  private async loadContext(principal: AuthPrincipal, full: boolean, versionRows?: SettingRow[]) {
+  private async loadContext(principal: AuthPrincipal, full: boolean, now = Date.now(), versionRows?: SettingRow[], window?: ReturnType<typeof dateWindow>) {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
     const isOwner = isOwnerPrincipal(principal);
     const state = this.db.all<SettingRow>(versionRows
       ? "SELECT key, value_json FROM settings WHERE key NOT IN ('workspace_rev','timezone')"
       : 'SELECT key, value_json FROM settings')
-      .then(rows => this.parseSettings(versionRows ? [...versionRows, ...rows] : rows));
-    const active = this.queryItems(principal, { status: 'active_all', limit: 200 });
-    const [{ rev, settings }, lists, { todayItems, eveningItems, allItems }, allActive, resurface, rawCaptures, pendingProposals] =
+      .then(rows => {
+        const parsed = this.parseSettings(versionRows ? [...versionRows, ...rows] : rows);
+        return { ...parsed, window: window ?? dateWindow(parsed.settings.timezone, 1, now) };
+      });
+    const data = state.then(({ settings, window }) => this.snapshotItems(principal, full, settings.timezone, window, now));
+    const [{ rev, settings }, lists, listGroups, { active: allActive, allItems, ...sections }, resurface, rawCaptures, pendingProposals] =
       await Promise.all([
         state,
         this.listLists(principal, { includeArchived: full && isOwner }),
-        this.snapshotItems(principal, full),
-        active,
-        this.loadResurfaceBrief(principal, state.then(s => s.settings), active),
+        this.listGroups(principal),
+        data,
+        Promise.all([state, data]).then(([{ settings, window }, items]) => this.loadResurfaceBrief(principal, settings, items, window, now)),
         isOwner || principal.scopes.has('capture:read') ? this.listCaptures(principal, { triageState: 'raw', limit: 30 }) : [],
         isOwner || principal.scopes.has('proposals:read') ? this.listProposals(principal, 'pending') : [],
       ]);
@@ -3717,9 +4161,9 @@ export class FolioEngine {
     }
 
     const context = {
-      serverTime: new Date().toISOString(),
+      serverTime: new Date(now).toISOString(),
       rev, settings, lists, knownTags: Array.from(tagSet).sort(), rawCaptures,
-      todayItems, eveningItems, pendingProposals, resurface,
+      ...sections, listGroups, pendingProposals, resurface,
     };
     return { context, allItems };
   }
@@ -3785,7 +4229,7 @@ export class FolioEngine {
       });
     }
 
-    const [lists, rawCaptureRows, itemRows, propRows, auditRows, settings, attachmentRows, steps, annotations] = await Promise.all([
+    const [lists, rawCaptureRows, itemRows, propRows, auditRows, settings, attachmentRows, steps, annotations, listGroups, billingRows] = await Promise.all([
       this.listLists(OWNER_PRINCIPAL, { includeArchived: true, includeCounts: false }),
       this.db.all<RawCaptureRow>(`SELECT * FROM raw_captures ORDER BY receipt_no ASC`),
       this.db.all<ItemRow>(`SELECT * FROM items ORDER BY created_at ASC`),
@@ -3795,6 +4239,8 @@ export class FolioEngine {
       this.db.all<AttachmentRow>(`SELECT * FROM attachments ORDER BY created_at, id`),
       this.db.all<StepRow>(`SELECT * FROM steps ORDER BY sort_rank, created_at`),
       this.db.all<AnnotationRow>(`SELECT * FROM annotations WHERE target_type='item' ORDER BY created_at DESC`),
+      this.listGroups(OWNER_PRINCIPAL),
+      this.db.all<BillingRow>('SELECT * FROM item_billing ORDER BY item_id'),
     ]);
 
     const captures = await Promise.all(rawCaptureRows.map((r) => this.hydrateCapture(r)));
@@ -3802,7 +4248,12 @@ export class FolioEngine {
     const stepsCount = items.reduce((acc, it) => acc + (it.steps?.length ?? 0), 0);
 
     const payload = {
-      schemaVersion: 1,
+      schemaVersion: 2,
+      listGroups,
+      itemBilling: await Promise.all(billingRows.map(async row => ({
+        itemId: row.item_id, updatedAt: row.updated_at,
+        billing: await this.readBilling(row.item_id, row.payload, row.encrypted),
+      }))),
       exportedAt: new Date().toISOString(),
       settings,
       lists,
@@ -3830,6 +4281,8 @@ export class FolioEngine {
       envelope,
       sha256,
       counts: {
+        listGroups: listGroups.length,
+        itemBilling: billingRows.length,
         lists: lists.length,
         captures: captures.length,
         items: items.length,
@@ -3845,6 +4298,9 @@ export class FolioEngine {
       throw new FolioError({ message: 'FOLIO_ENCRYPTION_KEY is required to verify backup.', type: 'encryption_key_missing', httpStatus: 400, exitCode: 2 });
     }
     const payload = await decryptBackupEnvelope<{
+      schemaVersion: number;
+      listGroups?: unknown[];
+      itemBilling?: unknown[];
       exportedAt: string;
       captures: unknown[];
       items: unknown[];
@@ -3852,10 +4308,16 @@ export class FolioEngine {
       auditEvents: unknown[];
       attachments?: unknown[];
     }>(this.encryptionKey, envelope);
+    if (![1, 2].includes(payload.schemaVersion) || ![payload.lists, payload.items, payload.captures, payload.auditEvents].every(Array.isArray)
+        || (payload.schemaVersion === 2 && (!Array.isArray(payload.listGroups) || !Array.isArray(payload.itemBilling)))) {
+      throw new FolioError({ message: 'Invalid backup schema.', type: 'invalid_backup', httpStatus: 400, exitCode: 2 });
+    }
     return {
       valid: true,
       exportedAt: payload.exportedAt,
       counts: {
+        listGroups: payload.listGroups?.length ?? 0,
+        itemBilling: payload.itemBilling?.length ?? 0,
         lists: payload.lists.length,
         captures: payload.captures.length,
         items: payload.items.length,

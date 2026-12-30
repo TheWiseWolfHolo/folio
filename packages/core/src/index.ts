@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './calendar.js';
+export type { AgendaEntry, BillingForecastEntry } from './forecast.js';
 export * from './ids.js';
 export * from './crypto.js';
 export * from './cjk-search.js';

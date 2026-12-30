@@ -15,6 +15,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   OWNER_PRINCIPAL,
   ReminderTimeSchema,
+  DateOnlySchema, WindowDaysSchema,
   revokeCapabilityToken,
   sha256Hex,
   signSessionCookie,
@@ -72,6 +73,12 @@ export interface FolioAppDeps {
   releasesStore?: ReleasesBucketStore;
 }
 
+const queryBoolean = z.enum(['true', 'false', '1', '0']).transform(v => v === 'true' || v === '1');
+const itemFilters = z.object({
+  activeOnly: queryBoolean.optional(), dueFrom: DateOnlySchema.optional(), dueTo: DateOnlySchema.optional(),
+  hasBilling: queryBoolean.optional(), hasRecurrence: queryBoolean.optional(),
+});
+const windowDays = z.preprocess(value => value == null ? undefined : Number(value), WindowDaysSchema);
 const SESSION_COOKIE_NAME = 'folio_session';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const LOGIN_WINDOW_MS = 5 * 60_000;
@@ -586,11 +593,22 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     return snapshot ? c.json({ ok: true, ...snapshot }) : c.body(null, 304);
   });
 
+  app.get('/api/v1/agenda', async c => {
+    const principal = await resolvePrincipal(c);
+    return c.json({ ok: true, ...await engine.queryAgenda(principal!, windowDays.parse(c.req.query('days'))) });
+  });
+
+  app.get('/api/v1/billing/summary', async c => {
+    const principal = await resolvePrincipal(c);
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, ...await engine.getBillingSummary(principal!, windowDays.parse(c.req.query('days'))) });
+  });
+
   app.get('/api/v1/search', async (c) => {
     const principal = await resolvePrincipal(c);
     const q = c.req.query('q') || '';
     const entityType = (c.req.query('type') || 'all') as 'all' | 'item' | 'capture';
-    const res = await engine.recallSearch(principal!, q, { entityType, limit: 40 });
+    const res = await engine.recallSearch(principal!, q, { entityType, limit: 40, ...itemFilters.parse(c.req.query()) });
     return c.json({ ok: true, query: q, ...res });
   });
 
@@ -721,6 +739,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
   app.get('/api/v1/items', async (c) => {
     const principal = await resolvePrincipal(c);
     const items = await engine.queryItems(principal!, {
+      ...itemFilters.parse(c.req.query()),
       kind: (c.req.query('kind') || undefined) as ItemKind | undefined,
       status: (c.req.query('status') || undefined) as ItemStatus | 'active_all' | undefined,
       horizon: (c.req.query('horizon') || undefined) as Horizon | undefined,
@@ -769,6 +788,11 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     return c.json({ ok: true, ...applied, ...(isOwnerPrincipal(principal!) ? { cancelledTelegramMessageIds } : {}) });
   });
 
+  app.post('/api/v1/items/:id/renew', async c => {
+    const principal = await resolvePrincipal(c);
+    return c.json({ ok: true, ...await engine.renewItem(principal!, c.req.param('id'), await c.req.json()) });
+  });
+
   app.post('/api/v1/items/:id/annotate', async (c) => {
     const principal = await resolvePrincipal(c);
     const body = (await c.req.json()) as Record<string, unknown>;
@@ -795,6 +819,32 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
   });
 
   // ==================== LISTS, PROPOSALS & AGENT RUNS ====================
+
+  app.get('/api/v1/list-groups', async c => {
+    const principal = await resolvePrincipal(c);
+    assertScope(principal!, 'lists:manage');
+    return c.json({ ok: true, groups: await engine.listGroups(principal!) });
+  });
+
+  app.post('/api/v1/list-groups', async c => {
+    const principal = await resolvePrincipal(c);
+    return c.json({ ok: true, group: await engine.createListGroup(principal!, await c.req.json()) }, 201);
+  });
+
+  app.patch('/api/v1/list-groups/:id', async c => {
+    const principal = await resolvePrincipal(c);
+    return c.json({ ok: true, group: await engine.updateListGroup(principal!, c.req.param('id'), await c.req.json()) });
+  });
+
+  app.delete('/api/v1/list-groups/:id', async c => {
+    const principal = await resolvePrincipal(c);
+    return c.json({ ok: true, ...await engine.deleteListGroup(principal!, c.req.param('id'), c.req.query('dissolve') === 'true') });
+  });
+
+  app.post('/api/v1/lists/reorder', async c => {
+    const principal = await resolvePrincipal(c);
+    return c.json({ ok: true, ...await engine.reorderLists(principal!, await c.req.json()) });
+  });
 
   app.get('/api/v1/lists', async (c) => {
     const principal = await resolvePrincipal(c);

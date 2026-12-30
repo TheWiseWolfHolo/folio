@@ -665,14 +665,15 @@ test('snapshot shares settings, lists, active items and children, validates scop
   assert.equal(snap.todayItems[0].steps[0].title, 'one');
   assert.equal(snap.todayItems[0].id, item.id);
   assert.equal(snap.eveningItems.length, 50);
-  assert.equal(snap.allItems.length, 200);
-  assert.ok(!snap.allItems.some(i => i.id === item.id));
-  assert.equal(snap.resurface.todayCount, 0);
+  assert.equal(snap.allItems.length, 206);
+  assert.ok(snap.allItems.some(i => i.id === item.id));
+  assert.equal(snap.resurface.todayCount, 1);
   const reads = () => [...first.mock.calls, ...all.mock.calls].map(call => call.arguments[0]);
   for (const table of ['settings', 'lists', 'steps', 'annotations']) {
     assert.equal(reads().filter(sql => sql.includes('FROM ' + table)).length, 1, table);
   }
-  assert.equal(reads().filter(sql => sql.includes('FROM items WHERE status IN') && !sql.includes('horizon =')).length, 1);
+  assert.equal(reads().filter(sql => sql.includes("FROM items WHERE status IN ('inbox','open','active','blocked')") && !sql.includes('horizon =')).length, 1);
+  assert.equal(reads().filter(sql => sql.includes("FROM items WHERE status IN ('done','wont_do','archived')")).length, 1);
   all.mock.resetCalls();
   first.mock.resetCalls();
   const hit = await get('"other", W/' + etag);
@@ -1219,4 +1220,121 @@ test('audit regressions: HTTP 429 retry_after, 24h stale floor, 0-byte attachmen
   });
   assert.equal(freshRes.status, 200);
   assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, target.id)).remindAt, freshTime);
+});
+
+test('B1/B2/B5: snooze and preset renewal preserve monthly charges through later completions', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T03:00Z') });
+  const { request, app, pat } = await reminderFixture(t);
+  for (const mode of ['legacy', 'reminder', 'snooze']) {
+    const schedule = { basis: 'reminder', anchorDate: '2031-01-01', timeZone: 'Asia/Shanghai',
+      leadDays: 3, reminderLocalTime: '11:00' };
+    let { item } = await (await request('items', { title: mode, recurrenceRule: 'monthly:1',
+      hardDeadlineAt: '2031-01-04', remindAt: '2031-01-01T03:00:00Z',
+      ...(mode === 'reminder' ? { schedule } : {}) })).json();
+    const patch = data => app.request('https://todo.test/api/v1/items/' + item.id, {
+      method: 'PATCH', headers: { Authorization: 'Bearer ' + pat, 'content-type': 'application/json' },
+      body: JSON.stringify({ ifMatchEtag: item.etag, ...data }),
+    });
+    assert.equal((await patch({ snoozedUntil: 'tomorrow' })).status, 400);
+    if (mode === 'snooze') {
+      item = (await (await request('reminders/' + item.id + '/snooze', { preset: 'tomorrow_9am' })).json()).item;
+      assert.equal(item.remindAt, '2031-01-02T01:00:00.000Z');
+      assert.deepEqual(item.schedule, schedule);
+    }
+    for (const month of ['02', '03', '04']) {
+      const res = await request('items/' + item.id + '/renew', {
+        ifMatchEtag: item.etag, ...(month === '02' ? { preset: '1m' } : {}),
+      });
+      assert.equal(res.status, 200);
+      item = (await res.json()).nextItem;
+      assert.equal(item.hardDeadlineAt, '2031-' + month + '-04');
+      assert.equal(item.remindAt, '2031-' + month + '-01T03:00:00.000Z');
+    }
+  }
+});
+
+test('v2 API: legacy full Device PAT gets billing and renewal, scoped agents cannot renew or read billing', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T00:00Z') });
+  const { request, app, db, tokenPepper, agent, engine } = await reminderFixture(t);
+  const { plaintextToken: device } = await createCapabilityToken(db, tokenPepper, {
+    name: 'Legacy', kind: 'pat', scopes: ALL_SCOPES.filter(s => !s.startsWith('billing:') && s !== 'lists:manage'),
+  });
+  const billing = { amount: '12.30', currency: 'USD', paymentAlias: 'Alias', settle: 'auto', mode: 'notify' };
+  const res = await request('items', { title: 'subscription', tags: ['go'], bodyMd: 'memo', listSlug: 'ai',
+    schedule: { basis: 'deadline', anchorDate: '2031-01-31', timeZone: 'Asia/Shanghai', leadDays: 2, reminderLocalTime: '09:00' },
+    recurrenceRule: 'monthly:31', hardDeadlineAt: '2031-01-31', remindAt: '2031-01-29T01:00:00Z', billing }, device);
+  assert.equal(res.status, 201);
+  const { item } = await res.json();
+  assert.deepEqual(item.billing, billing);
+  assert.equal((await request('billing/summary', undefined, agent)).status, 403);
+  assert.equal((await request('billing/summary?days=0', undefined, device)).status, 400);
+  assert.equal((await request('agenda?days=366')).status, 400);
+  const summary = await (await request('billing/summary?days=90', undefined, device)).json();
+  assert.equal(summary.overallTotals.USD, '36.90');
+  const agenda = await (await request('agenda?days=90', undefined, agent)).json();
+  assert.equal(agenda.upcoming.filter(e => e.projected).length, 2);
+  assert.doesNotMatch(JSON.stringify(agenda), /Alias|12\.30/);
+  const path = 'items/' + item.id + '/renew';
+  const body = { ifMatchEtag: item.etag, preset: '3m' };
+  assert.equal((await request(path, body, agent)).status, 403);
+  assert.equal((await request(path, { ...body, ifMatchEtag: 'old' }, device)).status, 412);
+  const renewed = await (await request(path, body, device)).json();
+  assert.equal(renewed.completedItem.status, 'done');
+  const next = renewed.nextItem;
+  assert.equal(next.hardDeadlineAt, '2031-04-30');
+  assert.equal(next.remindAt, '2031-04-28T01:00:00.000Z');
+  assert.deepEqual(next.billing, billing);
+  for (const field of ['title', 'bodyMd', 'listSlug', 'tags']) assert.deepEqual(next[field], item[field]);
+  const query = 'activeOnly=true&hasRecurrence=true&hasBilling=true&dueFrom=2031-04-01&dueTo=2031-05-01';
+  for (const prefix of ['items?', 'search?q=subscription&']) {
+    const result = await (await request(prefix + query, undefined, device)).json();
+    assert.deepEqual(result.items.map(i => i.id), [next.id]);
+  }
+  const edited = await engine.updateItem(OWNER_PRINCIPAL, next.id, { title: 'edited' });
+  const reopen = await app.request('https://todo.test/api/v1/items/' + item.id, {
+    method: 'PATCH', headers: { Authorization: 'Bearer ' + device, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'open', ifMatchEtag: renewed.completedItem.etag }),
+  });
+  assert.equal(reopen.status, 409);
+  const stop = await (await request('items/' + next.id + '/renew', { ifMatchEtag: edited.item.etag, stopRenewing: true }, device)).json();
+  assert.equal(stop.completedItem.recurrenceRule, null);
+  assert.equal(stop.nextItem, null);
+  assert.equal((await db.get("SELECT count(*) AS n FROM items WHERE status='open'")).n, 0);
+});
+
+test('v2 API: group CRUD, list versions, system protection, atomic reorder and dissolve preserve tasks', async t => {
+  const { app, db, pat, engine } = await reminderFixture(t);
+  const call = (path, method = 'GET', data) => app.request('https://todo.test/api/v1/' + path, {
+    method, headers: { Authorization: 'Bearer ' + pat, 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  });
+  const group = (await (await call('list-groups', 'POST', { name: 'A' })).json()).group;
+  assert.match(group.id, /^grp_/);
+  const path = 'list-groups/' + group.id;
+  const updated = await (await call(path, 'PATCH', { name: 'B', ifMatchVersion: 1 })).json();
+  assert.equal(updated.group.version, 2);
+  assert.equal((await call(path, 'PATCH', { name: 'C', ifMatchVersion: 1 })).status, 412);
+  const list = (await (await call('lists/ai', 'PATCH', { groupId: group.id, ifMatchVersion: 1 })).json()).list;
+  assert.equal(list.version, 2);
+  assert.equal(list.groupId, group.id);
+  assert.equal((await call('lists/ai', 'PATCH', { groupId: null, ifMatchVersion: 1 })).status, 412);
+  for (const slug of ['inbox', 'private']) {
+    assert.equal((await call('lists/' + slug, 'PATCH', { name: 'X' })).status, 409);
+    assert.equal((await call('lists/' + slug, 'PATCH', { groupId: group.id })).status, 409);
+  }
+  const task = await engine.createItem(OWNER_PRINCIPAL, { title: 'kept', listSlug: 'ai' });
+  const before = await db.all('SELECT * FROM lists');
+  const order = { orderedGroupIds: [group.id], orderedSlugs: ['deploy', 'ai'], moves: [{ slug: 'deploy', groupId: group.id }] };
+  const invalid = { ...order, moves: [...order.moves, { slug: 'missing', groupId: group.id }] };
+  assert.equal((await call('lists/reorder', 'POST', invalid)).status, 409);
+  assert.deepEqual(await db.all('SELECT * FROM lists'), before);
+  const reordered = await (await call('lists/reorder', 'POST', order)).json();
+  assert.ok(reordered.lists.findIndex(l => l.slug === 'deploy') < reordered.lists.findIndex(l => l.slug === 'ai'));
+  assert.equal((await (await call('snapshot')).json()).listGroups[0].version, 3);
+  assert.equal((await call(path, 'DELETE')).status, 409);
+  assert.equal((await call(path + '?dissolve=true', 'DELETE')).status, 200);
+  assert.deepEqual((await (await call('list-groups')).json()).groups, []);
+  assert.equal(await db.get('SELECT 1 FROM lists WHERE group_id IS NOT NULL'), null);
+  assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, task.id)).listSlug, 'ai');
+  const audits = await db.all("SELECT op FROM audit_events WHERE entity_type='list' AND op LIKE 'group.%' ORDER BY seq");
+  assert.deepEqual(audits.map(a => a.op), ['group.create', 'group.update', 'group.reorder', 'group.delete']);
 });

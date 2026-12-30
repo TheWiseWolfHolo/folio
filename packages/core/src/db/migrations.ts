@@ -1,3 +1,4 @@
+import { refreshItemIndex } from './item-index.js';
 import type { SqlAdapter } from './adapter.js';
 import { LIST_DEFAULT_SLUGS } from '../types.js';
 import { initialRank, prefixedId } from '../ids.js';
@@ -32,6 +33,11 @@ export const SCHEMA_STATEMENTS: string[] = [
     revoked_at TEXT,
     last_used_at TEXT,
     created_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS list_groups (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_rank TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   )`,
 
   `CREATE TABLE IF NOT EXISTS lists (
@@ -149,6 +155,12 @@ export const SCHEMA_STATEMENTS: string[] = [
     moved_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS item_billing (
+    item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL, encrypted INTEGER NOT NULL DEFAULT 0 CHECK (encrypted IN (0,1)),
+    updated_at TEXT NOT NULL
   )`,
 
   `CREATE INDEX IF NOT EXISTS idx_items_horizon ON items(status, horizon, sort_rank)`,
@@ -301,20 +313,26 @@ export const SCHEMA_STATEMENTS: string[] = [
 ];
 
 // Bump whenever DDL, additive columns or starter data changes. Only stamp a completed migration.
-const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export async function runMigrations(db: SqlAdapter): Promise<void> {
-  const schemaGuard = `(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('items','lists','settings')) = 3
+  const schemaGuard = `(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('items','lists','settings','list_groups','item_billing')) = 5
+       AND (SELECT count(*) FROM pragma_table_info('items')
+              WHERE name IN ('remind_origin','recurrence_rule','recurrence_series_id','recurrence_seq','schedule_json')) = 5
+       AND (SELECT count(*) FROM pragma_table_info('lists')
+              WHERE name IN ('icon','tone','kind','description','is_starter','pinned','archived_at','authored_by','group_id','version')) = 10
+       AND (SELECT count(*) FROM pragma_table_info('list_groups')
+              WHERE name IN ('id','name','sort_rank','version','created_at','updated_at')) = 6
+       AND (SELECT count(*) FROM pragma_table_info('item_billing')
+              WHERE name IN ('item_id','payload','encrypted','updated_at')) = 4
+       AND (SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN
+         ('idx_lists_group_rank','idx_items_deadline','idx_items_recurrence_series_seq','idx_items_reminders','idx_groups_rank')) = 5
        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_audit_reverts')
        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_audit_workspace_rev')`;
   const usePragma = db.dialect !== 'cloudflare-d1';
   if (usePragma) {
     const schema = await db.get<{ user_version: number }>(
-      `SELECT user_version FROM pragma_user_version WHERE ${schemaGuard}
-         AND (SELECT count(*) FROM pragma_table_info('items')
-              WHERE name IN ('remind_origin','recurrence_rule','recurrence_series_id','recurrence_seq')) = 4
-         AND (SELECT count(*) FROM pragma_table_info('lists')
-              WHERE name IN ('icon','tone','kind','description','is_starter','pinned','archived_at','authored_by')) = 8`
+      `SELECT user_version FROM pragma_user_version WHERE ${schemaGuard}`
     );
     if (schema?.user_version === SCHEMA_VERSION) return;
   } else {
@@ -404,12 +422,19 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
   if (!existingColNames.has('authored_by')) {
     listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN authored_by TEXT NOT NULL DEFAULT 'system'` });
   }
+  if (!existingColNames.has('group_id')) {
+    listAlters.push({ sql: 'ALTER TABLE lists ADD COLUMN group_id TEXT REFERENCES list_groups(id) ON DELETE SET NULL' });
+  }
+  if (!existingColNames.has('version')) {
+    listAlters.push({ sql: 'ALTER TABLE lists ADD COLUMN version INTEGER NOT NULL DEFAULT 1' });
+  }
   const itemCols = new Set(itemColumns.map(c => c.name));
   const itemAlters = [
     "remind_origin TEXT NOT NULL DEFAULT 'human' CHECK (remind_origin IN ('human','agent'))",
     'recurrence_rule TEXT',
     'recurrence_series_id TEXT',
     'recurrence_seq INTEGER',
+    'schedule_json TEXT',
   ].filter(def => !itemCols.has(def.split(' ')[0]!)).map(def => ({ sql: `ALTER TABLE items ADD COLUMN ${def}` }));
   for (const alter of [...listAlters, ...itemAlters]) {
     try {
@@ -419,6 +444,9 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
       if (!/duplicate column name/i.test(msg)) throw err;
     }
   }
+
+  const zone = await db.get<{ value_json: string }>("SELECT value_json FROM settings WHERE key='timezone'");
+  await refreshItemIndex(db, zone ? JSON.parse(zone.value_json) : 'Asia/Shanghai');
 
   // Idempotent starter seed & metadata backfill (only updates untouched system-authored starter rows)
   const backfillStatements: Array<{ sql: string; params: Array<string | number | null> }> =
@@ -444,6 +472,9 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
     }));
 
   await db.batch([
+    { sql: 'CREATE INDEX IF NOT EXISTS idx_lists_group_rank ON lists(group_id, sort_rank)' },
+    { sql: 'CREATE INDEX IF NOT EXISTS idx_groups_rank ON list_groups(sort_rank)' },
+    { sql: 'CREATE INDEX IF NOT EXISTS idx_items_deadline ON items(hard_deadline_at) WHERE hard_deadline_at IS NOT NULL' },
     { sql: `CREATE UNIQUE INDEX IF NOT EXISTS idx_items_recurrence_series_seq
             ON items(recurrence_series_id, recurrence_seq) WHERE recurrence_series_id IS NOT NULL` },
     ...['UPDATE OF remind_at, status', 'DELETE'].map(event => ({
