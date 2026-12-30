@@ -108,13 +108,14 @@ struct ReminderControl: View {
     }
 }
 
-/// 重复行。写法与服务端的五种规则一一对应。
+/// 重复行。写法与服务端的规则一一对应。
 struct RecurrenceControl: View {
     @Binding var value: String?
     let remindAt: String?
+    let deadline: String?
     let zone: TimeZone
 
-    private enum Choice: Hashable { case none, daily, weekdays, weekly, monthly, afterDone }
+    private enum Choice: Hashable { case none, daily, weekdays, weekly, monthly, everyMonths, yearly, afterDone }
 
     private var rule: RecurrenceRule? { RecurrenceRule(value) }
 
@@ -125,6 +126,8 @@ struct RecurrenceControl: View {
         case .weekdays: .weekdays
         case .weekly: .weekly
         case .monthly: .monthly
+        case .everyMonths: .everyMonths
+        case .yearly: .yearly
         case .afterDone: .afterDone
         }
     }
@@ -140,13 +143,15 @@ struct RecurrenceControl: View {
                     Text("工作日").tag(Choice.weekdays)
                     Text("每周").tag(Choice.weekly)
                     Text("每月").tag(Choice.monthly)
+                    Text("每隔几个月").tag(Choice.everyMonths)
+                    Text("每年").tag(Choice.yearly)
                     Text("完成后隔几天").tag(Choice.afterDone)
                 }
             }
             .frame(minHeight: 48)
             detail
             if rule != nil {
-                Text("同一系列最多保留 1 条未完成，漏做不堆积逾期").font(.caption).foregroundStyle(Palette.muted)
+                Text("同一系列最多保留 1 条未完成，漏做的不会越堆越多").font(.caption).foregroundStyle(Palette.muted)
             } else if let value {
                 Text("这条规则这个版本认不出来：\(value)。不动它就会原样保留").font(.caption).foregroundStyle(Palette.signalText)
             }
@@ -182,6 +187,22 @@ struct RecurrenceControl: View {
         case .monthly(let day):
             Stepper("每月 \(day) 日", value: Binding(get: { day }, set: { value = RecurrenceRule.monthly($0).raw }), in: 1...31)
                 .font(.subheadline)
+        case .everyMonths(let months, let day):
+            VStack(spacing: 6) {
+                Stepper(months == 3 ? "每季" : "每 \(months) 个月",
+                        value: Binding(get: { months }, set: { value = RecurrenceRule.everyMonths($0, day: day).raw }), in: 2...12)
+                Stepper("\(day) 日", value: Binding(get: { day }, set: { value = RecurrenceRule.everyMonths(months, day: $0).raw }), in: 1...31)
+            }
+            .font(.subheadline)
+        case .yearly(let month, let day):
+            let lengths = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+            let length = lengths[month - 1]
+            VStack(spacing: 6) {
+                Stepper("\(month) 月", value: Binding(get: { month }, set: { value = RecurrenceRule.yearly(month: $0, day: min(day, lengths[$0 - 1])).raw }), in: 1...12)
+                Stepper("\(day) 日", value: Binding(get: { min(day, length) }, set: { value = RecurrenceRule.yearly(month: month, day: $0).raw }),
+                        in: 1...length)
+            }
+            .font(.subheadline)
         case .afterDone(let days):
             Stepper("完成后隔 \(days) 天", value: Binding(get: { days }, set: { value = RecurrenceRule.afterDone($0).raw }), in: 1...365)
                 .font(.subheadline)
@@ -189,16 +210,21 @@ struct RecurrenceControl: View {
         }
     }
 
-    /// 周几和几号先取提醒那天的，没设提醒就取今天。
+    /// 周几和几号先取提醒那天的，没设提醒就看截止日期，再没有就取今天。
     private func pick(_ choice: Choice) {
         guard choice != self.choice else { return }
-        let parts = Calendar.gregorian(in: zone).dateComponents([.weekday, .day], from: WireDate.parse(remindAt) ?? Date())
+        // 只写日子的截止日期按本机零点解析，取几号时也得用本机时区。
+        let isDayOnly = WireDate.parse(remindAt) == nil && deadline?.utf8.count == 10
+        let parts = Calendar.gregorian(in: isDayOnly ? .current : zone)
+            .dateComponents([.weekday, .month, .day], from: WireDate.parse(remindAt) ?? WireDate.parse(deadline) ?? Date())
         value = switch choice {
         case .none: nil
         case .daily: RecurrenceRule.daily.raw
         case .weekdays: RecurrenceRule.weekdays.raw
         case .weekly: RecurrenceRule.weekly([((parts.weekday ?? 2) + 5) % 7 + 1]).raw
         case .monthly: RecurrenceRule.monthly(parts.day ?? 1).raw
+        case .everyMonths: RecurrenceRule.everyMonths(3, day: parts.day ?? 1).raw
+        case .yearly: RecurrenceRule.yearly(month: parts.month ?? 1, day: parts.day ?? 1).raw
         case .afterDone: RecurrenceRule.afterDone(3).raw
         }
     }

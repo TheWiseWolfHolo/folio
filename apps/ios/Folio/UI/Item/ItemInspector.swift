@@ -1,16 +1,51 @@
+import Observation
 import SwiftUI
+
+/// 上锁回调直接清理编辑稿，不依赖后台的 SwiftUI 页面是否还能重绘。
+@MainActor
+@Observable
+final class InspectorDraft {
+    var draft: ItemDraft?
+    var discardedBilling = false
+    var concealCount = 0
+
+    func conceal(in snapshot: WorkspaceSnapshot?, current: FolioItem?) {
+        guard let draft else { return }
+        if let snapshot {
+            let hidden = snapshot.hiddenSlugs
+            guard draft.isSealed(in: hidden) || current?.isSealed(in: hidden) == true else { return }
+        }
+        concealCount += 1
+        if draft.touched.contains(.billing) { discardedBilling = true }
+        self.draft?.withholdBilling()
+    }
+
+    /// 避免请求在路上遇到退后台/上锁脱敏时，把锁屏清空的账单误判成用户主动删除。
+    func settleSave(sent: ItemDraft, saved: FolioItem, concealBefore: Int) {
+        var sent = sent
+        if concealCount != concealBefore, draft?.touched.contains(.billing) != true {
+            sent.withholdBilling()
+        }
+        draft?.settle(sent: sent, saved: saved)
+    }
+}
 
 struct ItemInspector: View {
     let itemId: String
     @Environment(AppModel.self) private var model
     @Environment(BiometricGate.self) private var gate
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: ItemDraft?
+    @State private var editor = InspectorDraft()
+    private var draft: ItemDraft? {
+        get { editor.draft }
+        nonmutating set { editor.draft = newValue }
+    }
     @State private var conflicts: [ItemDraft.Field] = []
     @State private var problem: String?
     @State private var isSaving = false
     @State private var isAddingStep = false
     @State private var isLeaving = false
+    @State private var isRenewing = false
     @State private var newStep = ""
     @State private var newTag = ""
     @State private var unsavedToken = UUID()
@@ -21,13 +56,23 @@ struct ItemInspector: View {
 
     /// 打开之后别处把它改成私密，或者本地仍有未解决的私密编辑草稿时，都要锁上。
     private var isLocked: Bool {
-        !gate.isOpen && (draft?.isPrivate == true || model.item(itemId)?.isPrivate == true)
+        !gate.isOpen && protectsBilling
+    }
+
+    private var protectsBilling: Bool {
+        guard let snapshot = model.snapshot else { return true }
+        let hidden = snapshot.hiddenSlugs
+        return draft?.isSealed(in: hidden) == true || model.item(itemId)?.isSealed(in: hidden) == true
+    }
+
+    private var concealsBilling: Bool {
+        (!gate.isOpen || !model.isActive) && protectsBilling
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                // 锁上时把表单整个撤下，旁白和外接键盘也碰不到。没存的编辑在 draft 里，验证后还在。
+                // 锁上时把表单整个撤下，旁白和外接键盘也碰不到。
                 if isLocked {
                     lockCover
                 } else if let current = draft {
@@ -62,7 +107,19 @@ struct ItemInspector: View {
         }
         .onDisappear { model.setSheetUnsaved(unsavedToken, dirty: false) }
         .onChange(of: model.sheetClosePrompt) { _, _ in Task { await close() } }
-        .task { await load() }
+        .task {
+            model.editor = editor
+            await load()
+        }
+        .onChange(of: concealsBilling) { _, concealed in
+            if concealed {
+                editor.conceal(in: model.snapshot, current: model.item(itemId))
+                conflicts.removeAll { $0 == .billing }
+            } else if gate.isOpen && model.isActive {
+                Task { await load() }
+            }
+        }
+        .sheet(isPresented: $isRenewing) { RenewSheet(itemId: itemId) { dismiss() }.folioOverlays() }
         .onChange(of: draft?.isTurningPrivate) { _, isTurning in if isTurning == true, conflicts.isEmpty { Task { await goPrivate() } } }
         .confirmationDialog("改动还没存", isPresented: $isLeaving, titleVisibility: .visible) {
             if conflicts.isEmpty, !isLocked { Button("存下再关") { Task { if await save() { dismiss() } } } }
@@ -157,6 +214,13 @@ struct ItemInspector: View {
                     }
                     model.startFocus(self.draft?.base ?? draft.base)
                 }
+                if draft.base.isRenewable {
+                    action("已续费", "arrow.clockwise") {
+                        // 改过的先存下，下一期才会照着新的来。
+                        if hasUnsavedChanges { guard await save() else { return } }
+                        isRenewing = true
+                    }
+                }
                 Menu {
                     Button { Task { await apply(.wontDo) } } label: { Label("这件不做了", systemImage: "nosign") }
                     Button { Task { await apply(.archived) } } label: { Label("归档", systemImage: "archivebox") }
@@ -205,7 +269,15 @@ struct ItemInspector: View {
             }
             row("截止日期") { DeadlineControl(value: draft.hardDeadlineAt) }
             ReminderControl(value: draft.remindAt, item: draft.wrappedValue.base, isPrivate: draft.wrappedValue.visibility == .restricted)
-            RecurrenceControl(value: draft.recurrenceRule, remindAt: draft.wrappedValue.remindAt, zone: model.zone)
+            RecurrenceControl(value: draft.recurrenceRule, remindAt: draft.wrappedValue.remindAt, deadline: draft.wrappedValue.hardDeadlineAt,
+                              zone: model.zone)
+            if editor.discardedBilling {
+                Text("上锁时已清除未保存的账单，请重新填写").font(.caption).foregroundStyle(Palette.signalText)
+            }
+            BillingForm(billing: draft.billing)
+                .onChange(of: draft.wrappedValue.touched.contains(.billing)) { _, editing in
+                    if editing { editor.discardedBilling = false }
+                }
             row("私密") {
                 Toggle("私密", isOn: Binding(get: { draft.wrappedValue.visibility == .restricted },
                                             set: { draft.wrappedValue.setPrivate($0) }))
@@ -458,8 +530,9 @@ struct ItemInspector: View {
                 break
             }
             do {
+                let concealBefore = editor.concealCount
                 let reply = try await model.save(itemId, patch: patch, etag: current.base.etag)
-                draft?.settle(sent: current, saved: reply.item)
+                editor.settleSave(sent: current, saved: reply.item, concealBefore: concealBefore)
                 conflicts = []
                 if fields == nil { Haptics.success() }
                 if let status {
@@ -475,6 +548,11 @@ struct ItemInspector: View {
                     return false
                 }
                 let clashes = draft?.rebase(onto: latest) ?? []
+                if let status, latest.status != current.base.status, latest.status != status {
+                    conflicts = clashes
+                    problem = "状态刚在别处改为「\(latest.status.label)」，没有覆盖。请核对后再操作"
+                    return false
+                }
                 guard clashes.isEmpty, let rebased = draft.map({ scoped($0) }) else {
                     conflicts = clashes
                     Haptics.warning()

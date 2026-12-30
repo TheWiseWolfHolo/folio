@@ -13,6 +13,8 @@ struct QueuedCapture: Codable, Equatable, Identifiable, Sendable {
     let target: Horizon?
     let title: String?
     let effortMin: Int?
+    /// 1.x 留下的记录没有这一项。
+    let remindAt: String?
     let tags: [String]
     /// 原文已经送达、只剩转成待办这一步时，这里有值。
     var captureId: String?
@@ -42,6 +44,7 @@ struct QueuedCapture: Codable, Equatable, Identifiable, Sendable {
         self.target = target
         title = hints?.text
         effortMin = hints?.effortMin
+        remindAt = hints?.remindAt
         tags = hints?.tags ?? []
     }
 
@@ -66,14 +69,14 @@ struct QueuedCapture: Codable, Equatable, Identifiable, Sendable {
     var triageItem: JSONValue? {
         guard let target else { return nil }
         return TriageSpec.item(text: rawText, title: title, horizon: target, kind: .task, visibility: visibility,
-                               effortMin: effortMin, tags: tags, idempotencyKey: idempotencyKey + "-item")
+                               effortMin: effortMin, remindAt: remindAt, tags: tags, idempotencyKey: idempotencyKey + "-item")
     }
 }
 
 enum TriageSpec {
     /// 私密记录派生的条目必须同样带上私密，服务端不会自动继承。
     static func item(text: String, title: String? = nil, horizon: Horizon, kind: ItemKind, visibility: Visibility,
-                     effortMin: Int? = nil, tags: [String] = [], idempotencyKey: String) -> JSONValue {
+                     effortMin: Int? = nil, remindAt: String? = nil, tags: [String] = [], idempotencyKey: String) -> JSONValue {
         let source = (title ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
         let firstLine = source.split(whereSeparator: \.isNewline).first.map(String.init) ?? source
         let list: String
@@ -86,7 +89,7 @@ enum TriageSpec {
             default: list = "inbox"
             }
         }
-        return .object([
+        var fields: [String: JSONValue] = [
             "kind": .string(kind.rawValue),
             "title": .string(String(firstLine.prefix(140))),
             "bodyMd": .string(text.contains(where: \.isNewline) || text.count > 140 ? text : ""),
@@ -97,7 +100,9 @@ enum TriageSpec {
             "tags": .array(tags.map(JSONValue.string)),
             "sourceQuote": .string(String(text.prefix(240))),
             "idempotencyKey": .string(idempotencyKey)
-        ])
+        ]
+        if let remindAt { fields["remindAt"] = .string(remindAt) }
+        return .object(fields)
     }
 }
 

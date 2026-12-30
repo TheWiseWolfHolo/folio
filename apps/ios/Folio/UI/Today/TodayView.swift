@@ -4,10 +4,15 @@ struct TodayView: View {
     @Environment(AppModel.self) private var model
     @State private var showsDone = false
     @State private var isQuickOnly = false
+    @State private var folds = FoldMemory("today")
     @AppStorage("todayIsGrouped") private var isGrouped = false
 
     private var open: [FolioItem] { TodayPlan.open(model.items) }
-    private var evening: [FolioItem] { TodayPlan.evening(model.items) }
+    /// 已经列在「到日子了」里的，今晚就不再列一遍。
+    private var evening: [FolioItem] {
+        let due = Set(model.dueToday.map(\.id))
+        return TodayPlan.evening(model.items).filter { !due.contains($0.id) }
+    }
 
     /// 上锁时把私密条目筛出来，等于透露了它的用时和精力，所以不参与。
     private func filtered(_ items: [FolioItem]) -> [FolioItem] {
@@ -51,6 +56,7 @@ struct TodayView: View {
         } else {
             switch model.mode {
             case .standard:
+                DueSection()
                 let shown = filtered(open), later = filtered(evening)
                 if !open.isEmpty || !evening.isEmpty {
                     ArrangeBar(isGrouped: $isGrouped, isQuickOnly: $isQuickOnly).paperRow().listRowSeparator(.hidden)
@@ -67,6 +73,7 @@ struct TodayView: View {
                 }
                 done
             case .floor:
+                DueSection()
                 rows(TodayPlan.essentials(open))
                 if open.isEmpty {
                     empty
@@ -81,6 +88,7 @@ struct TodayView: View {
                 } else {
                     empty
                 }
+                DueSection()
             }
         }
     }
@@ -93,7 +101,12 @@ struct TodayView: View {
 
     private func grouped(_ items: [FolioItem]) -> some View {
         ForEach(TodayPlan.groups(items, in: model.lists)) { group in
-            Section { rows(group.items, showsList: false) } header: { ListHeader(group: group) }
+            let isOpen = !folds.isFolded(group.slug)
+            Section {
+                if isOpen { rows(group.items, showsList: false) }
+            } header: {
+                FoldHeader(isOpen: isOpen) { folds.toggle(group.slug) } content: { ListHeader(group: group) }
+            }
         }
     }
 
@@ -121,6 +134,48 @@ struct TodayView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityValue(showsDone ? "已展开" : "已收起")
+            }
+        }
+    }
+}
+
+/// 没排进今日、但日子到了的。三种模式都看得见，平时最多露三条。
+private struct DueSection: View {
+    private static let limit = 3
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isExpanded = false
+
+    var body: some View {
+        let items = model.dueToday
+        let listed = Set((items + TodayPlan.open(model.items) + TodayPlan.evening(model.items)).map(\.id))
+        let charges = FolioItem.quietCharges(model.items, shown: listed, today: model.today, zone: model.zone)
+        if !items.isEmpty || charges > 0 {
+            Section {
+                ForEach(isExpanded ? items : Array(items.prefix(Self.limit))) { item in
+                    ItemRow(item: item, reason: TodayReason.main(model.snapshot?.todayReasonsById?[item.id] ?? []) ?? .unknown)
+                        .paperRow().listRowSeparatorTint(Palette.line)
+                }
+                if items.count > Self.limit {
+                    Button(isExpanded ? "收起" : "展开其余 \(items.count - Self.limit) 项") {
+                        withAnimation(Animation.quiet(reduceMotion)) { isExpanded.toggle() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.footnote)
+                    .foregroundStyle(Palette.tone(.amber))
+                    .frame(minHeight: 44)
+                    .paperRow().listRowSeparator(.hidden)
+                }
+                if charges > 0 {
+                    Text("今日另有 \(charges) 项自动扣费参考").font(.footnote).foregroundStyle(Palette.muted)
+                        .paperRow(top: 8, bottom: 12).listRowSeparator(.hidden)
+                }
+            } header: {
+                HStack(spacing: 7) {
+                    Circle().fill(Palette.tone(.amber)).frame(width: 6, height: 6)
+                    SectionTitle(text: "到日子了", count: items.count)
+                }
             }
         }
     }

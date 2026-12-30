@@ -52,7 +52,7 @@ struct QuickCaptureIntent: AppIntent {
             throw $text.needsValueError("要记什么？")
         }
         let hints = CaptureHints(text)
-        let horizon = target.horizon ?? hints.horizon
+        let horizon = target.horizon ?? hints.destination
         let capture = QueuedCapture(rawText: text, sourceChannel: "ios_shortcut", isPrivate: isPrivate,
                                     target: horizon, hints: hints)
         let summary = try await HeadlessActions.capture(capture).message(target: horizon)

@@ -232,9 +232,13 @@ struct CaptureSheet: View {
     private var hintLine: some View {
         let hints = self.hints
         let willBePrivate = isEffectivelyPrivate
-        if target == .inbox, hints.horizon != nil || !hints.tags.isEmpty || hints.effortMin != nil || willBePrivate {
+        if target == .inbox || hints.remindAt != nil,
+           hints.destination != nil || !hints.tags.isEmpty || hints.effortMin != nil || willBePrivate {
             FlowLayout(spacing: 10) {
-                if let horizon = hints.horizon { Chip(text: "排进" + horizon.label, symbol: horizon.symbol, color: Palette.ink2) }
+                if let horizon = target.horizon ?? hints.destination { Chip(text: "排进" + horizon.label, symbol: horizon.symbol, color: Palette.ink2) }
+                if let date = WireDate.parse(hints.remindAt) {
+                    Chip(text: ReminderAssurance.moment(date) + " 提醒", symbol: "bell", color: Palette.ink2)
+                }
                 if let minutes = hints.effortMin { Chip(text: "\(minutes) 分") }
                 ForEach(hints.tags, id: \.self) { Chip(text: "#" + $0) }
                 if willBePrivate { Chip(text: "加密保存", symbol: "lock", color: Palette.sage) }
@@ -543,7 +547,7 @@ struct CaptureSheet: View {
         let kind: CaptureKind = isEmpty ? onlyFiles : usedVoice ? .voice : isLink ? .link : .text
         let capture = QueuedCapture(rawText: content, kind: kind,
                                     sourceChannel: usedVoice ? "ios_voice" : "ios", isPrivate: isPrivate,
-                                    target: target.horizon ?? hints.horizon, hints: isEmpty ? nil : hints, hasAttachments: !attachments.isEmpty)
+                                    target: target.horizon ?? hints.destination, hints: isEmpty ? nil : hints, hasAttachments: !attachments.isEmpty)
         do {
             try await model.capture(capture, attachments: attachments, expectedWorkspace: anchor.workspace, expectedEpoch: anchor.epoch)
         } catch is HeadlessActions.WorkspaceChanged {

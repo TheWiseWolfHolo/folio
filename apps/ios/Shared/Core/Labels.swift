@@ -153,7 +153,7 @@ enum Labels {
         "aiTags": "Agent 标签", "kind": "类型", "wontDoReason": "不做的原因", "triageState": "整理状态",
         "rolloverCount": "顺延次数", "isDone": "完成", "acceptanceState": "采纳", "recurrenceRule": "重复",
         "name": "名称", "icon": "图标", "tone": "色调", "description": "说明", "pinned": "置顶", "archivedAt": "隐藏时间",
-        "filename": "文件名"
+        "filename": "文件名", "billing": "续费账单", "schedule": "排期", "groupId": "所在分组"
     ]
 
     static func field(_ key: String) -> String { fields[key] ?? key }
@@ -168,7 +168,10 @@ enum Labels {
             return field == "effortMin" ? text + " 分钟" : text
         case .array(let values):
             return values.isEmpty ? "空" : values.map { Labels.value($0, for: "") }.joined(separator: "、")
-        case .object: return "一组数据"
+        case .object(let fields):
+            guard field == "billing", let amount = fields["amount"]?.stringValue, let currency = fields["currency"]?.stringValue else { return "一组数据" }
+            return [Money.text(amount, currency), fields["paymentAlias"]?.stringValue,
+                    fields["settle"]?.stringValue.flatMap(BillingSettle.init(rawValue:))?.label].compactMap { $0 }.joined(separator: " · ")
         case .string(let raw):
             if raw.isEmpty { return "空" }
             if raw == "[private]" { return "私密内容" }
@@ -181,7 +184,7 @@ enum Labels {
             case "visibility": return raw == "private" ? "私密" : "常规"
             case "listSlug": return list(raw)
             case "hardDeadlineAt": return String(raw.prefix(10))
-            case "remindAt", "archivedAt": return WireDate.parse(raw).map(moment) ?? raw
+            case "remindAt", "archivedAt": return WireDate.parse(raw).map { moment($0) } ?? raw
             case "recurrenceRule": return RecurrenceRule(raw)?.label ?? raw
             case "icon": return ListIcon(rawValue: raw)?.label ?? raw
             case "tone": return ListTone(rawValue: raw)?.label ?? raw
@@ -205,8 +208,12 @@ enum Labels {
         case "proposal.reject": "拒绝修改"
         case "run.revert": "撤销批次"
         case "settings.update": "更新设置"
-        case "list.create": "新建分组"
-        case "list.update": "更新分组"
+        case "list.create": "新建清单"
+        case "list.update": "更新清单"
+        case "group.create": "新建分组"
+        case "group.update": "重命名分组"
+        case "group.delete": "解散分组"
+        case "group.reorder": "调整清单顺序"
         case "attachment.create": "添加附件"
         case "attachment.delete": "删除附件"
         default: op
@@ -219,11 +226,31 @@ enum Labels {
         if minutes < 1 { return "刚刚" }
         if minutes < 60 { return "\(minutes) 分钟前" }
         if minutes < 24 * 60 { return "\(minutes / 60) 小时前" }
-        return moment(date)
+        return moment(date, now: now)
     }
 
-    static func moment(_ date: Date) -> String {
-        date.formatted(.dateTime.month(.abbreviated).day().hour().minute().locale(Locale(identifier: "zh_CN")))
+    private static let chinese = Locale(identifier: "zh_CN")
+
+    /// 不在今年的带上年份，跨年的提醒和截止才不会看错。
+    static func moment(_ date: Date, now: Date = Date()) -> String {
+        let style = Date.FormatStyle.dateTime.month(.abbreviated).day().hour().minute().locale(chinese)
+        return date.formatted(isSameYear(date, now) ? style : style.year())
+    }
+
+    static func day(_ date: Date, now: Date = Date()) -> String {
+        let style = Date.FormatStyle.dateTime.month(.abbreviated).day().locale(chinese)
+        return date.formatted(isSameYear(date, now) ? style : style.year())
+    }
+
+    private static func isSameYear(_ date: Date, _ now: Date) -> Bool {
+        Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
+    }
+
+    static func reminder(_ raw: String?, now: Date = Date(), calendar: Calendar = .current) -> (text: String, isPast: Bool)? {
+        guard let date = WireDate.parse(raw) else { return nil }
+        let past = date <= now
+        let time = ReminderAssurance.moment(date, now: now, calendar: calendar)
+        return (time + (past ? " 已到点" : ""), past)
     }
 
     static func deadline(_ raw: String, now: Date = Date()) -> String {
@@ -234,8 +261,26 @@ enum Labels {
         case 0: return "今天截止"
         case 1: return "明天截止"
         case 2...6: return "\(days) 天后截止"
-        default:
-            return date.formatted(.dateTime.month(.abbreviated).day().locale(Locale(identifier: "zh_CN"))) + " 截止"
+        default: return day(date, now: now) + " 截止"
+        }
+    }
+}
+
+extension TodayReason {
+    /// 一条可能有好几个理由，挑最具体的说。
+    static func main(_ reasons: [TodayReason]) -> TodayReason? {
+        let order: [TodayReason] = [.dueToday, .duePast, .reminderToday, .unknown]
+        return order.first { reasons.contains($0) }
+    }
+
+    /// 只说事实，不催。
+    var label: String {
+        switch self {
+        case .planned: "排在今日"
+        case .reminderToday: "今天提醒"
+        case .dueToday: "今天到期"
+        case .duePast: "日子到过了"
+        case .unknown: "到日子了"
         }
     }
 }

@@ -22,6 +22,7 @@ struct RootView: View {
                 switch sheet {
                 case .capture(let seed): CaptureSheet(seed: seed)
                 case .item(let id): ItemInspector(itemId: id)
+                case .renew(let id): RenewSheet(itemId: id)
                 case .security: SecuritySheet()
                 }
             }

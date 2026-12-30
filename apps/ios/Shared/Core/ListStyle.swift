@@ -68,7 +68,7 @@ extension ListIcon {
         }
     }
 
-    /// 收件箱和私密的图标留给系统分组，自建分组选不到。
+    /// 收件箱和私密的图标留给系统清单，自建清单选不到。
     static var choices: [ListIcon] { allCases.filter { $0 != .inbox && $0 != .lock } }
 }
 
@@ -97,7 +97,7 @@ extension ListKind {
 
     var hint: String {
         switch self {
-        case .system: "固定分组"
+        case .system: "固定清单"
         case .area: "持续推进的生活或工作模块"
         case .project: "有明确目标和阶段终点的事"
         case .collection: "点子、文章、愿望单与参考"
@@ -107,7 +107,7 @@ extension ListKind {
     static var choices: [ListKind] { [.area, .project, .collection] }
 }
 
-/// 新建或编辑分组时的输入。
+/// 新建或编辑清单时的输入。
 struct ListDraft: Equatable, Sendable {
     var name = ""
     var icon = ListIcon.folder
@@ -136,16 +136,94 @@ struct ListDraft: Equatable, Sendable {
                  "kind": .string(kind.rawValue), "description": .string(trimmedDescription), "pinned": .bool(pinned)])
     }
 
-    /// 只带改过的。固定分组的类型不能改，带上会被整单拒绝。
+    /// 只带改过的。固定清单的名称和类型不能改，带上会被整单拒绝。
     func changes(from list: ListBucket) -> [String: JSONValue] {
         let old = ListDraft(list)
         var patch: [String: JSONValue] = [:]
-        if trimmedName != old.trimmedName { patch["name"] = .string(trimmedName) }
+        if trimmedName != old.trimmedName, !list.isAnchor { patch["name"] = .string(trimmedName) }
         if icon != old.icon { patch["icon"] = .string(icon.rawValue) }
         if tone != old.tone { patch["tone"] = .string(tone.rawValue) }
         if kind != old.kind, !list.isAnchor { patch["kind"] = .string(kind.rawValue) }
         if trimmedDescription != old.trimmedDescription { patch["description"] = .string(trimmedDescription) }
         if pinned != old.pinned { patch["pinned"] = .bool(pinned) }
         return patch
+    }
+}
+
+/// 清单换顺序、换分组。只写提到的，没提到的服务端原样不动。
+struct ListReorder: Equatable, Sendable {
+    struct Move: Equatable, Sendable {
+        let slug: String
+        /// 为空就是放回最外层。
+        let groupId: String?
+    }
+
+    var slugs: [String] = []
+    var groupIds: [String] = []
+    var moves: [Move] = []
+
+    var isEmpty: Bool { slugs.isEmpty && groupIds.isEmpty && moves.isEmpty }
+
+    init(slugs: [String] = [], groupIds: [String] = [], moves: [Move] = []) {
+        self.slugs = slugs
+        self.groupIds = groupIds
+        self.moves = moves
+    }
+
+    /// 同一层拖动后的顺序。置顶的总在前、对 Agent 隐藏的总在后，这是服务端定的，拖过界会回到自己那一段。
+    init(_ arranged: [ListBucket], from old: [ListBucket]) {
+        let movable = arranged.filter { !$0.isAnchor }
+        let settled = movable.filter { !$0.aiHidden && $0.pinned } + movable.filter { !$0.aiHidden && !$0.pinned }
+            + movable.filter { $0.aiHidden && $0.pinned } + movable.filter { $0.aiHidden && !$0.pinned }
+        let next = settled.map(\.slug)
+        self.init(slugs: next == old.filter { !$0.isAnchor }.map(\.slug) ? [] : next)
+    }
+
+    var body: JSONValue {
+        var fields: [String: JSONValue] = [:]
+        if !slugs.isEmpty { fields["orderedSlugs"] = .array(slugs.map(JSONValue.string)) }
+        if !groupIds.isEmpty { fields["orderedGroupIds"] = .array(groupIds.map(JSONValue.string)) }
+        if !moves.isEmpty {
+            fields["moves"] = .array(moves.map { .object(["slug": .string($0.slug), "groupId": $0.groupId.map(JSONValue.string) ?? .null]) })
+        }
+        return .object(fields)
+    }
+
+    /// 先在本机排好，不等服务端。
+    func applied(to lists: [ListBucket]) -> [ListBucket] {
+        Self.permute(lists, by: slugs, \.slug).map { list in
+            guard let move = moves.first(where: { $0.slug == list.slug }) else { return list }
+            var moved = list
+            moved.groupId = move.groupId
+            return moved
+        }
+    }
+
+    func applied(to groups: [ListGroup]) -> [ListGroup] { Self.permute(groups, by: groupIds, \.id) }
+
+    /// 提到的在它们原来占的几个位置之间换，其余不动。
+    private static func permute<Element>(_ all: [Element], by order: [String], _ key: (Element) -> String) -> [Element] {
+        let wanted = order.compactMap { id in all.first { key($0) == id } }
+        let named = Set(wanted.map(key))
+        var next = wanted.makeIterator()
+        return all.map { named.contains(key($0)) ? next.next() ?? $0 : $0 }
+    }
+}
+
+/// 资料库的目录：一层分组，没归组的清单在最外层。已隐藏的不列。
+struct ListDirectory: Equatable, Sendable {
+    struct Shelf: Equatable, Identifiable, Sendable {
+        let group: ListGroup
+        let lists: [ListBucket]
+        var id: String { group.id }
+    }
+
+    let shelves: [Shelf]
+    let loose: [ListBucket]
+
+    init(lists: [ListBucket], groups: [ListGroup]) {
+        let open = lists.filter { !$0.isArchived }, known = Set(groups.map(\.id))
+        shelves = groups.map { group in Shelf(group: group, lists: open.filter { $0.groupId == group.id }) }
+        loose = open.filter { list in !(list.groupId.map(known.contains) ?? false) }
     }
 }
