@@ -191,15 +191,11 @@ private struct AudioClipRow: View {
             }
         }
         .font(.subheadline)
-        // 上锁或退到后台时立刻停下，私密的连内存里的声音也放掉，正在下载的播放意图一并取消。
+        // 上锁或退到后台时立刻停下，私密的连内存里的声音也放掉，正在下载的播放意图一律取消。
         .onChange(of: model.vault.privateGeneration) {
-            if model.survivesLock(record) {
-                player.pause()
-            } else {
-                loadTask?.cancel()
-                loadTask = nil
-                player.unload()
-            }
+            loadTask?.cancel()
+            loadTask = nil
+            if model.survivesLock(record) { player.pause() } else { player.unload() }
         }
         .onChange(of: model.isActive) { _, active in
             if !active {

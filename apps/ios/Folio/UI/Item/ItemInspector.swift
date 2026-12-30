@@ -9,6 +9,7 @@ struct ItemInspector: View {
     @State private var conflicts: [ItemDraft.Field] = []
     @State private var problem: String?
     @State private var isSaving = false
+    @State private var isAddingStep = false
     @State private var isLeaving = false
     @State private var newStep = ""
     @State private var newTag = ""
@@ -49,7 +50,7 @@ struct ItemInspector: View {
                         ProgressView().accessibilityLabel("正在存")
                     } else {
                         Button("存") { Task { await save() } }
-                            .disabled(isLocked || !conflicts.isEmpty || !hasUnsavedChanges || draft?.isValid != true)
+                            .disabled(isLocked || isAddingStep || !conflicts.isEmpty || !hasUnsavedChanges || draft?.isValid != true)
                     }
                 }
             }
@@ -164,7 +165,7 @@ struct ItemInspector: View {
                     .accessibilityLabel("不做或归档")
             }
         }
-        .disabled(isSaving || !conflicts.isEmpty || !draft.isValid)
+        .disabled(isSaving || isAddingStep || !conflicts.isEmpty || !draft.isValid)
     }
 
     private func action(_ label: String, _ symbol: String, _ work: @escaping () async -> Void) -> some View {
@@ -246,8 +247,8 @@ struct ItemInspector: View {
                     if step.acceptanceState == .proposed { proposedStep(step) } else { acceptedStep(step) }
                 }
                 HStack {
-                    TextField("加一步", text: $newStep).submitLabel(.done).onSubmit { addStep(item) }
-                    if !newStep.isEmpty { Button("添加") { addStep(item) }.buttonStyle(.glass) }
+                    TextField("加一步", text: $newStep).submitLabel(.done).disabled(isSaving || isAddingStep).onSubmit { addStep(item) }
+                    if !newStep.isEmpty { Button("添加") { addStep(item) }.buttonStyle(.glass).disabled(isSaving || isAddingStep) }
                 }
                 .frame(minHeight: 48)
             }
@@ -290,19 +291,18 @@ struct ItemInspector: View {
     }
 
     private func addStep(_ item: FolioItem) {
-        let title = newStep.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isSaving, !isAddingStep else { return }
+        let submitted = newStep
+        let title = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
-        newStep = ""
+        isAddingStep = true
         Task {
+            defer { isAddingStep = false }
             // 步骤也是内容，刚打开私密时先等私密存下。
-            if draft?.isTurningPrivate == true, !(await savePrivacy()) {
-                if newStep.isEmpty { newStep = title }
-                return
-            }
+            if draft?.isTurningPrivate == true, !(await savePrivacy()) { return }
             if let saved = await model.addStep(title, to: item.id, isStarter: false) {
+                if newStep == submitted { newStep = "" }
                 rebase(saved)
-            } else if newStep.isEmpty {
-                newStep = title
             }
         }
     }
@@ -425,10 +425,14 @@ struct ItemInspector: View {
     }
 
     private func commitPendingStep() async -> Bool {
-        let title = newStep.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isAddingStep else { return false }
+        let submitted = newStep
+        let title = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return true }
+        isAddingStep = true
+        defer { isAddingStep = false }
         guard let saved = await model.addStep(title, to: itemId, isStarter: false) else { return false }
-        newStep = ""
+        if newStep == submitted { newStep = "" }
         rebase(saved)
         return true
     }
@@ -437,8 +441,8 @@ struct ItemInspector: View {
     @discardableResult
     private func save(status: ItemStatus? = nil, only fields: [ItemDraft.Field]? = nil) async -> Bool {
         func scoped(_ draft: ItemDraft) -> ItemDraft { fields.map { draft.keeping(only: $0) } ?? draft }
-        // 备注正在自动存的时候点了「存」，等它存完再继续，不把这一下丢掉。
-        while isSaving { try? await Task.sleep(for: .milliseconds(50)) }
+        // 备注或步骤正在保存的时候点了「存」，等它存完再继续，不把这一下丢掉也不会重复提交。
+        while isSaving || (fields == nil && isAddingStep) { try? await Task.sleep(for: .milliseconds(50)) }
         // 标签写了没点「添加」就点存，一并算上。
         if fields == nil, conflicts.isEmpty, !commitTag() { return false }
         guard conflicts.isEmpty, var current = draft.map({ scoped($0) }), current.isValid else { return false }

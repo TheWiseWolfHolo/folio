@@ -108,6 +108,8 @@ final class AppModel {
     /// 正在转私密的条目，在服务端确认前已按私密处理，防止附件趁空档写进公开缓存。
     @ObservationIgnored private var sealingItemIds: Set<String> = []
     @ObservationIgnored private var convertingAttachmentsForItems: Set<String> = []
+    /// 冷启动队列早于快照返回、因父条目未知而临时遮蔽过文件名，快照到达后补读一次恢复已确认公开的附件名。
+    @ObservationIgnored private var hasProvisionallyMaskedOutbox = false
     /// 内存里的快照遮掉了附件名，解锁后要整份重取才拿得回来。
     @ObservationIgnored private var isSnapshotConcealed = false
     /// 回到前台时最后统一核对一次提醒，中间取到快照先不核对。
@@ -159,7 +161,8 @@ final class AppModel {
     func isMasked(_ capture: RawCapture) -> Bool { capture.isPrivate && !gate.isOpen }
     /// 附件自己、所在条目、来源记录，有一处是私密就遮住。
     func isMasked(_ attachment: AttachmentRecord) -> Bool { !gate.isOpen && isSensitive(attachment) }
-    func isMasked(_ attachment: QueuedAttachment) -> Bool { !gate.isOpen && isAttachmentPrivate(attachment) }
+    /// 绑定了条目的排队附件在父条目尚未加载确认公开前，上锁时一律按私密遮蔽文件名。
+    func isMasked(_ attachment: QueuedAttachment) -> Bool { !gate.isOpen && shouldConcealQueued(attachment) }
 
     private func isSensitive(_ attachment: AttachmentRecord) -> Bool {
         attachment.isPrivate
@@ -172,6 +175,15 @@ final class AppModel {
         attachment.isPrivate
             || item(attachment.itemId)?.isPrivate == true
             || attachment.itemId.map(sealingItemIds.contains) == true
+    }
+
+    private func isAttachmentParentUnknown(_ attachment: QueuedAttachment) -> Bool {
+        guard !isAttachmentPrivate(attachment), let itemId = attachment.itemId else { return false }
+        return item(itemId) == nil
+    }
+
+    private func shouldConcealQueued(_ attachment: QueuedAttachment) -> Bool {
+        isAttachmentPrivate(attachment) || isAttachmentParentUnknown(attachment)
     }
 
     /// 上锁和切到后台时能不能留着。快照里没有的附件，以后转成私密也发现不了，按私密处理。
@@ -392,6 +404,7 @@ final class AppModel {
         snapshotGeneration += 1
         sealingItemIds = []
         convertingAttachmentsForItems = []
+        hasProvisionallyMaskedOutbox = false
         unverifiedReminderIds = []
         persistedUnverifiedReminderIds = [:]
         unverifiedLoadedWorkspace = nil
@@ -508,8 +521,8 @@ final class AppModel {
     /// 内存里的排队附件在未解锁或非活跃时当场遮蔽文件名，不等后台磁盘升级完成。
     private func maskQueuedAttachmentsInMemory() {
         guard !(gate.isOpen && isActive) else { return }
-        pendingAttachments = pendingAttachments.map { isAttachmentPrivate($0) ? $0.concealed(force: true) : $0 }
-        rejectedAttachments = rejectedAttachments.map { isAttachmentPrivate($0) ? $0.concealed(force: true) : $0 }
+        pendingAttachments = pendingAttachments.map { shouldConcealQueued($0) ? $0.concealed(force: true) : $0 }
+        rejectedAttachments = rejectedAttachments.map { shouldConcealQueued($0) ? $0.concealed(force: true) : $0 }
     }
 
     /// 公开附件的缓存只留快照里还在、仍然公开的。条目一转私密，之前缓存的那份当场清掉。
@@ -533,6 +546,10 @@ final class AppModel {
         for item in items { if let old = before[item.id] { noticeChange(from: old, to: item) } }
         maskQueuedAttachmentsInMemory()
         protectQueuedAttachments()
+        if hasProvisionallyMaskedOutbox {
+            hasProvisionallyMaskedOutbox = false
+            Task { await reloadOutbox() }
+        }
         if let workspace = credential?.workspace {
             // 上次运行时排下的通知，这次内存里没有旧条目可比，去系统里逐条对。
             Task { [items] in await reminders.sweep(items, workspace: workspace) }
@@ -872,10 +889,12 @@ final class AppModel {
         rejectedCaptures = records.rejected
         foreignCaptures = records.foreign.merging(files.foreign, uniquingKeysWith: +)
         damagedCaptures = records.damagedCount
-        // 读盘期间可能刚上锁，或父条目已由先到达的快照确认转成私密，名字能不能露以现在为准。
+        // 读盘期间可能刚上锁，或父条目已由先到达的快照确认转成私密，或父条目尚未加载确认公开，名字能不能露以现在为准。
         let showsNames = gate.isOpen && isActive
-        pendingAttachments = files.pending.map { !showsNames && isAttachmentPrivate($0) ? $0.concealed(force: true) : $0 }
-        rejectedAttachments = files.rejected.map { !showsNames && isAttachmentPrivate($0) ? $0.concealed(force: true) : $0 }
+        let hasUnknownParent = !showsNames && (files.pending + files.rejected).contains(where: isAttachmentParentUnknown)
+        hasProvisionallyMaskedOutbox = hasUnknownParent
+        pendingAttachments = files.pending.map { !showsNames && shouldConcealQueued($0) ? $0.concealed(force: true) : $0 }
+        rejectedAttachments = files.rejected.map { !showsNames && shouldConcealQueued($0) ? $0.concealed(force: true) : $0 }
         uploads = uploads.filter { id, _ in files.pending.contains { $0.id == id } }
         protectQueuedAttachments()
     }
@@ -1212,6 +1231,10 @@ final class AppModel {
         }
         maskQueuedAttachmentsInMemory()
         protectQueuedAttachments()
+        if hasProvisionallyMaskedOutbox {
+            hasProvisionallyMaskedOutbox = false
+            Task { await reloadOutbox() }
+        }
         if FocusController.shared.session?.itemId == item.id { verifyFocus() }
     }
 

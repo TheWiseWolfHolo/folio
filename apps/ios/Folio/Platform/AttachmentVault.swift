@@ -196,8 +196,8 @@ final class AttachmentVault {
     }
 }
 
-/// 跨线程同步维护的磁盘写入策略：清理或收紧公开名单在调用线程当场生效，
-/// 磁盘串行队列真正写盘前必须在锁内通过核对，消除挂起切换导致的晚到落盘窗口。
+/// 跨线程同步维护的磁盘写入策略：清理或收紧公开名单与最终原子落盘共用同一把锁，
+/// 消除检查通过后、实际落盘前策略收紧导致的竞态窗口。
 private final class DiskPolicy: @unchecked Sendable {
     private let lock = NSLock()
     private var privateGen = 0
@@ -208,10 +208,14 @@ private final class DiskPolicy: @unchecked Sendable {
         lock.withLock { isPrivate ? privateGen : publicGen }
     }
 
-    func allowSave(id: String, isPrivate: Bool, expectedGen: Int) -> Bool {
-        lock.withLock {
-            if isPrivate { return expectedGen == privateGen }
-            return expectedGen == publicGen && (keptPublic?.contains(id) ?? true)
+    /// 在锁内同时核对策略并执行极短的原子重命名发布，保证策略收紧后旧任务绝不能写入目标目录。
+    func publish(id: String, isPrivate: Bool, expectedGen: Int, _ commit: () throws -> Void) throws {
+        try lock.withLock {
+            let allowed = isPrivate
+                ? expectedGen == privateGen
+                : expectedGen == publicGen && (keptPublic?.contains(id) ?? true)
+            guard allowed else { throw CancellationError() }
+            try commit()
         }
     }
 
@@ -263,12 +267,24 @@ private struct AttachmentDisk: Sendable {
     func save(_ data: Data, for record: AttachmentRecord, isPrivate: Bool, generation: Int) async throws -> URL {
         let file = location(of: record, isPrivate: isPrivate)
         return try await perform {
-            guard policy.allowSave(id: record.id, isPrivate: isPrivate, expectedGen: generation) else {
-                throw CancellationError()
-            }
             try FolioGroup.prepare(root)
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: file, options: isPrivate ? [.atomic, .completeFileProtection] : FolioGroup.protection)
+            try FileManager.default.createDirectory(at: privateFolder, withIntermediateDirectories: true)
+            // 先写进受严密保护的临时暂存文件（位于 Private 下，崩溃重启会被 clearAllButPublic 清理），
+            // 再在策略锁内原子移入最终目录，彻底消除检查与写盘之间的公开目录落盘窗口。
+            let staging = privateFolder.appending(path: ".stage-" + UUID().uuidString, directoryHint: .notDirectory)
+            defer { try? FileManager.default.removeItem(at: staging) }
+            try data.write(to: staging, options: [.atomic, .completeFileProtection])
+            try policy.publish(id: record.id, isPrivate: isPrivate, expectedGen: generation) {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? FileManager.default.removeItem(at: file)
+                try FileManager.default.moveItem(at: staging, to: file)
+                if !isPrivate {
+                    try? FileManager.default.setAttributes(
+                        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                        ofItemAtPath: file.path(percentEncoded: false)
+                    )
+                }
+            }
             if !isPrivate {
                 touch(file.deletingLastPathComponent())
                 trim()
