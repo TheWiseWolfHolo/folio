@@ -42,6 +42,8 @@ export interface CloudflareWorkerEnv {
   FOLIO_CF_ACCESS_EMAILS?: string;
   FOLIO_CF_ACCESS_TEAM_DOMAIN?: string;
   FOLIO_CF_ACCESS_AUD?: string;
+  FISH_AUDIO_API_KEY_1?: string;
+  FISH_AUDIO_API_KEY_2?: string;
 }
 
 let migrated = false;
@@ -222,6 +224,11 @@ async function buildWorkerRuntime(env: CloudflareWorkerEnv, ctx?: ExecutionConte
           },
         }
       : undefined,
+    providerSecrets: {
+      fishAudioKeys: [env.FISH_AUDIO_API_KEY_1, env.FISH_AUDIO_API_KEY_2].filter(
+        (k): k is string => Boolean(k && k.trim())
+      ),
+    },
   });
 
   return { db, engine, app };
@@ -232,7 +239,7 @@ function withSecurityHeaders(res: Response): Response {
   if (!headers.has('Content-Security-Policy')) {
     headers.set(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'"
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'"
     );
   }
   headers.set('X-Content-Type-Options', 'nosniff');

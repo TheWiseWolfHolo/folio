@@ -1,0 +1,204 @@
+import { FolioError } from '../../types.js';
+import {
+  assertSafeUpstreamUrl,
+  type ProviderDriverMeta,
+  type ProviderVoiceEntry,
+  type TtsProviderDriver,
+  type TtsSynthesizeInput,
+  type TtsSynthesizeResult,
+} from '../types.js';
+
+export const FISH_AUDIO_MODELS = [
+  { id: 's3-pro-free', label: 'S3 Pro Free（免费）', free: true },
+  { id: 's2.1-pro-free', label: 'S2.1 Pro Free（免费）', free: true },
+  { id: 's3-pro', label: 'S3 Pro（标准）', free: false },
+  { id: 's2.1-pro', label: 'S2.1 Pro', free: false },
+  { id: 'drama-3', label: 'Drama 3（演绎）', free: false },
+] as const;
+
+export const fishAudioDriver: TtsProviderDriver = {
+  meta: {
+    id: 'fish-audio',
+    name: 'Fish Audio',
+    version: '1.1.0',
+    description: '支持 S3 Pro Free 免费层级、收藏音色 reference_id、在线音色搜索与双 Key 自动容灾。',
+    defaultBaseUrl: 'https://api.fish.audio',
+    defaultModel: 's3-pro-free',
+    recommendedModels: [...FISH_AUDIO_MODELS],
+    capabilities: {
+      tts: true,
+      voiceDirectory: true,
+      customVoiceId: true,
+      multiKeyFailover: true,
+      balanceCheck: true,
+    },
+  } satisfies ProviderDriverMeta,
+
+  async synthesize(input: TtsSynthesizeInput): Promise<TtsSynthesizeResult> {
+    const keys = input.apiKeys.map((k) => k.trim()).filter(Boolean);
+    if (keys.length === 0) {
+      throw new FolioError({
+        message: 'Fish Audio API Key 尚未配置，请先在服务端注入或填入自定义密钥。',
+        type: 'provider_unconfigured',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+
+    const base = assertSafeUpstreamUrl(input.config.ttsBaseUrl || this.meta.defaultBaseUrl).origin;
+    const model = (input.model || input.config.ttsModel || 's3-pro-free').trim();
+    const format = input.format === 'wav' ? 'wav' : 'mp3';
+    const speed = Math.min(2.0, Math.max(0.5, Number.isFinite(input.speed) ? Number(input.speed) : input.config.ttsSpeed || 1.0));
+
+    const payload: Record<string, unknown> = {
+      text: input.text,
+      format,
+      latency: 'balanced',
+      normalize: true,
+      prosody: { speed },
+    };
+    if (format === 'mp3') {
+      payload.mp3_bitrate = 128;
+    }
+    if (input.voiceId?.trim()) {
+      payload.reference_id = input.voiceId.trim();
+    }
+
+    let lastStatus = 502;
+    let lastDetail = 'Fish Audio 请求失败';
+
+    for (let i = 0; i < keys.length; i += 1) {
+      const apiKey = keys[i]!;
+      const res = await fetch(`${base}/v1/tts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          model,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && !ct.startsWith('application/json')) {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.byteLength > 0) {
+          return {
+            audio: buf,
+            contentType: format === 'wav' ? 'audio/wav' : 'audio/mpeg',
+            usedDriver: 'fish-audio',
+            usedModel: model,
+            keySlot: i + 1,
+          };
+        }
+      }
+
+      lastStatus = res.status;
+      try {
+        const errText = (await res.text()).slice(0, 240);
+        if (errText) lastDetail = errText;
+      } catch {
+        // ignore body read failure
+      }
+
+      // Retry next backup key on auth / quota / rate-limit / upstream 5xx
+      if (res.status === 401 || res.status === 402 || res.status === 403 || res.status === 429 || res.status >= 500) {
+        continue;
+      }
+      break;
+    }
+
+    throw new FolioError({
+      message: `Fish Audio 语音合成失败 (HTTP ${lastStatus})：${lastDetail}`,
+      type: 'provider_error',
+      httpStatus: lastStatus >= 400 && lastStatus < 500 ? 502 : 502,
+      exitCode: 1,
+      recoverable: true,
+    });
+  },
+
+  async listVoices(ctx): Promise<ProviderVoiceEntry[]> {
+    const keys = ctx.apiKeys.map((k) => k.trim()).filter(Boolean);
+    if (keys.length === 0) {
+      throw new FolioError({
+        message: 'Fish Audio API Key 尚未配置。',
+        type: 'provider_unconfigured',
+        httpStatus: 400,
+        exitCode: 2,
+      });
+    }
+    const base = assertSafeUpstreamUrl(ctx.config.ttsBaseUrl || this.meta.defaultBaseUrl).origin;
+
+    for (const apiKey of keys) {
+      let url = `${base}/model?page_size=24&page_number=1`;
+      if (ctx.id?.trim()) {
+        url = `${base}/model/${encodeURIComponent(ctx.id.trim())}`;
+      } else {
+        const qs = new URLSearchParams({ page_size: '24', page_number: '1' });
+        if (ctx.query?.trim()) qs.set('title', ctx.query.trim());
+        if (ctx.selfOnly) qs.set('self', 'true');
+        url = `${base}/model?${qs.toString()}`;
+      }
+
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) continue;
+        throw new FolioError({
+          message: `Fish Audio 音色查询失败 (HTTP ${res.status})`,
+          type: 'provider_error',
+          httpStatus: 502,
+          exitCode: 1,
+        });
+      }
+      const data = (await res.json()) as {
+        _id?: string;
+        title?: string;
+        description?: string;
+        languages?: string[];
+        author?: { nickname?: string };
+        items?: Array<{
+          _id?: string;
+          title?: string;
+          description?: string;
+          languages?: string[];
+          author?: { nickname?: string };
+        }>;
+      };
+      const rows = ctx.id?.trim() ? (data._id ? [data] : []) : Array.isArray(data.items) ? data.items : [];
+      return rows
+        .filter((r) => typeof r._id === 'string' && r._id.length > 0)
+        .map((r) => ({
+          id: String(r._id),
+          name: String(r.title || r._id).slice(0, 60),
+          description: r.description ? String(r.description).slice(0, 140) : undefined,
+          author: r.author?.nickname ? String(r.author.nickname) : undefined,
+          languages: Array.isArray(r.languages) ? r.languages.map(String) : undefined,
+        }));
+    }
+
+    throw new FolioError({
+      message: 'Fish Audio 音色查询失败，所有密钥均不可用。',
+      type: 'provider_error',
+      httpStatus: 502,
+      exitCode: 1,
+    });
+  },
+
+  async checkBalance(ctx): Promise<{ amount: number; currency: string } | null> {
+    const apiKey = ctx.apiKeys.map((k) => k.trim()).find(Boolean);
+    if (!apiKey) return null;
+    const base = assertSafeUpstreamUrl(ctx.config.ttsBaseUrl || this.meta.defaultBaseUrl).origin;
+    const res = await fetch(`${base}/wallet/self/api-credit`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { available_credit?: number | string };
+    const amount = typeof data.available_credit === 'string' ? Number(data.available_credit) : data.available_credit;
+    if (typeof amount !== 'number' || !Number.isFinite(amount)) return null;
+    return { amount, currency: 'USD' };
+  },
+};

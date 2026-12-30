@@ -4,11 +4,14 @@ import {
   assertHumanOnly,
   assertRealtimeOwner,
   authenticateBearerToken,
+  buildSpokenBriefingScript,
   createCapabilityToken,
   FolioEngine,
   FolioError,
+  getTtsDriver,
   isOwnerPrincipal,
   listCapabilityTokens,
+  listTtsDrivers,
   OWNER_PRINCIPAL,
   revokeCapabilityToken,
   signSessionCookie,
@@ -17,6 +20,7 @@ import {
   verifyOwnerPassphrase,
   verifySessionCookie,
   type AuthPrincipal,
+  type BriefingMode,
   type Horizon,
   type ItemKind,
   type ItemStatus,
@@ -59,6 +63,10 @@ export interface FolioAppDeps {
   onWebSocketUpgrade?: (request: Request, principal: AuthPrincipal) => Promise<Response>;
   /** Optional private R2 bucket store (`folio-releases`) for authenticated self-updates. */
   releasesStore?: ReleasesBucketStore;
+  /** Optional server-injected extension secrets (e.g. Fish Audio dual failover keys from Worker Secrets). */
+  providerSecrets?: {
+    fishAudioKeys?: string[];
+  };
 }
 
 const SESSION_COOKIE_NAME = 'folio_session';
@@ -476,7 +484,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     const principal = await resolvePrincipal(c);
     const snap = await engine.getContextSnapshot(principal!);
     const isOwner = isOwnerPrincipal(principal!);
-    const [allLists, allItems, allCaptures, runs] = await Promise.all([
+    const [allLists, allItems, allCaptures, runs, attachments] = await Promise.all([
       isOwner ? engine.listLists(principal!, { includeArchived: true }) : Promise.resolve(snap.lists),
       engine.queryItems(principal!, { limit: 200, includeChildren: true }),
       isOwner || principal!.scopes.has('capture:read')
@@ -485,6 +493,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
       isOwner || principal!.scopes.has('tasks:read')
         ? engine.listAgentRuns(principal!, 30)
         : Promise.resolve([]),
+      engine.listAttachments(principal!, { limit: 200 }),
     ]);
     return c.json({
       ok: true,
@@ -493,6 +502,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
       allItems,
       allCaptures,
       runs,
+      attachments,
     });
   });
 
@@ -862,6 +872,242 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     if (typeof obj.size === 'number') headers.set('Content-Length', String(obj.size));
     if (obj.etag) headers.set('ETag', obj.etag);
     return new Response(obj.body as ConstructorParameters<typeof Response>[0], { status: 200, headers });
+  });
+
+  // ==================== BINARY R2 ATTACHMENTS (IMAGES, AUDIO NOTES, FILES) ====================
+
+  const SAFE_INLINE_MIMES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/gif',
+    'image/avif',
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/mp4',
+    'audio/webm',
+    'audio/ogg',
+    'audio/wav',
+    'audio/x-wav',
+    'audio/aac',
+    'audio/flac',
+    'audio/opus',
+  ]);
+
+  app.get('/api/v1/attachments', async (c) => {
+    const principal = await resolvePrincipal(c);
+    const attachments = await engine.listAttachments(principal!, {
+      itemId: c.req.query('itemId') || undefined,
+      captureId: c.req.query('captureId') || undefined,
+      limit: Number(c.req.query('limit') || '100'),
+    });
+    return c.json({ ok: true, attachments });
+  });
+
+  app.post('/api/v1/attachments', async (c) => {
+    const principal = await resolvePrincipal(c);
+    const form = await c.req.formData();
+    const fileField = form.get('file');
+    if (!fileField || typeof fileField === 'string') {
+      throw new FolioError({ message: 'Missing multipart `file` field.', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
+    const blobLike = fileField as unknown as {
+      arrayBuffer(): Promise<ArrayBuffer>;
+      name?: string;
+      type?: string;
+    };
+    const bytes = new Uint8Array(await blobLike.arrayBuffer());
+    const itemId = typeof form.get('itemId') === 'string' ? String(form.get('itemId')).trim() || null : null;
+    const captureId = typeof form.get('captureId') === 'string' ? String(form.get('captureId')).trim() || null : null;
+    const visibilityRaw = typeof form.get('visibility') === 'string' ? String(form.get('visibility')).trim() : 'standard';
+    const visibility: Visibility = visibilityRaw === 'private' ? 'private' : 'standard';
+    const durationRaw = typeof form.get('durationMs') === 'string' ? Number(form.get('durationMs')) : null;
+    const transcript = typeof form.get('transcript') === 'string' ? String(form.get('transcript')) : null;
+    const customName = typeof form.get('filename') === 'string' ? String(form.get('filename')).trim() : '';
+
+    const record = await engine.createAttachment(principal!, {
+      bytes,
+      filename: customName || blobLike.name || 'attachment',
+      mimeType: blobLike.type || 'application/octet-stream',
+      itemId,
+      captureId,
+      visibility,
+      durationMs: durationRaw !== null && Number.isFinite(durationRaw) ? durationRaw : null,
+      transcript,
+    });
+    return c.json({ ok: true, attachment: record }, 201);
+  });
+
+  app.get('/api/v1/attachments/:id/blob', async (c) => {
+    const principal = await resolvePrincipal(c);
+    const { record, bytes } = await engine.getAttachmentBlob(principal!, c.req.param('id'));
+    const headers = new Headers();
+    const isSafeInline = SAFE_INLINE_MIMES.has(record.mimeType.split(';')[0]!.trim().toLowerCase());
+    headers.set('Content-Type', isSafeInline ? record.mimeType : 'application/octet-stream');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Cache-Control', record.encrypted ? 'private, no-store' : 'private, max-age=3600');
+    const encodedName = encodeURIComponent(record.filename);
+    headers.set(
+      'Content-Disposition',
+      `${isSafeInline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodedName}`
+    );
+    headers.set('Content-Length', String(bytes.byteLength));
+    return new Response(bytes as unknown as ConstructorParameters<typeof Response>[0], { status: 200, headers });
+  });
+
+  app.delete('/api/v1/attachments/:id', async (c) => {
+    const principal = await resolvePrincipal(c);
+    const res = await engine.deleteAttachment(principal!, c.req.param('id'));
+    return c.json({ ok: true, ...res });
+  });
+
+  // ==================== EXTENSIONS & SPEECH PROVIDER DRIVERS (OWNER-ONLY) ====================
+
+  const resolveDriverApiKeys = async (driverId: string, customKeyEnc: string | null): Promise<string[]> => {
+    const keys: string[] = [];
+    const customPlain = await engine.decryptExtensionKey(customKeyEnc, 'tts');
+    if (customPlain) keys.push(customPlain);
+    if (driverId === 'fish-audio' && deps.providerSecrets?.fishAudioKeys?.length) {
+      for (const k of deps.providerSecrets.fishAudioKeys) {
+        if (k && k.trim()) keys.push(k.trim());
+      }
+    }
+    return keys;
+  };
+
+  app.get('/api/v1/extensions', async (c) => {
+    const principal = await resolvePrincipal(c);
+    assertHumanOnly(principal!, 'settings:admin');
+    const cfg = await engine.getExtensionsConfig(principal!);
+    const fishKeyCount = (deps.providerSecrets?.fishAudioKeys ?? []).filter((k) => Boolean(k?.trim())).length;
+    return c.json({
+      ok: true,
+      config: engine.sanitizeExtensionsConfig(cfg),
+      drivers: listTtsDrivers(),
+      serverSecrets: {
+        fishAudioKeyCount: fishKeyCount,
+        hasFishServerKey: fishKeyCount > 0,
+      },
+    });
+  });
+
+  app.patch('/api/v1/extensions', async (c) => {
+    const principal = await resolvePrincipal(c);
+    assertHumanOnly(principal!, 'settings:admin');
+    const body = await c.req.json();
+    const config = await engine.updateExtensionsConfig(principal!, body);
+    return c.json({ ok: true, config });
+  });
+
+  app.get('/api/v1/speech/voices', async (c) => {
+    const principal = await resolvePrincipal(c);
+    assertHumanOnly(principal!, 'settings:admin');
+    const cfg = await engine.getExtensionsConfig(principal!);
+    const driverId = (c.req.query('driver') || cfg.ttsDriver) as 'fish-audio' | 'openai-compat' | 'custom-http' | 'browser';
+    const driver = getTtsDriver(driverId);
+    if (!driver?.listVoices) {
+      return c.json({ ok: true, supported: false, voices: [] });
+    }
+    const apiKeys = await resolveDriverApiKeys(driverId, cfg.ttsApiKeyEnc);
+    const voices = await driver.listVoices({
+      config: cfg,
+      apiKeys,
+      query: c.req.query('q') || undefined,
+      id: c.req.query('id') || undefined,
+      selfOnly: c.req.query('self') === '1' || c.req.query('self') === 'true',
+    });
+    return c.json({ ok: true, supported: true, voices });
+  });
+
+  app.post('/api/v1/speech/tts', async (c) => {
+    const principal = await resolvePrincipal(c);
+    assertHumanOnly(principal!, 'settings:admin');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      mode?: BriefingMode;
+      text?: string;
+      voicePresetId?: string;
+      voiceId?: string;
+      model?: string;
+      speed?: number;
+    };
+    const cfg = await engine.getExtensionsConfig(principal!);
+    const mode: BriefingMode =
+      body.mode === 'next_step' || body.mode === 'evening_review' || body.mode === 'custom'
+        ? body.mode
+        : 'today_briefing';
+
+    let spokenText = body.text?.trim() || '';
+    if (mode !== 'custom' || !spokenText) {
+      const snap = await engine.getContextSnapshot(principal!);
+      const built = buildSpokenBriefingScript({
+        mode,
+        todayItems: snap.todayItems,
+        eveningItems: snap.eveningItems,
+        unprocessedCount: snap.resurface.unprocessedCapturesCount,
+        customText: spokenText,
+      });
+      spokenText = built.text;
+    }
+
+    if (!spokenText) {
+      throw new FolioError({ message: '没有可供播报的内容。', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
+    if (spokenText.length > 1500) {
+      spokenText = spokenText.slice(0, 1500);
+    }
+
+    const preset =
+      cfg.voicePresets.find((p) => p.id === (body.voicePresetId || cfg.activeVoicePresetId)) ??
+      cfg.voicePresets[0];
+    const resolvedDriverId = cfg.ttsDriver;
+
+    if (resolvedDriverId === 'browser') {
+      return c.json({ ok: true, fallback: 'browser', text: spokenText, usedDriver: 'browser', usedModel: 'system-speech' });
+    }
+
+    const driver = getTtsDriver(resolvedDriverId);
+    if (!driver) {
+      return c.json({ ok: true, fallback: 'browser', text: spokenText, usedDriver: 'browser', usedModel: 'system-speech' });
+    }
+
+    const apiKeys = await resolveDriverApiKeys(resolvedDriverId, cfg.ttsApiKeyEnc);
+    if (apiKeys.length === 0 && resolvedDriverId !== 'custom-http') {
+      return c.json({
+        ok: true,
+        fallback: 'browser',
+        reason: '未配置云端语音密钥，已自动回退到本机朗读',
+        text: spokenText,
+        usedDriver: 'browser',
+        usedModel: 'system-speech',
+      });
+    }
+
+    const voiceId = (body.voiceId || preset?.voiceId || '').trim() || undefined;
+    const model = (body.model || preset?.model || cfg.ttsModel).trim();
+    const speed =
+      typeof body.speed === 'number' && Number.isFinite(body.speed)
+        ? body.speed
+        : preset?.speed ?? cfg.ttsSpeed;
+
+    const result = await driver.synthesize({
+      config: cfg,
+      apiKeys,
+      text: spokenText,
+      voiceId,
+      model,
+      speed,
+      format: cfg.ttsFormat,
+    });
+
+    const headers = new Headers();
+    headers.set('Content-Type', result.contentType);
+    headers.set('Cache-Control', 'private, max-age=300');
+    headers.set('X-Folio-Speech-Driver', result.usedDriver);
+    headers.set('X-Folio-Speech-Model', result.usedModel);
+    headers.set('X-Folio-Speech-Text', encodeURIComponent(spokenText));
+    headers.set('Content-Length', String(result.audio.byteLength));
+    return new Response(result.audio as unknown as ConstructorParameters<typeof Response>[0], { status: 200, headers });
   });
 
   // ==================== STATELESS STREAMABLE HTTP MCP (`/mcp`) ====================

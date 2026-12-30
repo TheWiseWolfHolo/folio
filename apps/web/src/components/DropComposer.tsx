@@ -1,7 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CornerDownLeft, Lock, Mic, MicOff, Plus, X } from 'lucide-react';
+import { CornerDownLeft, FileText, Image as ImageIcon, Lock, Mic, MicOff, Paperclip, Plus, X } from 'lucide-react';
 import { parseCaptureHints } from '../lib/capture-parse';
+import { formatBytes, formatDurationMs, pickSupportedAudioMime, prepareFileForUpload } from '../lib/media';
 import type { Horizon } from '../lib/types';
+
+export interface PendingAttachmentDraft {
+  id: string;
+  blob: Blob;
+  filename: string;
+  kind: 'image' | 'audio' | 'file';
+  sizeBytes: number;
+  durationMs?: number;
+  previewUrl?: string;
+}
 
 export interface CaptureSubmitPayload {
   rawText: string;
@@ -11,6 +22,7 @@ export interface CaptureSubmitPayload {
   directTaskHorizon?: Horizon;
   effortMin?: number;
   tags?: string[];
+  pendingAttachments?: PendingAttachmentDraft[];
 }
 
 interface DropComposerProps {
@@ -98,8 +110,13 @@ export function DropComposer({
   const [busy, setBusy] = useState(false);
   const [voiceHint, setVoiceHint] = useState<string | null>(null);
   const [ignoreParsed, setIgnoreParsed] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentDraft[]>([]);
 
   const recRef = useRef<InstanceType<SpeechRecognitionCtor> | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordStartMsRef = useRef<number>(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const waveRafRef = useRef<number>(0);
@@ -169,113 +186,217 @@ export function DropComposer({
     return () => clearInterval(t);
   }, [recording]);
 
-  async function startAudioMeter() {
-    if (!navigator.mediaDevices?.getUserMedia) return;
+  async function addFilesToDraft(files: FileList | File[]) {
+    const list = Array.from(files).slice(0, 5);
+    if (list.length === 0) return;
+    setExpanded(true);
+    const added: PendingAttachmentDraft[] = [];
+    for (const f of list) {
+      const prepared = await prepareFileForUpload(f);
+      const mime = (prepared.blob.type || f.type || '').toLowerCase();
+      const kind: 'image' | 'audio' | 'file' = mime.startsWith('image/')
+        ? 'image'
+        : mime.startsWith('audio/')
+          ? 'audio'
+          : 'file';
+      const previewUrl = kind === 'image' ? URL.createObjectURL(prepared.blob) : undefined;
+      added.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        blob: prepared.blob,
+        filename: prepared.filename,
+        kind,
+        sizeBytes: prepared.blob.size,
+        previewUrl,
+      });
+    }
+    setPendingAttachments((prev) => [...prev, ...added].slice(0, 6));
+  }
+
+  function removePendingAttachment(id: string) {
+    setPendingAttachments((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.id !== id);
+    });
+  }
+
+  async function startAudioMeter(): Promise<MediaStream | null> {
+    if (!navigator.mediaDevices?.getUserMedia) return null;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = stream;
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      audioCtxRef.current = ctx;
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 64;
-      analyser.smoothingTimeConstant = 0.72;
-      src.connect(analyser);
-      const bins = new Uint8Array(analyser.frequencyBinCount);
-      const sample = () => {
-        analyser.getByteFrequencyData(bins);
-        const next = Array.from({ length: NEEDLE_COUNT }, (_, idx) => {
-          const binIdx = 1 + Math.floor((idx / NEEDLE_COUNT) * Math.min(24, bins.length - 2));
-          return Math.max(0.14, Math.min(1, (bins[binIdx] ?? 0) / 175));
-        });
-        setWaveBars(next);
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        audioCtxRef.current = ctx;
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 64;
+        analyser.smoothingTimeConstant = 0.72;
+        src.connect(analyser);
+        const bins = new Uint8Array(analyser.frequencyBinCount);
+        const sample = () => {
+          analyser.getByteFrequencyData(bins);
+          const next = Array.from({ length: NEEDLE_COUNT }, (_, idx) => {
+            const binIdx = 1 + Math.floor((idx / NEEDLE_COUNT) * Math.min(24, bins.length - 2));
+            return Math.max(0.14, Math.min(1, (bins[binIdx] ?? 0) / 175));
+          });
+          setWaveBars(next);
+          waveRafRef.current = requestAnimationFrame(sample);
+        };
         waveRafRef.current = requestAnimationFrame(sample);
-      };
-      waveRafRef.current = requestAnimationFrame(sample);
+      }
+      return stream;
     } catch {
-      // Fallback gracefully without live mic meter
+      return null;
     }
   }
 
-  function toggleVoice() {
+  function stopVoiceCapture() {
+    try {
+      recRef.current?.stop();
+    } catch {}
+    recRef.current = null;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {}
+    } else {
+      stopAudioMeter();
+    }
+    setRecording(false);
+  }
+
+  async function toggleVoice() {
     setExpanded(true);
     if (recording) {
-      try {
-        recRef.current?.stop();
-      } catch {}
-      stopAudioMeter();
-      setRecording(false);
+      stopVoiceCapture();
       return;
     }
+    setVoiceHint(null);
+    const stream = await startAudioMeter();
     const w = window as unknown as {
       SpeechRecognition?: SpeechRecognitionCtor;
       webkitSpeechRecognition?: SpeechRecognitionCtor;
     };
     const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
-    if (!Ctor) {
-      setVoiceHint('当前浏览器不支持语音听写，可直接使用系统语音输入');
+
+    if (!stream && !Ctor) {
+      setVoiceHint('无法访问麦克风，请检查浏览器麦克风权限');
       inputRef.current?.focus();
       return;
     }
-    setVoiceHint(null);
-    const rec = new Ctor();
-    rec.lang = 'zh-CN';
-    rec.continuous = true;
-    rec.interimResults = true;
-    const baseText = text.trim();
-    rec.onresult = (ev) => {
-      let transcript = '';
-      for (let i = 0; i < ev.results.length; i++) {
-        transcript += ev.results[i]?.[0]?.transcript ?? '';
-      }
-      usedVoiceRef.current = true;
-      setText(baseText ? `${baseText}\n${transcript}` : transcript);
-    };
-    rec.onerror = (ev) => {
-      setVoiceHint(`${formatSpeechError(ev.error)}，可改用系统语音输入`);
-      stopAudioMeter();
-      setRecording(false);
-    };
-    rec.onend = () => {
-      stopAudioMeter();
-      setRecording(false);
-    };
-    recRef.current = rec;
+
+    usedVoiceRef.current = true;
     setElapsedSec(0);
     setRecording(true);
-    void startAudioMeter();
-    rec.start();
+    recordStartMsRef.current = Date.now();
+
+    // Always capture real compressed audio note via MediaRecorder (works on Zen/Firefox too!)
+    if (stream && typeof MediaRecorder !== 'undefined') {
+      try {
+        const picked = pickSupportedAudioMime();
+        const recorder = picked.mimeType ? new MediaRecorder(stream, { mimeType: picked.mimeType }) : new MediaRecorder(stream);
+        audioChunksRef.current = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) audioChunksRef.current.push(ev.data);
+        };
+        recorder.onstop = () => {
+          const durationMs = Math.max(500, Date.now() - recordStartMsRef.current);
+          const chunks = audioChunksRef.current;
+          audioChunksRef.current = [];
+          mediaRecorderRef.current = null;
+          stopAudioMeter();
+          if (chunks.length > 0) {
+            const audioBlob = new Blob(chunks, { type: recorder.mimeType || picked.mimeType || 'audio/webm' });
+            if (audioBlob.size > 0) {
+              const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
+              setPendingAttachments((prev) => [
+                ...prev,
+                {
+                  id: `aud-${Date.now().toString(36)}`,
+                  blob: audioBlob,
+                  filename: `语音记录-${stamp}.${picked.ext}`,
+                  kind: 'audio',
+                  sizeBytes: audioBlob.size,
+                  durationMs,
+                },
+              ]);
+            }
+          }
+        };
+        mediaRecorderRef.current = recorder;
+        recorder.start(250);
+      } catch {
+        // continue with SpeechRecognition if available
+      }
+    }
+
+    if (Ctor) {
+      const rec = new Ctor();
+      rec.lang = 'zh-CN';
+      rec.continuous = true;
+      rec.interimResults = true;
+      const baseText = text.trim();
+      rec.onresult = (ev) => {
+        let transcript = '';
+        for (let i = 0; i < ev.results.length; i++) {
+          transcript += ev.results[i]?.[0]?.transcript ?? '';
+        }
+        setText(baseText ? `${baseText}\n${transcript}` : transcript);
+      };
+      rec.onerror = (ev) => {
+        if (!mediaRecorderRef.current) {
+          setVoiceHint(`${formatSpeechError(ev.error)}，已保留语音录音`);
+        }
+      };
+      rec.onend = () => {
+        recRef.current = null;
+      };
+      recRef.current = rec;
+      try {
+        rec.start();
+      } catch {}
+    } else {
+      setVoiceHint('正在录制语音条，停止后将作为音频附件保存至 R2');
+    }
   }
 
   async function submit() {
     const cleanRaw = text.trim();
-    if (!cleanRaw || busy) return;
+    if ((!cleanRaw && pendingAttachments.length === 0) || busy) return;
     if (recording) {
-      try {
-        recRef.current?.stop();
-      } catch {}
-      stopAudioMeter();
-      setRecording(false);
+      stopVoiceCapture();
     }
+    const fallbackLabel =
+      cleanRaw ||
+      (pendingAttachments.some((a) => a.kind === 'audio')
+        ? '语音记录'
+        : pendingAttachments.some((a) => a.kind === 'image')
+          ? `图片备忘（${pendingAttachments.length} 张）`
+          : `附件备忘：${pendingAttachments[0]?.filename ?? '文件'}`);
     setBusy(true);
     try {
       const directHorizon: Horizon | undefined =
         parsed?.detectedHorizon ??
         (effectiveTarget === 'today' ? 'today' : effectiveTarget === 'evening' ? 'evening' : undefined);
       const accepted = await onCapture({
-        rawText: cleanRaw,
-        cleanText: parsed?.cleanText || cleanRaw,
-        kind: usedVoiceRef.current ? 'voice' : 'text',
+        rawText: fallbackLabel,
+        cleanText: parsed?.cleanText || fallbackLabel,
+        kind: usedVoiceRef.current || pendingAttachments.some((a) => a.kind === 'audio') ? 'voice' : 'text',
         visibility: effectivePrivate ? 'private' : 'standard',
         directTaskHorizon: directHorizon,
         effortMin: parsed?.detectedEffortMin,
         tags: parsed?.detectedTags.length ? parsed.detectedTags : undefined,
+        pendingAttachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
       });
       if (accepted) {
+        pendingAttachments.forEach((p) => {
+          if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+        });
+        setPendingAttachments([]);
         setText('');
         setIgnoreParsed(false);
         usedVoiceRef.current = false;
@@ -302,7 +423,8 @@ export function DropComposer({
 
   const mm = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
   const ss = String(elapsedSec % 60).padStart(2, '0');
-  const isOpen = mode === 'sheet' || alwaysExpanded || expanded || text.length > 0 || recording;
+  const isOpen =
+    mode === 'sheet' || alwaysExpanded || expanded || text.length > 0 || recording || pendingAttachments.length > 0;
 
   const activePlaceholder =
     placeholder ??
@@ -321,9 +443,20 @@ export function DropComposer({
       data-expanded={isOpen ? 'true' : 'false'}
       data-private={effectivePrivate ? 'true' : undefined}
       onBlur={(e) => {
-        if (mode === 'sheet' || alwaysExpanded || text.trim() || recording) return;
+        if (mode === 'sheet' || alwaysExpanded || text.trim() || recording || pendingAttachments.length > 0) return;
         if (!containerRef.current?.contains(e.relatedTarget as Node | null)) {
           setExpanded(false);
+        }
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+        }
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          void addFilesToDraft(e.dataTransfer.files);
         }
       }}
     >
@@ -353,6 +486,13 @@ export function DropComposer({
           onChange={(e) => {
             setText(e.target.value);
             if (!e.target.value) setIgnoreParsed(false);
+          }}
+          onPaste={(e) => {
+            const files = e.clipboardData?.files;
+            if (files && files.length > 0) {
+              e.preventDefault();
+              void addFilesToDraft(files);
+            }
           }}
           placeholder={isOpen ? activePlaceholder : '记一笔…'}
           onKeyDown={(e) => {
@@ -431,6 +571,36 @@ export function DropComposer({
             </div>
           )}
 
+          {pendingAttachments.length > 0 && (
+            <div className="composer-attachments">
+              {pendingAttachments.map((att) => (
+                <div key={att.id} className="composer-att-chip">
+                  {att.kind === 'image' && att.previewUrl ? (
+                    <img src={att.previewUrl} alt={att.filename} className="composer-att-thumb" />
+                  ) : att.kind === 'audio' ? (
+                    <Mic size={12} strokeWidth={1.8} />
+                  ) : att.kind === 'image' ? (
+                    <ImageIcon size={12} strokeWidth={1.8} />
+                  ) : (
+                    <FileText size={12} strokeWidth={1.8} />
+                  )}
+                  <span className="composer-att-name">{att.filename}</span>
+                  <span className="mono composer-att-size">
+                    {att.durationMs ? formatDurationMs(att.durationMs) : formatBytes(att.sizeBytes)}
+                  </span>
+                  <button
+                    type="button"
+                    className="hint-clear-btn"
+                    aria-label={`移除 ${att.filename}`}
+                    onClick={() => removePendingAttachment(att.id)}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="composer-footer">
             <div className="composer-footer-left composer-chips">
               <div className="bare-mode-switcher composer-targets" role="tablist" aria-label="保存位置">
@@ -469,14 +639,35 @@ export function DropComposer({
                   <span>{effectivePrivate ? '已设私密' : '私密'}</span>
                 </button>
 
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="sr-only"
+                  onChange={(e) => {
+                    if (e.target.files) void addFilesToDraft(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  className="attr-chip"
+                  aria-label="添加图片或文件附件"
+                  title="添加图片、语音或文件（也支持直接粘贴截图或拖入）"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Paperclip size={12} strokeWidth={1.75} />
+                  <span>附件</span>
+                </button>
+
                 <button
                   type="button"
                   className="attr-chip"
                   data-recording={recording ? 'true' : undefined}
                   aria-pressed={recording}
-                  aria-label={recording ? '停止语音输入' : '语音输入'}
-                  onClick={toggleVoice}
-                  title="语音输入"
+                  aria-label={recording ? '停止录制语音' : '录制语音'}
+                  onClick={() => void toggleVoice()}
+                  title="录制语音条（兼容火狐内核）"
                 >
                   {recording ? (
                     <>
@@ -503,7 +694,7 @@ export function DropComposer({
               <button
                 type="button"
                 className="btn-ink btn-sm"
-                disabled={!text.trim() || busy}
+                disabled={(!text.trim() && pendingAttachments.length === 0) || busy}
                 onClick={() => void submit()}
               >
                 <CornerDownLeft size={12.5} strokeWidth={2} />

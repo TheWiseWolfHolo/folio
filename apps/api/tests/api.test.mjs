@@ -491,6 +491,119 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
       body: JSON.stringify({ slug: 'sneaky-priv', name: 'Sneaky', aiHidden: true }),
     });
     assert.equal(stewardPrivRes.status, 403);
+
+    // 19. Binary R2 Attachments: standard + AES-256-GCM encrypted private + XSS-safe SVG attachment disposition + Agent isolation
+    const imgForm = new FormData();
+    imgForm.append('file', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])], { type: 'image/png' }), 'note.png');
+    imgForm.append('visibility', 'private');
+    const upPrivAtt = await app.request('http://127.0.0.1:8787/api/v1/attachments', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+      body: imgForm,
+    });
+    assert.equal(upPrivAtt.status, 201);
+    const privAttJson = await upPrivAtt.json();
+    assert.equal(privAttJson.attachment.encrypted, true);
+    assert.equal(privAttJson.attachment.kind, 'image');
+    assert.equal(privAttJson.attachment.filename, 'note.png');
+
+    // Stored raw blob on disk/R2 MUST start with FLB1 magic (encrypted, NOT raw PNG header)
+    const rawStored = await archive.get(privAttJson.attachment.storageKey);
+    assert.ok(rawStored && rawStored[0] === 0x46 && rawStored[1] === 0x4c && rawStored[2] === 0x42 && rawStored[3] === 0x31);
+
+    // Owner decrypts exact original bytes; Agent gets 404 on private attachment!
+    const ownerBlobRes = await app.request(`http://127.0.0.1:8787/api/v1/attachments/${privAttJson.attachment.id}/blob`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(ownerBlobRes.status, 200);
+    const decryptedBytes = new Uint8Array(await ownerBlobRes.arrayBuffer());
+    assert.deepEqual(Array.from(decryptedBytes), [0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+
+    const agentPrivBlob = await app.request(`http://127.0.0.1:8787/api/v1/attachments/${privAttJson.attachment.id}/blob`, {
+      headers: { Authorization: `Bearer ${agentBearer}` },
+    });
+    assert.equal(agentPrivBlob.status, 404);
+
+    // SVG upload MUST force Content-Disposition: attachment + application/octet-stream (anti-XSS)
+    const svgForm = new FormData();
+    svgForm.append('file', new Blob(['<svg onload=alert(1)></svg>'], { type: 'image/svg+xml' }), 'xss.svg');
+    const upSvg = await app.request('http://127.0.0.1:8787/api/v1/attachments', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+      body: svgForm,
+    });
+    assert.equal(upSvg.status, 201);
+    const svgAtt = await upSvg.json();
+    const svgBlobRes = await app.request(`http://127.0.0.1:8787/api/v1/attachments/${svgAtt.attachment.id}/blob`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(svgBlobRes.status, 200);
+    assert.equal(svgBlobRes.headers.get('content-type'), 'application/octet-stream');
+    assert.ok((svgBlobRes.headers.get('content-disposition') || '').startsWith('attachment;'));
+
+    const delAtt = await app.request(`http://127.0.0.1:8787/api/v1/attachments/${privAttJson.attachment.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(delAtt.status, 200);
+
+    // 20. Pluggable Extensions & Speech API: owner-only, SSRF guard, encrypted key never returned, browser fallback TTS
+    const extAgent = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
+      headers: { Authorization: `Bearer ${agentBearer}` },
+    });
+    assert.equal(extAgent.status, 403);
+
+    const extGet = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(extGet.status, 200);
+    const extJson = await extGet.json();
+    assert.equal(extJson.config.ttsDriver, 'fish-audio');
+    assert.equal(extJson.config.ttsModel, 's3-pro-free');
+    assert.ok(extJson.drivers.some((d) => d.id === 'custom-http'));
+
+    // SSRF guard blocks loopback / metadata URLs in extensions
+    const ssrfExt = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ ttsBaseUrl: 'https://169.254.169.254/latest' }),
+    });
+    assert.equal(ssrfExt.status, 400);
+
+    // Storing custom API key encrypts it and NEVER returns plaintext
+    const patchExt = await app.request('http://127.0.0.1:8787/api/v1/extensions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({
+        ttsApiKey: 'sk-super-secret-tts-key',
+        voicePresets: [
+          ...extJson.config.voicePresets,
+          { id: 'v_custom', name: '收藏音色', driver: 'fish-audio', voiceId: 'abc123def456' },
+        ],
+        activeVoicePresetId: 'v_custom',
+      }),
+    });
+    assert.equal(patchExt.status, 200);
+    const patchedExtText = await patchExt.text();
+    assert.equal(patchedExtText.includes('sk-super-secret-tts-key'), false);
+    const patchedExtJson = JSON.parse(patchedExtText);
+    assert.equal(patchedExtJson.config.hasCustomTtsKey, true);
+
+    // Switching to browser mode returns clean spoken briefing script with private items excluded
+    await app.request('http://127.0.0.1:8787/api/v1/extensions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ ttsDriver: 'browser' }),
+    });
+    const ttsRes = await app.request('http://127.0.0.1:8787/api/v1/speech/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ mode: 'today_briefing' }),
+    });
+    assert.equal(ttsRes.status, 200);
+    const ttsJson = await ttsRes.json();
+    assert.equal(ttsJson.fallback, 'browser');
+    assert.equal(ttsJson.text.includes('314159'), false);
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

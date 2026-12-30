@@ -285,6 +285,67 @@ export async function decryptField(masterSecret: string, encoded: string, aad: s
   return dec.decode(plainBuf);
 }
 
+const BIN_MAGIC = new Uint8Array([0x46, 0x4c, 0x42, 0x31]); // "FLB1"
+
+/**
+ * Binary AES-256-GCM encryption for private R2 attachments (4-byte magic + 12-byte IV + ciphertext).
+ */
+export async function encryptBinaryBlob(
+  masterSecret: string,
+  plaintext: Uint8Array,
+  aad: string
+): Promise<Uint8Array> {
+  const key = await deriveAesKey(masterSecret, 'attachment-encryption-v1');
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const cipherBuf = await globalThis.crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toSubtleBuffer(iv),
+      additionalData: toSubtleBuffer(enc.encode(aad)),
+      tagLength: 128,
+    },
+    key,
+    toSubtleBuffer(plaintext)
+  );
+  const cipherBytes = new Uint8Array(cipherBuf);
+  const out = new Uint8Array(4 + 12 + cipherBytes.byteLength);
+  out.set(BIN_MAGIC, 0);
+  out.set(iv, 4);
+  out.set(cipherBytes, 16);
+  return out;
+}
+
+export async function decryptBinaryBlob(
+  masterSecret: string,
+  encoded: Uint8Array,
+  aad: string
+): Promise<Uint8Array> {
+  if (
+    encoded.byteLength < 4 + 12 + 16 ||
+    encoded[0] !== BIN_MAGIC[0] ||
+    encoded[1] !== BIN_MAGIC[1] ||
+    encoded[2] !== BIN_MAGIC[2] ||
+    encoded[3] !== BIN_MAGIC[3]
+  ) {
+    throw new Error('Malformed encrypted attachment blob');
+  }
+  const iv = encoded.subarray(4, 16);
+  const ciphertext = encoded.subarray(16);
+  const key = await deriveAesKey(masterSecret, 'attachment-encryption-v1');
+  const plainBuf = await globalThis.crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: toSubtleBuffer(iv),
+      additionalData: toSubtleBuffer(enc.encode(aad)),
+      tagLength: 128,
+    },
+    key,
+    toSubtleBuffer(ciphertext)
+  );
+  return new Uint8Array(plainBuf);
+}
+
 export interface EncryptedBackupEnvelope {
   format: 'folio-encrypted-backup-v1';
   cipher: 'AES-256-GCM';

@@ -9,3 +9,5 @@ export * from './archive/adapter.js';
 export * from './archive/r2-s3.js';
 export * from './auth.js';
 export * from './engine.js';
+export * from './providers/types.js';
+export * from './providers/registry.js';

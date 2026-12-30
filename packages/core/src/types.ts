@@ -64,6 +64,27 @@ export type FocusMode = (typeof FOCUS_MODES)[number];
 export const VISIBILITIES = ['standard', 'private'] as const;
 export type Visibility = (typeof VISIBILITIES)[number];
 
+export const ATTACHMENT_KINDS = ['image', 'audio', 'file'] as const;
+export type AttachmentKind = (typeof ATTACHMENT_KINDS)[number];
+
+export interface AttachmentRecord {
+  id: string;
+  captureId: string | null;
+  itemId: string | null;
+  filename: string;
+  mimeType: string;
+  kind: AttachmentKind;
+  sizeBytes: number;
+  sha256: string;
+  storageKey: string;
+  visibility: Visibility;
+  encrypted: boolean;
+  durationMs: number | null;
+  transcript: string | null;
+  actorId: string;
+  createdAt: string;
+}
+
 export const STANCES = ['asserted', 'tentative', 'negated'] as const;
 export type EpistemicStance = (typeof STANCES)[number];
 

@@ -218,6 +218,90 @@ export interface ResurfaceBrief {
   todayCapacityLimit: number;
 }
 
+export type AttachmentKind = 'image' | 'audio' | 'file';
+
+export interface AttachmentRecord {
+  id: string;
+  captureId: string | null;
+  itemId: string | null;
+  filename: string;
+  mimeType: string;
+  kind: AttachmentKind;
+  sizeBytes: number;
+  sha256: string;
+  visibility: Visibility;
+  encrypted: boolean;
+  durationMs: number | null;
+  transcript: string | null;
+  createdAt: string;
+}
+
+export type TtsDriverId = 'fish-audio' | 'openai-compat' | 'custom-http' | 'browser';
+export type BriefingMode = 'today_briefing' | 'next_step' | 'evening_review' | 'custom';
+
+export interface TtsVoicePreset {
+  id: string;
+  name: string;
+  driver: Exclude<TtsDriverId, 'browser'>;
+  voiceId: string;
+  model?: string;
+  speed?: number;
+  note?: string;
+}
+
+export interface ProviderDriverMeta {
+  id: TtsDriverId;
+  name: string;
+  version: string;
+  description: string;
+  defaultBaseUrl: string;
+  defaultModel: string;
+  recommendedModels: Array<{ id: string; label: string; free?: boolean }>;
+  capabilities: {
+    tts: boolean;
+    voiceDirectory: boolean;
+    customVoiceId: boolean;
+    multiKeyFailover: boolean;
+    balanceCheck: boolean;
+  };
+}
+
+export interface ProviderVoiceEntry {
+  id: string;
+  name: string;
+  description?: string;
+  author?: string;
+  languages?: string[];
+}
+
+export interface ExtensionsConfigView {
+  ttsDriver: TtsDriverId;
+  ttsBaseUrl: string;
+  ttsModel: string;
+  ttsSpeed: number;
+  ttsFormat: 'mp3' | 'wav' | 'opus';
+  activeVoicePresetId: string;
+  voicePresets: TtsVoicePreset[];
+  customHttp: {
+    method: 'POST' | 'GET';
+    url: string;
+    headersJson: string;
+    bodyTemplateJson: string;
+    responseContentType: string;
+  };
+  notificationsEnabled: boolean;
+  autoSpeakReminders: boolean;
+  autoSpeakTimerDone: boolean;
+  reminderLeadMin: number;
+  hasCustomTtsKey: boolean;
+  aiAssist: {
+    enabled: boolean;
+    baseUrl: string;
+    model: string;
+    hasCustomAiKey: boolean;
+  };
+}
+
 export interface WorkspaceSnapshot {
   serverTime: string;
   rev: number;
@@ -232,6 +316,7 @@ export interface WorkspaceSnapshot {
   allItems: FolioItem[];
   allCaptures: RawCapture[];
   runs: AgentRunSummary[];
+  attachments?: AttachmentRecord[];
 }
 
 export interface ReceiptToast {

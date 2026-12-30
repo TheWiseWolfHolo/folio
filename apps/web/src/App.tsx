@@ -14,13 +14,24 @@ import {
   Shield,
   Sun,
   SunMedium,
+  Volume2,
   X,
 } from 'lucide-react';
 import { api, ApiError, enqueueOfflineCapture, flushOfflineOutbox, readOfflineOutbox } from './lib/api';
 import { displayListName, formatUserError, HORIZON_LABELS, isLocalToday } from './lib/format';
 import { playCompleteChime } from './lib/sound';
 import { handleOpticalSheenLeave, handleOpticalSheenMove } from './hooks/useOpticalSheen';
-import type { FocusMode, FolioItem, Horizon, ListBucket, ReceiptToast, ViewTab, WorkspaceSnapshot } from './lib/types';
+import { fireDesktopNotification, speakShortNotice, useReminderNotifications } from './hooks/useNotifications';
+import type {
+  ExtensionsConfigView,
+  FocusMode,
+  FolioItem,
+  Horizon,
+  ListBucket,
+  ReceiptToast,
+  ViewTab,
+  WorkspaceSnapshot,
+} from './lib/types';
 import { DropComposer, type CaptureSubmitPayload } from './components/DropComposer';
 import { SideFolio } from './components/SideFolio';
 import { CommandPalette } from './components/CommandPalette';
@@ -34,6 +45,7 @@ import { FolioBrandRoute, FolioGlyph } from './components/FolioMark';
 import { GlassOptics, LiquidSurface, ScrollVeil } from './components/LiquidSurface';
 import { LiquidLensBar, type LiquidLensItem } from './components/LiquidLensBar';
 import { ListGlyph } from './components/ListGlyph';
+import { VoiceBriefingBar } from './components/VoiceBriefingBar';
 
 const CLOSED_STATUSES = new Set(['done', 'wont_do', 'archived']);
 
@@ -82,6 +94,8 @@ export function App() {
       return false;
     }
   });
+  const [voiceBarOpen, setVoiceBarOpen] = useState(false);
+  const [extCfg, setExtCfg] = useState<ExtensionsConfigView | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [composerSheetOpen, setComposerSheetOpen] = useState(false);
   const [composerDefaultTarget, setComposerDefaultTarget] = useState<'inbox' | 'today' | 'evening'>('inbox');
@@ -424,10 +438,29 @@ export function App() {
 
   const allItems = snapshot?.allItems ?? [];
   const allCaptures = snapshot?.allCaptures ?? [];
+  const allAttachments = snapshot?.attachments ?? [];
   const listsMap = useMemo(
     () => new Map<string, ListBucket>((snapshot?.lists ?? []).map((l) => [l.slug, l])),
     [snapshot?.lists]
   );
+
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    api
+      .getExtensions()
+      .then((res) => setExtCfg(res.config))
+      .catch(() => {});
+  }, [authState]);
+
+  const notifyReminderToast = useCallback(
+    (label: string, sub?: string) => pushReceipt(label, sub, undefined, undefined, 'signal'),
+    [pushReceipt]
+  );
+  useReminderNotifications({
+    items: allItems,
+    extCfg,
+    onToast: notifyReminderToast,
+  });
 
   const selectedItem = useMemo(
     () => allItems.find((i) => i.id === selectedItemId) ?? null,
@@ -690,6 +723,7 @@ export function App() {
 
     const receiptNo = String(capRes.capture.receiptNo).padStart(3, '0');
     const titleSource = payload.cleanText || payload.rawText;
+    let createdItemId: string | undefined;
 
     if (payload.directTaskHorizon) {
       try {
@@ -709,6 +743,7 @@ export function App() {
             },
           ],
         });
+        createdItemId = triaged.createdItems[0]?.id;
         const receiptLabel =
           payload.directTaskHorizon === 'now'
             ? `已设为现在做 #${receiptNo}`
@@ -738,6 +773,24 @@ export function App() {
           setTab('inbox');
         }
       );
+    }
+
+    if (payload.pendingAttachments && payload.pendingAttachments.length > 0) {
+      for (const att of payload.pendingAttachments) {
+        try {
+          await api.uploadAttachment({
+            file: att.blob,
+            filename: att.filename,
+            captureId: capRes.capture.id,
+            itemId: createdItemId,
+            visibility: payload.visibility,
+            durationMs: att.durationMs,
+            transcript: att.kind === 'audio' ? payload.rawText : undefined,
+          });
+        } catch (err) {
+          handleApiError(err);
+        }
+      }
     }
 
     setComposerSheetOpen(false);
@@ -1237,20 +1290,32 @@ export function App() {
                       </div>
                     </div>
 
-                    <div className="bare-mode-switcher" role="tablist" aria-label="今日视图模式">
-                      {FOCUS_MODES.map((m) => (
-                        <button
-                          key={m.id}
-                          type="button"
-                          role="tab"
-                          className="bare-mode-btn"
-                          aria-selected={focusMode === m.id}
-                          onClick={() => changeFocusMode(m.id)}
-                        >
-                          <span className="bare-mode-dot" aria-hidden="true" />
-                          <span>{m.label}</span>
-                        </button>
-                      ))}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="voice-masthead-btn"
+                        aria-expanded={voiceBarOpen}
+                        onClick={() => setVoiceBarOpen((v) => !v)}
+                        title="语音播报今日安排"
+                      >
+                        <Volume2 size={13.5} strokeWidth={1.8} />
+                        <span>播报</span>
+                      </button>
+                      <div className="bare-mode-switcher" role="tablist" aria-label="今日视图模式">
+                        {FOCUS_MODES.map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            role="tab"
+                            className="bare-mode-btn"
+                            aria-selected={focusMode === m.id}
+                            onClick={() => changeFocusMode(m.id)}
+                          >
+                            <span className="bare-mode-dot" aria-hidden="true" />
+                            <span>{m.label}</span>
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </header>
 
@@ -1259,6 +1324,17 @@ export function App() {
                     queuedEffortMin={queuedEffortMin}
                     todayCount={activeTodayPool.length}
                     capacityLimit={capacityLimit}
+                  />
+
+                  <VoiceBriefingBar
+                    open={voiceBarOpen}
+                    onClose={() => setVoiceBarOpen(false)}
+                    onOpenSettings={() => {
+                      setVoiceBarOpen(false);
+                      setTab('security');
+                    }}
+                    onError={handleApiError}
+                    onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
                   />
 
                   {/* Quiet Action Whisper Bar (only when actionable) */}
@@ -1570,7 +1646,15 @@ export function App() {
                   onNext={() => setRescueOffset((n) => (n + 1) % activeTodayPool.length)}
                   onOpenDetail={() => void selectItemSafely(rescueItem.id)}
                   onExit={() => changeFocusMode('standard')}
-                  onTimerFinished={() => pushReceipt('本段专注计时结束', '可以休息片刻，或继续下一项')}
+                  onTimerFinished={() => {
+                    pushReceipt('本段专注计时结束', '可以休息片刻，或继续下一项');
+                    if (extCfg?.notificationsEnabled !== false) {
+                      fireDesktopNotification('Folio · 专注计时结束', '本段专注已经完成，先活动一下吧');
+                    }
+                    if (extCfg?.autoSpeakTimerDone) {
+                      void speakShortNotice('本段专注计时已经结束，先歇口气吧。');
+                    }
+                  }}
                 />
               ) : (
                 <div className="sanctuary-stage">
@@ -1612,6 +1696,7 @@ export function App() {
               captures={allCaptures}
               items={allItems}
               lists={snapshot?.lists ?? []}
+              attachments={allAttachments}
               activeListSlug={activeListSlug}
               forgottenGems={snapshot?.resurface.forgottenGems ?? []}
               highlightCaptureId={highlightCaptureId}
@@ -1751,6 +1836,7 @@ export function App() {
               }}
               onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
               onError={handleApiError}
+              onExtensionsUpdated={setExtCfg}
             />
           )}
         </div>
@@ -1842,7 +1928,17 @@ export function App() {
           item={selectedItem}
           sourceCapture={selectedSourceCapture}
           lists={snapshot?.lists ?? []}
+          attachments={allAttachments.filter(
+            (a) =>
+              a.itemId === selectedItem.id ||
+              (selectedItem.sourceCaptureId ? a.captureId === selectedItem.sourceCaptureId : false)
+          )}
           flushRef={sideFolioFlushRef}
+          onAttachmentsChanged={async () => {
+            await refreshSnapshot();
+          }}
+          onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
+          onError={handleApiError}
           onClose={() => {
             void selectItemSafely(null);
           }}

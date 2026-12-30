@@ -129,6 +129,11 @@ export async function startNodeServer(opts?: { host?: string; port?: number; dat
     allowLocalOwnerBypass: !process.env.FOLIO_OWNER_PASSPHRASE && cfEmails.length === 0 && isLoopbackBind,
     realtime,
     realtimeMode: 'sse',
+    providerSecrets: {
+      fishAudioKeys: [process.env.FISH_AUDIO_API_KEY_1, process.env.FISH_AUDIO_API_KEY_2].filter(
+        (k): k is string => Boolean(k && k.trim())
+      ),
+    },
   });
 
   // Serve built Web/PWA static bundle with strict Windows + POSIX path-traversal protection + SPA fallback

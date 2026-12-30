@@ -18,13 +18,22 @@ import {
 } from './cjk-search.js';
 import {
   decryptBackupEnvelope,
+  decryptBinaryBlob,
   decryptField,
   encryptBackupEnvelope,
+  encryptBinaryBlob,
   encryptField,
   isEncryptedValue,
   sha256Hex,
   type EncryptedBackupEnvelope,
 } from './crypto.js';
+import { DEFAULT_EXTENSIONS_CONFIG } from './providers/registry.js';
+import {
+  assertSafeUpstreamUrl,
+  UpdateExtensionsInputSchema,
+  type ExtensionsConfig,
+  type SanitizedExtensionsConfig,
+} from './providers/types.js';
 import { HlcClock, initialRank, prefixedId, rankAfter } from './ids.js';
 import {
   AddStepInputSchema,
@@ -42,6 +51,8 @@ import {
   UpdateSettingsInputSchema,
   type AgentAnnotation,
   type AgentRunSummary,
+  type AttachmentKind,
+  type AttachmentRecord,
   type AuditEvent,
   type AuthPrincipal,
   type ChangeProposal,
@@ -210,6 +221,26 @@ interface ListRow {
   created_at: string;
   updated_at: string;
 }
+
+interface AttachmentRow {
+  id: string;
+  capture_id: string | null;
+  item_id: string | null;
+  filename: string;
+  mime_type: string;
+  kind: string;
+  size_bytes: number;
+  sha256: string;
+  storage_key: string;
+  visibility: string;
+  encrypted: number;
+  duration_ms: number | null;
+  transcript: string | null;
+  actor_id: string;
+  created_at: string;
+}
+
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MiB per file cap
 
 const DAY_MS = 86_400_000;
 
@@ -3470,5 +3501,412 @@ export class FolioEngine {
         auditEvents: payload.auditEvents.length,
       },
     };
+  }
+
+  // ==================== BINARY R2 ATTACHMENTS (IMAGES, AUDIO NOTES, FILES) ====================
+
+  private async hydrateAttachment(row: AttachmentRow): Promise<AttachmentRecord> {
+    const isEnc = row.encrypted === 1;
+    const filename = isEnc
+      ? await this.maybeDecrypt(row.filename, `attachment:${row.id}:filename`, true)
+      : row.filename;
+    const transcript =
+      row.transcript && isEnc
+        ? await this.maybeDecrypt(row.transcript, `attachment:${row.id}:transcript`, true)
+        : row.transcript;
+    return {
+      id: row.id,
+      captureId: row.capture_id,
+      itemId: row.item_id,
+      filename,
+      mimeType: row.mime_type,
+      kind: (row.kind === 'image' || row.kind === 'audio' ? row.kind : 'file') as AttachmentKind,
+      sizeBytes: Number(row.size_bytes),
+      sha256: row.sha256,
+      storageKey: row.storage_key,
+      visibility: (row.visibility === 'private' ? 'private' : 'standard') as Visibility,
+      encrypted: isEnc,
+      durationMs: row.duration_ms !== null ? Number(row.duration_ms) : null,
+      transcript: transcript ?? null,
+      actorId: row.actor_id,
+      createdAt: row.created_at,
+    };
+  }
+
+  async createAttachment(
+    principal: AuthPrincipal,
+    input: {
+      bytes: Uint8Array;
+      filename: string;
+      mimeType: string;
+      captureId?: string | null;
+      itemId?: string | null;
+      visibility?: Visibility;
+      durationMs?: number | null;
+      transcript?: string | null;
+    }
+  ): Promise<AttachmentRecord> {
+    const isOwner = isOwnerPrincipal(principal);
+    if (!isOwner) {
+      assertScope(principal, 'capture:append');
+      await enforceAgentWriteGuard(this.db, principal, 1);
+    }
+    if (this.archive.backendName === 'none') {
+      throw new FolioError({
+        message: '当前服务端未挂载对象存储（R2），无法保存附件。',
+        type: 'storage_unavailable',
+        httpStatus: 503,
+        exitCode: 1,
+      });
+    }
+    if (input.bytes.byteLength === 0) {
+      throw new FolioError({ message: '附件不能为空。', type: 'validation_error', httpStatus: 400, exitCode: 2 });
+    }
+    if (input.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new FolioError({
+        message: `单个附件不能超过 ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB。`,
+        type: 'validation_error',
+        httpStatus: 413,
+        exitCode: 2,
+      });
+    }
+
+    let resolvedVisibility: Visibility = input.visibility === 'private' ? 'private' : 'standard';
+    if (input.itemId) {
+      const parentItem = await this.getItemDetail(principal, input.itemId);
+      if (parentItem.visibility === 'private') resolvedVisibility = 'private';
+    }
+    if (input.captureId) {
+      const parentCap = await this.getCaptureById(principal, input.captureId);
+      if (parentCap.visibility === 'private') resolvedVisibility = 'private';
+    }
+
+    if (!isOwner && resolvedVisibility === 'private') {
+      throw new FolioError({
+        message: 'Agent tokens cannot upload private encrypted attachments.',
+        type: 'private_vault_restricted',
+        httpStatus: 403,
+        exitCode: 4,
+      });
+    }
+    this.assertPrivateEncryptionAvailable(resolvedVisibility);
+
+    const safeMime = (input.mimeType || 'application/octet-stream').trim().toLowerCase().slice(0, 120);
+    const kind: AttachmentKind = safeMime.startsWith('image/')
+      ? 'image'
+      : safeMime.startsWith('audio/')
+        ? 'audio'
+        : 'file';
+    const cleanFilename = (input.filename || 'attachment').replace(/[\r\n/\\<>:"|?*]+/g, '_').trim().slice(0, 180) || 'attachment';
+
+    const id = prefixedId('att');
+    const now = new Date().toISOString();
+    const digest = await sha256Hex(input.bytes);
+    const isPrivate = resolvedVisibility === 'private';
+    const storageKey = isPrivate ? `attachments/${id}.enc` : `attachments/${id}.bin`;
+
+    const blobPayload = isPrivate
+      ? await encryptBinaryBlob(this.encryptionKey!, input.bytes, `attachment:${id}`)
+      : input.bytes;
+
+    await this.archive.put(storageKey, blobPayload, {
+      contentType: isPrivate ? 'application/octet-stream' : safeMime,
+    });
+
+    const encFilename = await this.maybeEncrypt(cleanFilename, `attachment:${id}:filename`, isPrivate);
+    const encTranscript = input.transcript?.trim()
+      ? await this.maybeEncrypt(input.transcript.trim().slice(0, 20000), `attachment:${id}:transcript`, isPrivate)
+      : { value: null };
+
+    await this.db.run(
+      `INSERT INTO attachments (
+        id, capture_id, item_id, filename, mime_type, kind, size_bytes, sha256, storage_key,
+        visibility, encrypted, duration_ms, transcript, actor_id, created_at
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
+      [
+        id,
+        input.captureId ?? null,
+        input.itemId ?? null,
+        encFilename.value,
+        safeMime,
+        kind,
+        input.bytes.byteLength,
+        digest,
+        storageKey,
+        resolvedVisibility,
+        isPrivate ? 1 : 0,
+        input.durationMs != null && Number.isFinite(input.durationMs) ? Math.max(0, Math.round(input.durationMs)) : null,
+        encTranscript.value,
+        principal.actorId,
+        now,
+      ]
+    );
+
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: input.itemId ? 'item' : 'capture',
+      entityId: input.itemId ?? input.captureId ?? id,
+      op: 'attachment.create',
+      before: null,
+      after: {
+        attachmentId: id,
+        kind,
+        sizeBytes: input.bytes.byteLength,
+        visibility: resolvedVisibility,
+        itemId: input.itemId ?? null,
+        captureId: input.captureId ?? null,
+      },
+      summary: isPrivate ? 'Uploaded encrypted attachment' : `Uploaded ${kind} attachment (${cleanFilename})`,
+    });
+
+    const row = await this.db.get<AttachmentRow>(`SELECT * FROM attachments WHERE id = ?1`, [id]);
+    return this.hydrateAttachment(row!);
+  }
+
+  async listAttachments(
+    principal: AuthPrincipal,
+    filter: { itemId?: string; captureId?: string; limit?: number } = {}
+  ): Promise<AttachmentRecord[]> {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read']);
+    const isOwner = isOwnerPrincipal(principal);
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    let p = 1;
+    if (!isOwner) {
+      where.push(`visibility = 'standard'`);
+    }
+    if (filter.itemId) {
+      where.push(`item_id = ?${p++}`);
+      params.push(filter.itemId);
+    }
+    if (filter.captureId) {
+      where.push(`capture_id = ?${p++}`);
+      params.push(filter.captureId);
+    }
+    const limit = sanitizeLimit(filter.limit, 100, 300);
+    const sql = `SELECT * FROM attachments ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT ${limit}`;
+    const rows = await this.db.all<AttachmentRow>(sql, params);
+    return Promise.all(rows.map((r) => this.hydrateAttachment(r)));
+  }
+
+  async getAttachmentBlob(
+    principal: AuthPrincipal,
+    attachmentId: string
+  ): Promise<{ record: AttachmentRecord; bytes: Uint8Array }> {
+    assertAnyReadScope(principal, ['tasks:read', 'inbox:read', 'vault:read', 'capture:read']);
+    const isOwner = isOwnerPrincipal(principal);
+    const row = await this.db.get<AttachmentRow>(`SELECT * FROM attachments WHERE id = ?1`, [attachmentId]);
+    if (!row || (!isOwner && row.visibility === 'private')) {
+      throw new FolioError({ message: 'Attachment not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    const record = await this.hydrateAttachment(row);
+    const rawBytes = await this.archive.get(row.storage_key);
+    if (!rawBytes) {
+      throw new FolioError({ message: 'Attachment object missing in storage.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    if (record.encrypted) {
+      if (!this.encryptionKey) {
+        throw new FolioError({
+          message: 'FOLIO_ENCRYPTION_KEY is required to decrypt private attachment.',
+          type: 'encryption_key_missing',
+          httpStatus: 400,
+          exitCode: 2,
+        });
+      }
+      const plain = await decryptBinaryBlob(this.encryptionKey, rawBytes, `attachment:${record.id}`);
+      return { record, bytes: plain };
+    }
+    return { record, bytes: rawBytes };
+  }
+
+  async deleteAttachment(principal: AuthPrincipal, attachmentId: string): Promise<{ deleted: boolean }> {
+    assertHumanOnly(principal, 'vault:delete');
+    const row = await this.db.get<AttachmentRow>(`SELECT * FROM attachments WHERE id = ?1`, [attachmentId]);
+    if (!row) {
+      throw new FolioError({ message: 'Attachment not found.', type: 'not_found', httpStatus: 404, exitCode: 3 });
+    }
+    await this.archive.delete(row.storage_key).catch(() => {});
+    await this.db.run(`DELETE FROM attachments WHERE id = ?1`, [attachmentId]);
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: row.item_id ? 'item' : 'capture',
+      entityId: row.item_id ?? row.capture_id ?? attachmentId,
+      op: 'attachment.delete',
+      before: { attachmentId, kind: row.kind, sizeBytes: row.size_bytes },
+      after: { deleted: true },
+      summary: `Deleted attachment ${attachmentId}`,
+    });
+    return { deleted: true };
+  }
+
+  // ==================== EXTENSIONS & SPEECH PROVIDER REGISTRY (OWNER-ONLY) ====================
+
+  async getExtensionsConfig(principal: AuthPrincipal): Promise<ExtensionsConfig> {
+    assertHumanOnly(principal, 'settings:admin');
+    const row = await this.db.get<{ value_json: string }>(`SELECT value_json FROM settings WHERE key = 'extensions_config'`);
+    if (!row) return structuredClone(DEFAULT_EXTENSIONS_CONFIG);
+    try {
+      const parsed = JSON.parse(row.value_json) as Partial<ExtensionsConfig>;
+      return {
+        ...structuredClone(DEFAULT_EXTENSIONS_CONFIG),
+        ...parsed,
+        customHttp: {
+          ...DEFAULT_EXTENSIONS_CONFIG.customHttp,
+          ...(parsed.customHttp ?? {}),
+        },
+        aiAssist: {
+          ...DEFAULT_EXTENSIONS_CONFIG.aiAssist,
+          ...(parsed.aiAssist ?? {}),
+        },
+        voicePresets:
+          Array.isArray(parsed.voicePresets) && parsed.voicePresets.length > 0
+            ? parsed.voicePresets
+            : structuredClone(DEFAULT_EXTENSIONS_CONFIG.voicePresets),
+      };
+    } catch {
+      return structuredClone(DEFAULT_EXTENSIONS_CONFIG);
+    }
+  }
+
+  sanitizeExtensionsConfig(cfg: ExtensionsConfig): SanitizedExtensionsConfig {
+    const { ttsApiKeyEnc, aiAssist, ...rest } = cfg;
+    return {
+      ...rest,
+      hasCustomTtsKey: Boolean(ttsApiKeyEnc),
+      aiAssist: {
+        enabled: aiAssist.enabled,
+        baseUrl: aiAssist.baseUrl,
+        model: aiAssist.model,
+        hasCustomAiKey: Boolean(aiAssist.apiKeyEnc),
+      },
+    };
+  }
+
+  async decryptExtensionKey(encoded: string | null | undefined, purpose: 'tts' | 'ai'): Promise<string | null> {
+    if (!encoded) return null;
+    if (!this.encryptionKey) return null;
+    if (!isEncryptedValue(encoded)) return null;
+    try {
+      return await decryptField(this.encryptionKey, encoded, `extensions:${purpose}_api_key`);
+    } catch {
+      return null;
+    }
+  }
+
+  async updateExtensionsConfig(principal: AuthPrincipal, rawInput: unknown): Promise<SanitizedExtensionsConfig> {
+    assertHumanOnly(principal, 'settings:admin');
+    const input = UpdateExtensionsInputSchema.parse(rawInput);
+    const current = await this.getExtensionsConfig(principal);
+
+    if (input.ttsBaseUrl && input.ttsBaseUrl.trim()) {
+      try {
+        assertSafeUpstreamUrl(input.ttsBaseUrl.trim());
+      } catch (err) {
+        throw new FolioError({
+          message: err instanceof Error ? err.message : 'Invalid upstream URL',
+          type: 'validation_error',
+          httpStatus: 400,
+          exitCode: 2,
+        });
+      }
+    }
+    if (input.customHttp?.url && input.customHttp.url.trim()) {
+      try {
+        assertSafeUpstreamUrl(input.customHttp.url.trim().replace(/\{\{[^}]+\}\}/g, 'x'));
+      } catch (err) {
+        throw new FolioError({
+          message: err instanceof Error ? err.message : 'Invalid custom HTTP URL',
+          type: 'validation_error',
+          httpStatus: 400,
+          exitCode: 2,
+        });
+      }
+    }
+    if (input.aiAssist?.baseUrl && input.aiAssist.baseUrl.trim()) {
+      try {
+        assertSafeUpstreamUrl(input.aiAssist.baseUrl.trim());
+      } catch (err) {
+        throw new FolioError({
+          message: err instanceof Error ? err.message : 'Invalid AI assist base URL',
+          type: 'validation_error',
+          httpStatus: 400,
+          exitCode: 2,
+        });
+      }
+    }
+
+    let nextTtsApiKeyEnc = current.ttsApiKeyEnc;
+    if (input.ttsApiKey === null || input.ttsApiKey === '') {
+      nextTtsApiKeyEnc = null;
+    } else if (typeof input.ttsApiKey === 'string' && input.ttsApiKey.trim()) {
+      if (!this.encryptionKey) {
+        throw new FolioError({
+          message: 'FOLIO_ENCRYPTION_KEY is required before storing custom provider keys.',
+          type: 'encryption_key_missing',
+          httpStatus: 400,
+          exitCode: 2,
+        });
+      }
+      nextTtsApiKeyEnc = await encryptField(this.encryptionKey, input.ttsApiKey.trim(), 'extensions:tts_api_key');
+    }
+
+    let nextAiKeyEnc = current.aiAssist.apiKeyEnc;
+    if (input.aiAssist?.apiKey === null || input.aiAssist?.apiKey === '') {
+      nextAiKeyEnc = null;
+    } else if (typeof input.aiAssist?.apiKey === 'string' && input.aiAssist.apiKey.trim()) {
+      if (!this.encryptionKey) {
+        throw new FolioError({
+          message: 'FOLIO_ENCRYPTION_KEY is required before storing custom provider keys.',
+          type: 'encryption_key_missing',
+          httpStatus: 400,
+          exitCode: 2,
+        });
+      }
+      nextAiKeyEnc = await encryptField(this.encryptionKey, input.aiAssist.apiKey.trim(), 'extensions:ai_api_key');
+    }
+
+    const next: ExtensionsConfig = {
+      ttsDriver: input.ttsDriver ?? current.ttsDriver,
+      ttsBaseUrl: input.ttsBaseUrl !== undefined ? input.ttsBaseUrl.trim() : current.ttsBaseUrl,
+      ttsModel: input.ttsModel ?? current.ttsModel,
+      ttsSpeed: input.ttsSpeed ?? current.ttsSpeed,
+      ttsFormat: input.ttsFormat ?? current.ttsFormat,
+      activeVoicePresetId: input.activeVoicePresetId !== undefined ? input.activeVoicePresetId : current.activeVoicePresetId,
+      voicePresets: input.voicePresets ?? current.voicePresets,
+      customHttp: {
+        ...current.customHttp,
+        ...(input.customHttp ?? {}),
+      },
+      notificationsEnabled: input.notificationsEnabled ?? current.notificationsEnabled,
+      autoSpeakReminders: input.autoSpeakReminders ?? current.autoSpeakReminders,
+      autoSpeakTimerDone: input.autoSpeakTimerDone ?? current.autoSpeakTimerDone,
+      reminderLeadMin: input.reminderLeadMin ?? current.reminderLeadMin,
+      ttsApiKeyEnc: nextTtsApiKeyEnc,
+      aiAssist: {
+        enabled: input.aiAssist?.enabled ?? current.aiAssist.enabled,
+        baseUrl: input.aiAssist?.baseUrl !== undefined ? input.aiAssist.baseUrl.trim() : current.aiAssist.baseUrl,
+        model: input.aiAssist?.model ?? current.aiAssist.model,
+        apiKeyEnc: nextAiKeyEnc,
+      },
+    };
+
+    const now = new Date().toISOString();
+    await this.db.run(
+      `INSERT INTO settings (key, value_json, updated_at)
+       VALUES ('extensions_config', ?1, ?2)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      [JSON.stringify(next), now]
+    );
+    await this.recordAuditAndBumpRev({
+      principal,
+      entityType: 'setting',
+      entityId: 'extensions_config',
+      op: 'settings.update',
+      before: { ttsDriver: current.ttsDriver, ttsModel: current.ttsModel },
+      after: { ttsDriver: next.ttsDriver, ttsModel: next.ttsModel, voicePresetCount: next.voicePresets.length },
+      summary: `Updated extensions config (${next.ttsDriver} / ${next.ttsModel})`,
+    });
+
+    return this.sanitizeExtensionsConfig(next);
   }
 }

@@ -231,6 +231,27 @@ export const SCHEMA_STATEMENTS: string[] = [
     created_at TEXT NOT NULL
   )`,
 
+  `CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    capture_id TEXT REFERENCES raw_captures(id) ON DELETE SET NULL,
+    item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('image','audio','file')),
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    storage_key TEXT NOT NULL UNIQUE,
+    visibility TEXT NOT NULL DEFAULT 'standard' CHECK (visibility IN ('standard','private')),
+    encrypted INTEGER NOT NULL DEFAULT 0 CHECK (encrypted IN (0,1)),
+    duration_ms INTEGER,
+    transcript TEXT,
+    actor_id TEXT NOT NULL REFERENCES actors(id),
+    created_at TEXT NOT NULL
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_attachments_item ON attachments(item_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_attachments_capture ON attachments(capture_id, created_at DESC)`,
+
   // Derived CJK+Latin FTS5 search index (always rebuildable; NEVER indexes private encrypted text!)
   `CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     doc_id UNINDEXED,

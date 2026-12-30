@@ -293,4 +293,133 @@ export const api = {
 
   listBackups: () =>
     apiFetch<{ ok: boolean; backend: string; objects: Array<{ key: string; size: number; uploadedAt?: string }> }>('/api/v1/backups'),
+
+  // ==================== ATTACHMENTS (R2) ====================
+
+  listAttachments: (opts?: { itemId?: string; captureId?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.itemId) qs.set('itemId', opts.itemId);
+    if (opts?.captureId) qs.set('captureId', opts.captureId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<{ ok: boolean; attachments: import('./types').AttachmentRecord[] }>(`/api/v1/attachments${suffix}`);
+  },
+
+  uploadAttachment: async (input: {
+    file: Blob;
+    filename: string;
+    itemId?: string;
+    captureId?: string;
+    visibility?: 'standard' | 'private';
+    durationMs?: number;
+    transcript?: string;
+  }): Promise<{ ok: boolean; attachment: import('./types').AttachmentRecord }> => {
+    const form = new FormData();
+    form.append('file', input.file, input.filename);
+    form.append('filename', input.filename);
+    if (input.itemId) form.append('itemId', input.itemId);
+    if (input.captureId) form.append('captureId', input.captureId);
+    if (input.visibility) form.append('visibility', input.visibility);
+    if (input.durationMs !== undefined) form.append('durationMs', String(Math.round(input.durationMs)));
+    if (input.transcript) form.append('transcript', input.transcript);
+    const res = await fetch('/api/v1/attachments', {
+      method: 'POST',
+      credentials: 'include',
+      body: form,
+    });
+    const text = await res.text();
+    let data: unknown = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = { raw: text };
+    }
+    if (!res.ok) {
+      const errObj = (data as { error?: { type?: string; message?: string } })?.error;
+      throw new ApiError(res.status, errObj?.type ?? 'http_error', errObj?.message ?? `上传失败 (${res.status})`);
+    }
+    return data as { ok: boolean; attachment: import('./types').AttachmentRecord };
+  },
+
+  attachmentBlobUrl: (id: string) => `/api/v1/attachments/${encodeURIComponent(id)}/blob`,
+
+  deleteAttachment: (id: string) =>
+    apiFetch<{ ok: boolean; deleted: boolean }>(`/api/v1/attachments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // ==================== EXTENSIONS & SPEECH ====================
+
+  getExtensions: () =>
+    apiFetch<{
+      ok: boolean;
+      config: import('./types').ExtensionsConfigView;
+      drivers: import('./types').ProviderDriverMeta[];
+      serverSecrets: { fishAudioKeyCount: number; hasFishServerKey: boolean };
+    }>('/api/v1/extensions'),
+
+  updateExtensions: (patch: Record<string, unknown>) =>
+    apiFetch<{ ok: boolean; config: import('./types').ExtensionsConfigView }>('/api/v1/extensions', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  searchSpeechVoices: (opts: { q?: string; id?: string; self?: boolean; driver?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts.q) qs.set('q', opts.q);
+    if (opts.id) qs.set('id', opts.id);
+    if (opts.self) qs.set('self', '1');
+    if (opts.driver) qs.set('driver', opts.driver);
+    return apiFetch<{ ok: boolean; supported: boolean; voices: import('./types').ProviderVoiceEntry[] }>(
+      `/api/v1/speech/voices?${qs.toString()}`
+    );
+  },
+
+  synthesizeSpeech: async (body: {
+    mode?: import('./types').BriefingMode;
+    text?: string;
+    voicePresetId?: string;
+    voiceId?: string;
+    model?: string;
+    speed?: number;
+  }): Promise<
+    | { kind: 'audio'; blob: Blob; driver: string; model: string; text: string }
+    | { kind: 'browser'; text: string; reason?: string }
+  > => {
+    const res = await fetch('/api/v1/speech/tts', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok) {
+      let msg = `语音合成失败 (${res.status})`;
+      let type = 'provider_error';
+      try {
+        const j = (await res.json()) as { error?: { type?: string; message?: string } };
+        if (j.error?.message) msg = j.error.message;
+        if (j.error?.type) type = j.error.type;
+      } catch {}
+      throw new ApiError(res.status, type, msg);
+    }
+    if (ct.includes('application/json')) {
+      const data = (await res.json()) as { text?: string; reason?: string };
+      return { kind: 'browser', text: data.text ?? body.text ?? '', reason: data.reason };
+    }
+    const blob = await res.blob();
+    const rawText = res.headers.get('x-folio-speech-text') || '';
+    let decodedText = body.text ?? '';
+    if (rawText) {
+      try {
+        decodedText = decodeURIComponent(rawText);
+      } catch {
+        decodedText = rawText;
+      }
+    }
+    return {
+      kind: 'audio',
+      blob,
+      driver: res.headers.get('x-folio-speech-driver') || 'fish-audio',
+      model: res.headers.get('x-folio-speech-model') || '',
+      text: decodedText,
+    };
+  },
 };

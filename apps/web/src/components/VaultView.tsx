@@ -10,14 +10,16 @@ import {
   LIST_KIND_LABELS,
   TRIAGE_STATE_LABELS,
 } from '../lib/format';
+import { AttachmentStrip } from './AttachmentStrip';
 import { LIST_ICON_OPTIONS, LIST_KIND_OPTIONS, LIST_TONE_OPTIONS, ListGlyph } from './ListGlyph';
-import type { FolioItem, Horizon, ListBucket, ListIcon, ListKind, ListTone, RawCapture } from '../lib/types';
+import type { AttachmentRecord, FolioItem, Horizon, ListBucket, ListIcon, ListKind, ListTone, RawCapture } from '../lib/types';
 
 interface VaultViewProps {
   mode: 'inbox' | 'vault';
   captures: RawCapture[];
   items: FolioItem[];
   lists: ListBucket[];
+  attachments?: AttachmentRecord[];
   activeListSlug: string | null;
   forgottenGems: FolioItem[];
   highlightCaptureId?: string | null;
@@ -39,6 +41,7 @@ export function VaultView({
   captures,
   items,
   lists,
+  attachments = [],
   activeListSlug,
   forgottenGems,
   highlightCaptureId,
@@ -283,6 +286,20 @@ export function VaultView({
                 </div>
 
                 <div className="capture-text">{cap.rawText}</div>
+
+                {attachments.some((a) => a.captureId === cap.id) && (
+                  <div style={{ marginTop: 10 }}>
+                    <AttachmentStrip
+                      attachments={attachments.filter((a) => a.captureId === cap.id)}
+                      captureId={cap.id}
+                      visibility={cap.visibility}
+                      canDelete
+                      onChanged={onListsChanged}
+                      onNotify={onNotify}
+                      onError={onError}
+                    />
+                  </div>
+                )}
 
                 {cap.triageState === 'raw' && (
                   <div className="capture-actions">

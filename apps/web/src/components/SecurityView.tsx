@@ -16,7 +16,8 @@ import {
 import { encode as encodeQr } from 'uqr';
 import { api } from '../lib/api';
 import { displayListName, formatLocalDate, formatLocalDateTime, WRITE_MODE_LABELS } from '../lib/format';
-import type { CapabilityTokenRecord, ListBucket, WorkspaceSettings, WriteMode } from '../lib/types';
+import type { CapabilityTokenRecord, ExtensionsConfigView, ListBucket, WorkspaceSettings, WriteMode } from '../lib/types';
+import { ExtensionsSection } from './ExtensionsSection';
 
 function sanitizePositiveIntInput(raw: string, maxDigits = 5): string {
   const digits = raw.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, maxDigits);
@@ -60,6 +61,7 @@ interface SecurityViewProps {
   onUpdateCapacity: (limit: number) => Promise<void>;
   onNotify: (label: string, sub?: string, tone?: 'sage' | 'signal' | 'danger') => void;
   onError: (err: unknown) => void;
+  onExtensionsUpdated?: (cfg: ExtensionsConfigView) => void;
 }
 
 const ALL_AGENT_SCOPES = [
@@ -195,6 +197,7 @@ export function SecurityView({
   onUpdateCapacity,
   onNotify,
   onError,
+  onExtensionsUpdated,
 }: SecurityViewProps) {
   const [tokens, setTokens] = useState<CapabilityTokenRecord[]>([]);
   const [loadedTokens, setLoadedTokens] = useState(false);
@@ -878,7 +881,10 @@ export function SecurityView({
         </div>
       </section>
 
-      {/* 3. Encrypted Backups */}
+      {/* 3. Speech, Notifications & Extensible Provider Drivers */}
+      <ExtensionsSection onNotify={onNotify} onError={onError} onConfigUpdated={onExtensionsUpdated} />
+
+      {/* 4. Encrypted Backups */}
       <section className="spec-section">
         <div className="spec-section-head">
           <div>

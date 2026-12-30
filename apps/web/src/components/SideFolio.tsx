@@ -1,15 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Archive, Calendar, Check, ChevronDown, Lock, Plus, Quote, RotateCcw, Tag, X } from 'lucide-react';
 import { displayListName, formatLocalDate, KIND_LABELS } from '../lib/format';
+import { AttachmentStrip } from './AttachmentStrip';
 import { InkCheck } from './InkCheck';
 import { LiquidSurface } from './LiquidSurface';
 import { ListGlyph } from './ListGlyph';
-import type { EnergyLevel, FolioItem, Horizon, ListBucket, RawCapture } from '../lib/types';
+import type { AttachmentRecord, EnergyLevel, FolioItem, Horizon, ListBucket, RawCapture } from '../lib/types';
 
 interface SideFolioProps {
   item: FolioItem;
   sourceCapture: RawCapture | null;
   lists: ListBucket[];
+  attachments?: AttachmentRecord[];
   flushRef?: React.MutableRefObject<(() => Promise<boolean>) | null>;
   onClose: () => void;
   /** Offered a click that landed outside the panel. Returns true when it switched to another item. */
@@ -22,6 +24,9 @@ interface SideFolioProps {
     patch: { isDone?: boolean; acceptanceState?: 'accepted' | 'dismissed' }
   ) => Promise<void>;
   onOpenCapture?: (captureId: string) => void;
+  onAttachmentsChanged?: () => Promise<void>;
+  onNotify?: (label: string, sub?: string, tone?: 'sage' | 'signal' | 'danger') => void;
+  onError?: (err: unknown) => void;
 }
 
 const HORIZON_OPTIONS: Array<{ value: Horizon; label: string }> = [
@@ -37,6 +42,7 @@ export function SideFolio({
   item,
   sourceCapture,
   lists,
+  attachments = [],
   flushRef,
   onClose,
   onOutsideClick,
@@ -44,6 +50,9 @@ export function SideFolio({
   onAddStep,
   onToggleStep,
   onOpenCapture,
+  onAttachmentsChanged,
+  onNotify,
+  onError,
 }: SideFolioProps) {
   const [title, setTitle] = useState(item.title);
   const [bodyMd, setBodyMd] = useState(item.bodyMd);
@@ -704,6 +713,24 @@ export function SideFolio({
               )}
             </div>
           )}
+
+          {/* R2 Attachments (Images, Voice Notes & Files) */}
+          <div className="folio-section">
+            <div className="folio-section-label">
+              <span>附件与语音条</span>
+              {attachments.length > 0 && <span className="mono">{attachments.length} 个</span>}
+            </div>
+            <AttachmentStrip
+              attachments={attachments}
+              itemId={item.id}
+              visibility={item.visibility}
+              canUpload
+              canDelete
+              onChanged={onAttachmentsChanged}
+              onNotify={onNotify}
+              onError={onError}
+            />
+          </div>
 
           {/* Provenance Source Capture */}
           {(item.sourceQuote || sourceCapture) && (
