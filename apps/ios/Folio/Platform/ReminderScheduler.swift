@@ -32,8 +32,8 @@ final class ReminderScheduler {
     /// 每撤一条或临时排一条就编一个号。比手上名单更晚动过的条目，名单里那份是旧的，不能再排回去。
     @ObservationIgnored private var withdrawals: [String: Int] = [:]
     @ObservationIgnored private var lastWithdrawal = 0
-    /// 同步途中临时排上的那条，万一被旧名单顶掉，照这份补回来。
-    @ObservationIgnored private var placements: [String: (entry: ReminderPlan.Entry, zone: String)] = [:]
+    /// 同步途中临时排上的那条（附带当次排期编号 `mark`），万一被旧名单顶掉照这份补回来，旧失败不会误清更新的排期。
+    @ObservationIgnored private var placements: [String: (entry: ReminderPlan.Entry, zone: String, mark: Int)] = [:]
     /// 串行化并发的 `place()`，避免两次离线推迟同时读到 59 条而超出 60 条上限。
     @ObservationIgnored private var placementTail: Task<Void, Never>?
 
@@ -110,7 +110,7 @@ final class ReminderScheduler {
                 let overflow = workspaceEntries.filter { !keptIds.contains($0.id) }
                 ReminderCenter.removePending(overflow.map(\.id))
                 for dropped in overflow {
-                    if placements[dropped.itemId]?.entry.id == dropped.id { placements[dropped.itemId] = nil }
+                    if placements[dropped.itemId]?.entry == dropped { placements[dropped.itemId] = nil }
                 }
                 let overflowIds = Set(overflow.map(\.id))
                 currentPending.removeAll { overflowIds.contains($0.id) }
@@ -182,9 +182,9 @@ final class ReminderScheduler {
     func place(_ entry: ReminderPlan.Entry, zone: String) async {
         guard !isPaused else { return }
         lastWithdrawal += 1
-        withdrawals[entry.itemId] = lastWithdrawal
-        placements[entry.itemId] = (entry, zone)
         let started = generation, mark = lastWithdrawal
+        withdrawals[entry.itemId] = mark
+        placements[entry.itemId] = (entry, zone, mark)
         let previous = placementTail
         let task = Task {
             await previous?.value
@@ -203,16 +203,20 @@ final class ReminderScheduler {
         ReminderCenter.removePending(evicted.map(\.id) + pending.map(\.id).filter { $0 == entry.id })
         for dropped in evicted {
             scheduled[dropped.itemId] = nil
-            if placements[dropped.itemId]?.entry.id == dropped.id { placements[dropped.itemId] = nil }
+            if placements[dropped.itemId]?.entry == dropped { placements[dropped.itemId] = nil }
         }
         guard kept.contains(entry.id) else {
-            scheduled[entry.itemId] = nil
-            if placements[entry.itemId]?.entry.id == entry.id { placements[entry.itemId] = nil }
+            if placements[entry.itemId]?.mark == mark {
+                scheduled[entry.itemId] = nil
+                placements[entry.itemId] = nil
+            }
             return
         }
         guard (try? await ReminderCenter.add(entry, zone: zone)) != nil else {
-            scheduled[entry.itemId] = nil
-            if placements[entry.itemId]?.entry.id == entry.id { placements[entry.itemId] = nil }
+            if placements[entry.itemId]?.mark == mark {
+                scheduled[entry.itemId] = nil
+                placements[entry.itemId] = nil
+            }
             return
         }
         guard started == generation, !isWithdrawn(entry.itemId, since: mark) else {
@@ -234,7 +238,7 @@ final class ReminderScheduler {
         ReminderCenter.removePending(overflow.map(\.id))
         for dropped in overflow {
             scheduled[dropped.itemId] = nil
-            if placements[dropped.itemId]?.entry.id == dropped.id { placements[dropped.itemId] = nil }
+            if placements[dropped.itemId]?.entry == dropped { placements[dropped.itemId] = nil }
         }
     }
 

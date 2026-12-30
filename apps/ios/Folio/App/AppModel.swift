@@ -93,8 +93,10 @@ final class AppModel {
     @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var flushes = 0
     @ObservationIgnored private var fileWork: Task<Void, Never>?
-    /// 刚撤回提醒但写入结果不确定（如超时/5xx）的条目，在从服务端重新核实前绝不通过旧快照补排。
+    /// 刚撤回提醒但写入结果不确定（如超时/5xx）的条目。
+    /// 内存集合只在确认最新条目已替换内存后移除；磁盘集合只有在新快照真正写盘成功后才清除，确保崩退冷启动读旧缓存时绝不误排。
     @ObservationIgnored private var unverifiedReminderIds: Set<String> = []
+    @ObservationIgnored private var persistedUnverifiedReminderIds: Set<String> = []
 
     private init() {
         credential = KeychainVault.load()
@@ -144,7 +146,9 @@ final class AppModel {
         if credential == nil { credential = KeychainVault.load() }
         if let session = FocusController.shared.session, session.workspace != credential?.workspace { FocusController.shared.end() }
         guard let credential else { return }
-        unverifiedReminderIds = loadUnverifiedReminders(for: credential.workspace)
+        let savedUnverified = loadUnverifiedReminders(for: credential.workspace)
+        unverifiedReminderIds = savedUnverified
+        persistedUnverifiedReminderIds = savedUnverified
         reloadOutbox()
         if snapshot == nil {
             let cache = self.cache, started = epoch
@@ -327,6 +331,7 @@ final class AppModel {
         tab = .today
         attachmentProblem = nil
         unverifiedReminderIds = []
+        persistedUnverifiedReminderIds = []
         clearWorkspace()
         await reminders.clear()
         await OutboxCourier.shared.stop()
@@ -387,9 +392,10 @@ final class AppModel {
             // 取快照期间本机又改了东西，这份可能是旧的。改动结束时会再取一次。
             guard changes == before, changesInFlight == 0 else { return }
             let saved = CachedWorkspace(server: credential.server, snapshot: fresh, extraItems: extra, savedAt: Date())
-            clearAllUnverifiedReminders()
+            let verifiedNow = persistedUnverifiedReminderIds
+            unverifiedReminderIds = []
             show(saved)
-            persist(saved)
+            persist(saved, clearingPersistedUnverified: verifiedNow, workspace: credential.workspace, epoch: started)
             Task { await syncReminders() }
         } catch let error as FolioAPIError {
             guard started == epoch else { return }
@@ -406,7 +412,7 @@ final class AppModel {
     }
 
     private func show(_ saved: CachedWorkspace) {
-        snapshot = gate.isOpen && isActive ? saved.snapshot : saved.snapshot.concealingAttachments()
+        snapshot = gate.isOpen && isActive ? saved.snapshot : saved.snapshot.concealingAttachments(extraItems: saved.extraItems)
         let before = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         items = saved.snapshot.mergedItems(extra: saved.extraItems)
         for item in items { if let old = before[item.id] { noticeChange(from: old, to: item) } }
@@ -425,16 +431,23 @@ final class AppModel {
         FocusController.shared.verify(against: item(FocusController.shared.session?.itemId))
     }
 
-    private func persist(_ fresh: CachedWorkspace) {
+    private func persist(_ fresh: CachedWorkspace, clearingPersistedUnverified verifiedIds: Set<String> = [],
+                         workspace: String? = nil, epoch started: Int? = nil) {
         let glance = Glance(fresh.snapshot)
         writeFiles { [cache = self.cache] in
             // 目录已排除在备份之外，快照里有解密后的私密条目。私密附件的文件名、转写与 extraItems 自动占位不写进去。
             let saved = fresh.concealingAttachments()
-            try? cache.save(saved)
+            let savedToDisk = (try? cache.save(saved)) != nil
             var previous = SharedFiles.glance.load()
             previous?.savedAt = glance.savedAt
             try? SharedFiles.glance.save(glance)
             if previous != glance { WidgetCenter.shared.reloadAllTimelines() }
+            // 只有新快照真正落盘成功，才从持久化未核实集合中移除这批条目；写盘失败或途中崩退时冷启动仍保留排除保护。
+            if savedToDisk, !verifiedIds.isEmpty, let workspace, let started {
+                Task { @MainActor in
+                    AppModel.shared.confirmPersistedUnverifiedCleared(verifiedIds, workspace: workspace, epoch: started)
+                }
+            }
         }
     }
 
@@ -629,7 +642,7 @@ final class AppModel {
         busy.remove(item.id)
         switch result {
         case .success(let saved):
-            clearReminderUnverified(saved.id)
+            clearMemoryUnverified(saved.id)
             replace(saved)
             Haptics.success()
             let moment = WireDate.parse(saved.remindAt).map { ReminderAssurance.moment($0) } ?? preset.label
@@ -826,11 +839,11 @@ final class AppModel {
         busy.remove(item.id)
         switch result {
         case .success(.saved(let saved)):
-            clearReminderUnverified(saved.id)
+            clearMemoryUnverified(saved.id)
             replace(saved)
             return ItemEditReply(item: saved, nextOccurrenceItemId: await editor.next)
         case .success(.superseded(let latest)):
-            clearReminderUnverified(latest.id)
+            clearMemoryUnverified(latest.id)
             replace(latest)
             Haptics.warning()
             say("别处刚把它改成了「\(latest.status.isClosed ? latest.status.label : latest.horizon.label)」，这次没有覆盖", .problem)
@@ -861,7 +874,7 @@ final class AppModel {
         guard let result = await change({ try await api.editItem(id, patch: patch, etag: etag) }) else { throw CancellationError() }
         do {
             let reply = try result.get()
-            clearReminderUnverified(reply.item.id)
+            clearMemoryUnverified(reply.item.id)
             replace(reply.item)
             return reply
         } catch {
@@ -960,7 +973,7 @@ final class AppModel {
         let latest = try await api.item(id)
         guard started == epoch else { throw CancellationError() }
         if changesInFlight == 0 {
-            clearReminderUnverified(latest.id)
+            clearMemoryUnverified(latest.id)
             replace(latest)
         }
         return latest
@@ -1197,28 +1210,30 @@ final class AppModel {
         Set(UserDefaults.standard.stringArray(forKey: Self.unverifiedKey(for: workspace)) ?? [])
     }
 
-    private func saveUnverifiedReminders() {
-        guard let workspace = credential?.workspace else { return }
+    private func savePersistedUnverifiedReminders(for workspace: String) {
         let key = Self.unverifiedKey(for: workspace)
-        if unverifiedReminderIds.isEmpty {
+        if persistedUnverifiedReminderIds.isEmpty {
             UserDefaults.standard.removeObject(forKey: key)
         } else {
-            UserDefaults.standard.set(Array(unverifiedReminderIds), forKey: key)
+            UserDefaults.standard.set(Array(persistedUnverifiedReminderIds), forKey: key)
         }
     }
 
     private func markReminderUnverified(_ id: String) {
         unverifiedReminderIds.insert(id)
-        saveUnverifiedReminders()
+        persistedUnverifiedReminderIds.insert(id)
+        if let workspace = credential?.workspace { savePersistedUnverifiedReminders(for: workspace) }
     }
 
-    private func clearReminderUnverified(_ id: String) {
-        if unverifiedReminderIds.remove(id) != nil { saveUnverifiedReminders() }
+    /// 仅解除本次内存里的排除标记；磁盘 `snapshot.json` 未更新前，持久化排除标记照旧留在 UserDefaults。
+    private func clearMemoryUnverified(_ id: String) {
+        unverifiedReminderIds.remove(id)
     }
 
-    private func clearAllUnverifiedReminders() {
-        unverifiedReminderIds = []
-        saveUnverifiedReminders()
+    private func confirmPersistedUnverifiedCleared(_ verifiedIds: Set<String>, workspace: String, epoch started: Int) {
+        guard epoch == started, credential?.workspace == workspace else { return }
+        persistedUnverifiedReminderIds.subtract(verifiedIds)
+        savePersistedUnverifiedReminders(for: workspace)
     }
 }
 
@@ -1228,9 +1243,9 @@ struct CachedWorkspace: Codable, Sendable {
     let extraItems: [FolioItem]
     let savedAt: Date
 
-    /// 持久化到磁盘前连同 `extraItems` 一起遮蔽私密附件文件名与转写。
+    /// 持久化到磁盘前连同 `extraItems` 一起遮蔽私密附件文件名与转写，且把只在 `extraItems` 里的私密父条目纳入主快照附件判定。
     func concealingAttachments() -> CachedWorkspace {
-        CachedWorkspace(server: server, snapshot: snapshot.concealingAttachments(),
+        CachedWorkspace(server: server, snapshot: snapshot.concealingAttachments(extraItems: extraItems),
                         extraItems: snapshot.concealing(extraItems: extraItems), savedAt: savedAt)
     }
 }

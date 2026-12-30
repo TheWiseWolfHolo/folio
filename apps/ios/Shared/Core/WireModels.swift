@@ -189,7 +189,7 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
         return copy
     }
 
-    /// 遮蔽已知私密附件名、系统自动生成的附件占位前缀以及独立文件名行。
+    /// 遮蔽已知私密附件名、系统自动生成的附件占位前缀以及独立文件名行（排除邮箱与路径，覆盖 .7z 等数字开头扩展名）。
     static func redactAttachmentNames(in text: String, knownNames: [String]) -> String {
         var result = text
         let targets = Array(Set(knownNames.filter { !$0.isEmpty && $0 != concealedName }))
@@ -203,7 +203,7 @@ struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
             options: .regularExpression
         )
         return result.replacingOccurrences(
-            of: #"(?m)^[ \t]*[^/\r\n]+\.[A-Za-z][A-Za-z0-9]{0,7}[ \t]*$"#,
+            of: #"(?mi)^[ \t]*[^@/\r\n]+\.(?:7z|zip|rar|tar|gz|bz2|xz|pdf|docx?|xlsx?|pptx?|txt|md|csv|json|xml|rtf|pages|numbers|key|jpe?g|png|gif|webp|heic|heif|bmp|tiff?|svg|mp3|m4a|wav|aac|ogg|flac|opus|mp4|mov|m4v|mkv|avi|webm|3gp|log|eml|ics|vcf|apk|ipa|dmg|exe)[ \t]*$"#,
             with: concealedName,
             options: .regularExpression
         )
@@ -489,9 +489,9 @@ struct WorkspaceSnapshot: Codable, Hashable, Sendable {
     }
 
     /// 私密附件只留编号和类型。写进磁盘的缓存一律用这份，上锁后内存里也换成这份。
-    /// 附件自己、所在条目、来源记录有一处私密就算；对应记录与条目里带有的文件名或自动占位也一并遮掉，即使附件列表被截断。
-    func concealingAttachments() -> WorkspaceSnapshot {
-        let parents = Set(mergedItems().filter(\.isPrivate).map(\.id) + mergedCaptures().filter(\.isPrivate).map(\.id))
+    /// 附件自己、所在条目（含截断后单独取回的 `extraItems`）、来源记录有一处私密就算；对应记录与条目里带有的文件名或自动占位也一并遮掉。
+    func concealingAttachments(extraItems: [FolioItem] = []) -> WorkspaceSnapshot {
+        let parents = Set(mergedItems(extra: extraItems).filter(\.isPrivate).map(\.id) + mergedCaptures().filter(\.isPrivate).map(\.id))
         var captureNames: [String: [String]] = [:]
         var itemNames: [String: [String]] = [:]
         var copy = self

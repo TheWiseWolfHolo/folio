@@ -257,6 +257,26 @@ final class PrivacyTests: XCTestCase {
         XCTAssertFalse(encoded.contains("裸文件名.jpg"))
         XCTAssertFalse(encoded.contains("额外病历.pdf"))
         XCTAssertFalse(encoded.contains("附加影像.heic"))
+
+        XCTAssertEqual(AttachmentRecord.redactAttachmentNames(in: "体检资料.7z", knownNames: []), "私密附件")
+        XCTAssertEqual(AttachmentRecord.redactAttachmentNames(in: "血糖 5.6", knownNames: []), "血糖 5.6")
+        XCTAssertEqual(AttachmentRecord.redactAttachmentNames(in: "请把报告发到 doctor@example.com", knownNames: []),
+                       "请把报告发到 doctor@example.com")
+
+        // 只存在于 extraItems 的私密父条目也必须触发主快照附件脱敏。
+        var extraParentSnap = try Fixture.decode(WorkspaceSnapshot.self, "snapshot")
+        let publicAtt = try XCTUnwrap(extraParentSnap.attachments?.first { !$0.isPrivate && $0.itemId != nil })
+        let parentId = try XCTUnwrap(publicAtt.itemId)
+        let movedParent = try XCTUnwrap(extraParentSnap.allItems.first { $0.id == parentId })
+        extraParentSnap.allItems.removeAll { $0.id == parentId }
+        extraParentSnap.todayItems.removeAll { $0.id == parentId }
+        extraParentSnap.eveningItems.removeAll { $0.id == parentId }
+        var secretMoved = movedParent
+        secretMoved.visibility = .restricted
+        let cachedMoved = CachedWorkspace(server: try PairingLink.origin("https://folio.example.com"),
+                                          snapshot: extraParentSnap, extraItems: [secretMoved], savedAt: Date())
+        let concealedMoved = cachedMoved.concealingAttachments()
+        XCTAssertEqual(concealedMoved.snapshot.attachments?.first { $0.id == publicAtt.id }?.filename, "私密附件")
     }
 
     func testLockedAndUnlockedUnpersistedDraftStillConfirmsBeforeClosing() {
