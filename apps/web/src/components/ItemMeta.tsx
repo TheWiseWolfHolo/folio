@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bell, CalendarDays, Paperclip, Repeat } from 'lucide-react';
+import { AlarmClock, Bell, BellOff, CalendarDays, Paperclip, Repeat } from 'lucide-react';
 import { deadlineDay } from '../lib/dates';
 import {
   displayListName,
@@ -54,9 +54,17 @@ export function ItemMeta({ item, hideDates = false, hideList = false, showKind =
     );
   }
   if (remind) {
+    const tier = item.remindTier ?? 'standard';
+    const Icon = tier === 'alarm' ? AlarmClock : tier === 'passive' ? BellOff : Bell;
     chips.push(
-      <span key="remind" className="meta-date" data-reached={reached ? 'true' : undefined}>
-        <Bell size={11} strokeWidth={1.85} aria-hidden="true" />
+      <span
+        key="remind"
+        className="meta-date"
+        data-reached={reached ? 'true' : undefined}
+        data-tier={tier !== 'standard' ? tier : undefined}
+        title={tier === 'alarm' ? '闹钟提醒' : tier === 'passive' ? '静默提醒' : undefined}
+      >
+        <Icon size={11} strokeWidth={1.85} aria-hidden="true" />
         {reached ? `已到点 ${remind}` : remind}
       </span>
     );

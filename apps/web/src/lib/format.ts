@@ -1,6 +1,6 @@
 import { ApiError } from './api';
 import { dateInZone, daysBetween } from './dates';
-import type { CaptureKind, EnergyLevel, Horizon, ItemBilling, ItemKind, ItemSchedule, ItemStatus, ListBucket, ListKind, TriageState, WriteMode } from './types';
+import type { BriefingChannel, CaptureKind, EnergyLevel, Horizon, ItemBilling, ItemKind, ItemSchedule, ItemStatus, ListBucket, ListKind, RemindTier, TriageState, WriteMode } from './types';
 
 export const LIST_KIND_LABELS: Record<ListKind, string> = {
   system: '系统',
@@ -43,9 +43,23 @@ export const TRIAGE_STATE_LABELS: Record<TriageState, string> = {
 };
 
 export const WRITE_MODE_LABELS: Record<WriteMode, string> = {
+  direct_full: '全权直写',
   direct_safe: '直接整理',
   propose_only: '需确认',
   read_only: '只读',
+};
+
+export const REMIND_TIER_LABELS: Record<RemindTier, string> = {
+  passive: '静默',
+  standard: '提醒',
+  alarm: '闹钟',
+};
+
+export const BRIEFING_CHANNEL_LABELS: Record<BriefingChannel, string> = {
+  both: '两端',
+  telegram: 'Telegram',
+  ios: 'iPhone',
+  off: '关闭',
 };
 
 export const STATUS_LABELS: Record<ItemStatus, string> = {
@@ -268,6 +282,7 @@ export function formatAuditFieldValue(field: string, value: unknown, listMap?: M
   }
   if (field === 'hardDeadlineAt' && str.length >= 10) return str.slice(0, 10);
   if (field === 'remindAt') return formatLocalDateTime(str);
+  if (field === 'remindTier') return REMIND_TIER_LABELS[str as RemindTier] ?? str;
   if (field === 'recurrenceRule') return formatRecurrenceRule(str) ?? str;
   return str;
 }

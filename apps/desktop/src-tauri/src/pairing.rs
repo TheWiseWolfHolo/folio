@@ -25,6 +25,14 @@ pub type Result<T> = std::result::Result<T, &'static str>;
 pub struct Config {
     pub server_origin: String,
     pub shortcut: String,
+    #[serde(default)]
+    pub float_visible: bool,
+    #[serde(default)]
+    pub float_collapsed: bool,
+    #[serde(default)]
+    pub float_x: Option<i32>,
+    #[serde(default)]
+    pub float_y: Option<i32>,
 }
 
 impl Config {
@@ -34,6 +42,10 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
                 server_origin: DEFAULT.into(),
                 shortcut: "Alt+Space".into(),
+                float_visible: false,
+                float_collapsed: false,
+                float_x: None,
+                float_y: None,
             }),
             Err(e) => Err(e),
         }

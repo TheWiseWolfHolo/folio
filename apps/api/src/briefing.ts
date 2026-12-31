@@ -10,7 +10,7 @@ export async function briefingMessage(engine: FolioEngine, kind: BriefingKind, t
   if (!test && !items.length) return null;
   const visible = items.filter(row => row.title !== null);
   const hidden = items.length - visible.length;
-  const lines = [(test ? '[测试] ' : '') + (morning ? '今日开盘' : '晚间收口') + ' · ' + date];
+  const lines = [(test ? '[测试] ' : '') + (morning ? '今日开盘' : '晚间简报') + ' · ' + date];
   const sections = morning ? ['逾期', '今日到期或提醒', '今日已排'] : ['今日剩余', '明日预告'];
   const groups = morning ? ['overdue', 'due', 'planned'] : ['remaining', 'tomorrow'];
   for (const [index, group] of groups.entries()) {

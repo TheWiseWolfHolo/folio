@@ -193,6 +193,10 @@ export function patchFolioItem(
     nextItem.remindAt = patch.remindAt;
     if (patch.remindAt !== null) nextItem.remindOrigin = 'human';
   }
+  if (patch.remindTier === 'passive' || patch.remindTier === 'standard' || patch.remindTier === 'alarm') {
+    nextItem.remindTier = patch.remindTier;
+    nextItem.remindOrigin = 'human';
+  }
   if (patch.recurrenceRule === null || typeof patch.recurrenceRule === 'string') {
     nextItem.recurrenceRule = patch.recurrenceRule;
   }

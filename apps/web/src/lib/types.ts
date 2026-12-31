@@ -9,7 +9,9 @@ export type EnergyLevel = 'low' | 'medium' | 'high';
 export type Visibility = 'standard' | 'private';
 export type CaptureKind = 'text' | 'voice' | 'link' | 'image' | 'file' | 'clip';
 export type TriageState = 'raw' | 'proposed' | 'triaged' | 'parked';
-export type WriteMode = 'direct_safe' | 'propose_only' | 'read_only';
+export type WriteMode = 'direct_full' | 'direct_safe' | 'propose_only' | 'read_only';
+export type RemindTier = 'passive' | 'standard' | 'alarm';
+export type BriefingChannel = 'telegram' | 'ios' | 'both' | 'off';
 
 export type ListKind = 'system' | 'area' | 'project' | 'collection';
 export type ListTone = 'ink' | 'vermilion' | 'sage' | 'amber' | 'cobalt' | 'plum';
@@ -151,6 +153,7 @@ export interface FolioItem {
   schedule: ItemSchedule | null;
   billing?: ItemBilling;
   remindAt: string | null;
+  remindTier?: RemindTier;
   remindOrigin?: 'human' | 'agent';
   recurrenceRule?: string | null;
   recurrenceSeriesId?: string | null;
@@ -254,6 +257,11 @@ export interface WorkspaceSettings {
   focusMode: FocusMode;
   staleDaysThreshold: number;
   timezone?: string;
+  dayStartTime?: string;
+  eveningTime?: string;
+  morningBriefingEnabled?: boolean;
+  eveningBriefingEnabled?: boolean;
+  briefingChannel?: BriefingChannel;
   encryptionEnabled: boolean;
   r2ArchiveConfigured: boolean;
 }
@@ -298,7 +306,9 @@ export interface UpcomingReminderItem {
   title: string;
   visibility: Visibility;
   remindAt: string;
+  remindTier?: RemindTier;
   remindOrigin: 'human' | 'agent';
+  firstStep?: string | null;
   recurrenceRule: string | null;
   listSlug: string;
   etag: string;
@@ -314,12 +324,30 @@ export interface PushDeliveryRow {
   lastError: string | null;
 }
 
+export interface BriefingDeliveryRow {
+  workspaceDate: string;
+  kind: 'morning' | 'evening';
+  channel: string;
+  state: string;
+  attempts: number;
+  updatedAt: string;
+  lastError: string | null;
+}
+
 export interface PushStatusResponse {
   ok: boolean;
   telegramConfigured: boolean;
   telegramChatBound: boolean;
   webhookConfigured: boolean;
+  rhythm?: {
+    dayStartTime: string;
+    eveningTime: string;
+    morningBriefingEnabled: boolean;
+    eveningBriefingEnabled: boolean;
+    briefingChannel: BriefingChannel;
+  };
   recentDeliveries: PushDeliveryRow[];
+  recentBriefings?: BriefingDeliveryRow[];
 }
 
 export interface AgendaEntry {

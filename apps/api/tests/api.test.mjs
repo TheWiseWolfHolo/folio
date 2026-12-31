@@ -1581,7 +1581,7 @@ test('v2.1 delayed evening briefing retries across midnight under the original s
   await Promise.all([deliverDue(engine, bot), deliverDue(engine, bot)]);
   await deliverDue(engine, bot);
   assert.equal(calls.length, 1);
-  assert.match(calls[0].body.text, /晚间收口 · 2031-01-02[\s\S]*late plan[\s\S]*明日预告[\s\S]*preview only/);
+  assert.match(calls[0].body.text, /晚间简报 · 2031-01-02[\s\S]*late plan[\s\S]*明日预告[\s\S]*preview only/);
   const action = calls[0].body.reply_markup.inline_keyboard[0][0].callback_data;
   assert.equal(action, 'brf:carry:' + briefingDay);
   assert.deepEqual(await db.all('SELECT workspace_date,kind,state,attempts FROM briefing_deliveries'),
@@ -1650,7 +1650,7 @@ test('v2.1 concurrent daily briefings mask secrets, preview tomorrow and bind ca
   await fire(evening);
   assert.equal(calls.length, 2);
   const message = calls[1].body;
-  assert.match(message.text, /晚间收口.*今日剩余.*明日预告.*preview/s);
+  assert.match(message.text, /晚间简报.*今日剩余.*明日预告.*preview/s);
   for (const { body } of calls) {
     assert.match(body.text, /另有 2 项私密事项，打开 Folio 查看/);
     assert.doesNotMatch(JSON.stringify(body), /secret|focus|done task/);
@@ -1682,7 +1682,7 @@ test('v2.1 empty evening test bypasses skip and official slot, failed sends back
   t.mock.timers.enable({ apis: ['Date'], now: morning });
   const { db, bot, engine, calls, request, fetchMock } = await reminderFixture(t);
   assert.equal((await request('push/briefing/test', { kind: 'evening' })).status, 200);
-  assert.match(calls.at(-1).body.text, /^\[测试\] 晚间收口/);
+  assert.match(calls.at(-1).body.text, /^\[测试\] 晚间简报/);
   await deliverDue(engine, bot, evening);
   assert.equal(calls.length, 1);
   assert.equal((await db.get("SELECT state FROM briefing_deliveries WHERE kind='evening'")).state, 'skipped');

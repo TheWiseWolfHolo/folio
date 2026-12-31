@@ -888,7 +888,7 @@ export function App() {
   const handleSnoozeReminder = useCallback(
     async (
       itemId: string,
-      body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
+      body: { preset: '15m' | '1h' | 'tonight' | 'next_start' | 'tomorrow_9am' } | { remindAt: string }
     ): Promise<FolioItem | null> => {
       const prevItem = itemsById.get(itemId) ?? null;
       mutationEpochRef.current += 1;
@@ -2805,6 +2805,25 @@ export function App() {
                   handleApiError(err);
                 }
               }}
+              onUpdateRhythm={async (patch) => {
+                const prevPatch: Partial<typeof snapshot.settings> = {};
+                for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
+                  (prevPatch as Record<string, unknown>)[key] = snapshot.settings[key];
+                }
+                setSnapshot((prev) => (prev ? { ...prev, settings: { ...prev.settings, ...patch } } : prev));
+                try {
+                  const res = await api.updateSettings(patch);
+                  setSnapshot((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+                  pushReceipt('作息与简报设置已更新');
+                  scheduleBackgroundSync(240);
+                  void refreshReminderMeta();
+                } catch (err) {
+                  setSnapshot((prev) =>
+                    prev ? { ...prev, settings: { ...prev.settings, ...prevPatch } } : prev
+                  );
+                  handleApiError(err);
+                }
+              }}
               onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
               onError={handleApiError}
               notificationsEnabled={notificationsEnabled}
@@ -2913,6 +2932,8 @@ export function App() {
           )}
           reminderDelivery={reminderDeliveryMap.get(selectedItem.id) ?? null}
           pushStatus={pushStatus}
+          dayStartTime={snapshot?.settings.dayStartTime ?? '11:00'}
+          eveningTime={snapshot?.settings.eveningTime ?? '21:00'}
           flushRef={sideFolioFlushRef}
           onAttachmentsChanged={async () => {
             void refreshSnapshot({ force: true });

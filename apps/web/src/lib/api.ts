@@ -10,6 +10,7 @@ import type {
   RenewChoice,
   WorkspaceSettings,
   WorkspaceSnapshot,
+  WriteMode,
 } from './types';
 
 export class ApiError extends Error {
@@ -351,7 +352,7 @@ export const api = {
     name: string;
     kind: 'cap' | 'ro' | 'agt' | 'pat';
     scopes: string[];
-    writeMode: 'direct_safe' | 'propose_only' | 'read_only';
+    writeMode: WriteMode;
     allowedLists: string[];
     dailyWriteLimit: number;
     minuteWriteLimit: number;
@@ -367,7 +368,7 @@ export const api = {
     patch: {
       name?: string;
       scopes?: string[];
-      writeMode?: 'direct_safe' | 'propose_only' | 'read_only';
+      writeMode?: WriteMode;
       dailyWriteLimit?: number;
       minuteWriteLimit?: number;
       ttlDays?: number | null;
@@ -383,7 +384,19 @@ export const api = {
 
   updateSettings: (
     patch: Partial<
-      Pick<WorkspaceSettings, 'agentWritesEnabled' | 'todayCapacityLimit' | 'focusMode' | 'staleDaysThreshold' | 'timezone'>
+      Pick<
+        WorkspaceSettings,
+        | 'agentWritesEnabled'
+        | 'todayCapacityLimit'
+        | 'focusMode'
+        | 'staleDaysThreshold'
+        | 'timezone'
+        | 'dayStartTime'
+        | 'eveningTime'
+        | 'morningBriefingEnabled'
+        | 'eveningBriefingEnabled'
+        | 'briefingChannel'
+      >
     >
   ) =>
     apiFetch<{ ok: boolean; settings: WorkspaceSettings }>('/api/v1/settings', {
@@ -458,14 +471,14 @@ export const api = {
 
   snoozeReminder: (
     itemId: string,
-    body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
+    body: { preset: '15m' | '1h' | 'tonight' | 'next_start' | 'tomorrow_9am' } | { remindAt: string }
   ) =>
     apiFetch<{ ok: boolean; item: FolioItem }>(`/api/v1/reminders/${encodeURIComponent(itemId)}/snooze`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
 
-  resolveCarryover: (action: 'keep_today' | 'defer_soon' | 'defer_someday', itemIds?: string[]) =>
+  resolveCarryover: (action: 'keep_today' | 'defer_soon' | 'defer_someday' | 'tomorrow', itemIds?: string[]) =>
     apiFetch<{ ok: boolean; count: number; items: FolioItem[] }>('/api/v1/items/carryover', {
       method: 'POST',
       body: JSON.stringify({ action, ...(itemIds ? { itemIds } : {}) }),
@@ -474,4 +487,10 @@ export const api = {
   getPushStatus: () => apiFetch<import('./types').PushStatusResponse>('/api/v1/push/status'),
 
   testPush: () => apiFetch<{ ok: boolean }>('/api/v1/push/test', { method: 'POST' }),
+
+  testBriefing: (kind: 'morning' | 'evening') =>
+    apiFetch<{ ok: boolean }>('/api/v1/push/briefing/test', {
+      method: 'POST',
+      body: JSON.stringify({ kind }),
+    }),
 };

@@ -80,6 +80,7 @@ export function useReminderNotifications(opts: {
       for (const it of itemsRef.current) {
         if (CLOSED.has(it.status)) continue;
         if (!it.remindAt) continue;
+        if (it.remindTier === 'passive') continue;
         const ts = Date.parse(it.remindAt);
         if (!Number.isFinite(ts)) continue;
         const diff = ts - now;
@@ -90,9 +91,15 @@ export function useReminderNotifications(opts: {
           seen[key] = now;
           changed = true;
 
-          const safeTitle = it.visibility === 'private' ? '有一项私密提醒到了时间' : it.title;
-          onToast('提醒到了', safeTitle);
-          fireDesktopNotification('Folio · 提醒到了', safeTitle);
+          const isAlarm = it.remindTier === 'alarm';
+          const safeTitle =
+            it.visibility === 'private'
+              ? isAlarm
+                ? '有一项私密强提醒到了时间'
+                : '有一项私密提醒到了时间'
+              : it.title;
+          onToast(isAlarm ? '闹钟提醒' : '提醒到了', safeTitle);
+          fireDesktopNotification(isAlarm ? 'Folio · 闹钟提醒' : 'Folio · 提醒到了', safeTitle);
         }
       }
       if (changed) writeNotifiedMap(seen);

@@ -25,6 +25,7 @@ import type {
   PushStatusResponse,
   RawCapture,
   ReminderDeliverySummary,
+  RemindTier,
 } from '../lib/types';
 
 interface SideFolioProps {
@@ -34,6 +35,8 @@ interface SideFolioProps {
   attachments?: AttachmentRecord[];
   reminderDelivery?: ReminderDeliverySummary | null;
   pushStatus?: PushStatusResponse | null;
+  dayStartTime?: string;
+  eveningTime?: string;
   flushRef?: React.MutableRefObject<(() => Promise<boolean>) | null>;
   onClose: () => void;
   /** Offered a click that landed outside the panel. Returns true when it switched to another item. */
@@ -41,7 +44,7 @@ interface SideFolioProps {
   onUpdate: (itemId: string, patch: Record<string, unknown>, etag: string) => Promise<FolioItem | null>;
   onSnoozeReminder?: (
     itemId: string,
-    body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
+    body: { preset: '15m' | '1h' | 'tonight' | 'next_start' | 'tomorrow_9am' } | { remindAt: string }
   ) => Promise<FolioItem | null>;
   /** Opens the next-date sheet. Unsaved edits are flushed by the parent first. */
   onRenew: () => void;
@@ -77,6 +80,8 @@ export function SideFolio({
   attachments = [],
   reminderDelivery = null,
   pushStatus = null,
+  dayStartTime = '11:00',
+  eveningTime = '21:00',
   flushRef,
   onClose,
   onOutsideClick,
@@ -364,7 +369,7 @@ export function SideFolio({
     setRemindPickerOpen(true);
   }
 
-  async function applyRemindPreset(preset: '1h' | 'tonight' | 'tomorrow_9am') {
+  async function applyRemindPreset(preset: '15m' | '1h' | 'tonight' | 'next_start' | 'tomorrow_9am') {
     if (!onSnoozeReminder) return;
     setRemindBusy(true);
     try {
@@ -469,22 +474,35 @@ export function SideFolio({
   const deadline = deadlineDay(item.hardDeadlineAt, zone);
   const remindPast = !isClosed && isPastInstant(item.remindAt);
   const remindLabel = formatRemindBadge(item.remindAt, zone, today);
+  const remindTier: RemindTier = item.remindTier ?? 'standard';
   const remindAssurance = (() => {
     if (!item.remindAt || isClosed) return null;
+    if (remindTier === 'passive') {
+      if (remindPast) return { text: '已到点', tone: 'muted' as const };
+      return {
+        text: reminderDelivery?.iosScheduled ? '静默 · 已排进手机通知中心' : '静默 · 仅在 iPhone 通知中心留记录',
+        tone: 'muted' as const,
+      };
+    }
+    const prefix = remindTier === 'alarm' ? '闹钟 · ' : '';
     if (reminderDelivery?.telegramState === 'failed') {
-      return { text: `${remindPast ? '已到点，' : ''}Telegram 发送失败`, tone: 'danger' as const };
+      return { text: `${prefix}${remindPast ? '已到点，' : ''}Telegram 发送失败`, tone: 'danger' as const };
     }
     if (reminderDelivery?.telegramState === 'sent') {
-      return { text: `${remindPast ? '已到点，' : ''}已通过 Telegram 提醒`, tone: 'sage' as const };
+      return { text: `${prefix}${remindPast ? '已到点，' : ''}已通过 Telegram 提醒`, tone: 'sage' as const };
     }
-    if (remindPast) return { text: '已到点', tone: 'due' as const };
+    if (remindPast) return { text: `${prefix}已到点`, tone: 'due' as const };
     if (reminderDelivery?.iosScheduled) {
-      return { text: '手机已排好', tone: 'sage' as const };
+      const hasTg = Boolean(pushStatus?.telegramConfigured && pushStatus?.telegramChatBound);
+      return {
+        text: remindTier === 'alarm' && hasTg ? 'iPhone 闹钟已排好 · 15 分钟未处理再补推' : '手机已排好',
+        tone: 'sage' as const,
+      };
     }
     if (pushStatus?.telegramConfigured && pushStatus?.telegramChatBound) {
-      return { text: 'Telegram 到点提醒', tone: 'signal' as const };
+      return { text: `${prefix}Telegram 到点提醒`, tone: 'signal' as const };
     }
-    return { text: '仅网页打开时提醒', tone: 'muted' as const };
+    return { text: `${prefix}仅网页打开时提醒`, tone: 'muted' as const };
   })();
   const recurrenceLabel = formatRecurrenceRule(item.recurrenceRule);
 
@@ -767,9 +785,54 @@ export function SideFolio({
               </div>
             </div>
 
+            {(item.remindAt || remindPickerOpen) && !isClosed && (
+              <div className="prop-row">
+                <span className="prop-key">级别</span>
+                <div className="prop-tier-cell">
+                  <div className="prop-pills" role="group" aria-label="提醒级别">
+                    {(
+                      [
+                        ['passive', '静默'],
+                        ['standard', '提醒'],
+                        ['alarm', '闹钟'],
+                      ] as const
+                    ).map(([tier, label]) => (
+                      <button
+                        key={tier}
+                        type="button"
+                        className="prop-pill"
+                        data-tier={tier}
+                        aria-pressed={remindTier === tier}
+                        onClick={() => {
+                          if (remindTier !== tier) void enqueuePatch({ remindTier: tier });
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="prop-tier-note">
+                    {remindTier === 'passive'
+                      ? '仅在 iPhone 通知中心留记录，不响铃、不发 Telegram'
+                      : remindTier === 'alarm'
+                        ? 'iPhone 到点强提醒；已绑 Telegram 时未处理会补推两次'
+                        : '到点发普通通知；已绑 Telegram 时手机未接管立即发，已接管 15 分钟未处理再补推'}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {remindPickerOpen && (
               <div className="prop-popover-panel" role="region" aria-label="快捷设定提醒">
                 <div className="prop-quick-chips">
+                  <button
+                    type="button"
+                    className="prop-pill"
+                    disabled={remindBusy}
+                    onClick={() => void applyRemindPreset('15m')}
+                  >
+                    15 分钟后
+                  </button>
                   <button
                     type="button"
                     className="prop-pill"
@@ -784,15 +847,15 @@ export function SideFolio({
                     disabled={remindBusy}
                     onClick={() => void applyRemindPreset('tonight')}
                   >
-                    今晚 20:00
+                    今晚 {eveningTime}
                   </button>
                   <button
                     type="button"
                     className="prop-pill"
                     disabled={remindBusy}
-                    onClick={() => void applyRemindPreset('tomorrow_9am')}
+                    onClick={() => void applyRemindPreset('next_start')}
                   >
-                    明早 9:00
+                    下次开盘 {dayStartTime}
                   </button>
                 </div>
                 <form className="prop-custom-remind" onSubmit={(e) => void applyCustomRemind(e)}>
