@@ -14,36 +14,54 @@ struct FocusActivityWidget: Widget {
             let isOver = self.isOver(context)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Label("专注", systemImage: "timer").font(.caption).foregroundStyle(.secondary)
+                    Label(context.state.isPinnedOnly ? "当前" : "专注", systemImage: context.state.isPinnedOnly ? "pin.fill" : "timer").font(.caption).foregroundStyle(.secondary)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Countdown(clock: context.state.clock, isOver: isOver)
-                        .font(.title3.weight(.medium).monospacedDigit())
-                        .multilineTextAlignment(.trailing)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .frame(maxWidth: 80, alignment: .trailing)
+                    if context.state.isPinnedOnly {
+                        Text(context.state.targetClock ?? "").monospacedDigit().privacySensitive()
+                    } else {
+                        Countdown(clock: context.state.clock, isOver: isOver)
+                            .font(.title3.weight(.medium).monospacedDigit())
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .frame(maxWidth: 80, alignment: .trailing)
+                    }
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    Text(context.state.title).font(.headline).lineLimit(1)
+                    Text(context.state.title).font(.headline).lineLimit(1).privacySensitive()
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack(spacing: 10) {
-                        FocusProgress(clock: context.state.clock, isOver: isOver)
-                        FocusButtons(clock: context.state.clock)
+                    if context.state.isPinnedOnly {
+                        VStack(spacing: 8) {
+                            if let step = context.state.firstStep, !step.isEmpty {
+                                Text("先 " + step).font(.subheadline).lineLimit(1).privacySensitive()
+                            }
+                            PinnedButtons()
+                        }
+                    } else {
+                        HStack(spacing: 10) {
+                            FocusProgress(clock: context.state.clock, isOver: isOver)
+                            FocusButtons(clock: context.state.clock)
+                        }
                     }
                 }
             } compactLeading: {
-                Image(systemName: context.state.clock.isRunning ? "timer" : "pause.fill").foregroundStyle(Palette.signal)
+                Image(systemName: context.state.isPinnedOnly ? "pin.fill" : (context.state.clock.isRunning ? "timer" : "pause.fill")).foregroundStyle(Palette.signal)
             } compactTrailing: {
-                Countdown(clock: context.state.clock, isOver: isOver)
-                    .font(.caption.monospacedDigit())
-                    .multilineTextAlignment(.trailing)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .frame(maxWidth: 46, alignment: .trailing)
+                if context.state.isPinnedOnly {
+                    Text(context.state.targetClock ?? String(context.state.title.prefix(4)))
+                        .font(.caption).lineLimit(1).privacySensitive()
+                } else {
+                    Countdown(clock: context.state.clock, isOver: isOver)
+                        .font(.caption.monospacedDigit())
+                        .multilineTextAlignment(.trailing)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: 46, alignment: .trailing)
+                }
             } minimal: {
-                Image(systemName: isOver ? "checkmark" : "timer").foregroundStyle(Palette.signal)
+                Image(systemName: context.state.isPinnedOnly ? "pin.fill" : (isOver ? "checkmark" : "timer")).foregroundStyle(Palette.signal)
             }
             .keylineTint(Palette.signal)
             .widgetURL(URL(string: "folio://focus"))
@@ -71,18 +89,38 @@ private struct LockScreenFocus: View {
                 }
                 .privacySensitive()
                 Spacer(minLength: 12)
-                Countdown(clock: state.clock, isOver: isOver)
-                    .font(.system(.title, design: .serif).monospacedDigit())
-                    .foregroundStyle(Palette.ink)
-                    .multilineTextAlignment(.trailing)
-                    .frame(maxWidth: 110, alignment: .trailing)
+                if state.isPinnedOnly {
+                    Text(state.targetClock ?? "").monospacedDigit().foregroundStyle(Palette.ink2).privacySensitive()
+                } else {
+                    Countdown(clock: state.clock, isOver: isOver)
+                        .font(.system(.title, design: .serif).monospacedDigit())
+                        .foregroundStyle(Palette.ink)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: 110, alignment: .trailing)
+                }
             }
-            HStack(spacing: 10) {
-                FocusProgress(clock: state.clock, isOver: isOver)
-                FocusButtons(clock: state.clock)
+            if state.isPinnedOnly {
+                PinnedButtons()
+            } else {
+                HStack(spacing: 10) {
+                    FocusProgress(clock: state.clock, isOver: isOver)
+                    FocusButtons(clock: state.clock)
+                }
             }
         }
         .padding(16)
+    }
+}
+
+private struct PinnedButtons: View {
+    var body: some View {
+        HStack {
+            Button(intent: CompleteFocusIntent()) { Text("完成") }.tint(Palette.signal)
+            Button(intent: CyclePinnedTaskIntent()) { Text("下一条") }
+            Button(intent: EndFocusActivityIntent()) { Text("收起") }
+        }
+        .buttonStyle(.bordered)
+        .font(.subheadline)
     }
 }
 

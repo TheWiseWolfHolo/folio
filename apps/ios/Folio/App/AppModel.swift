@@ -658,7 +658,12 @@ final class AppModel {
 
     /// 正在专注的条目可能在别处转成了私密，或者已经不在工作区里。
     private func verifyFocus() {
-        FocusController.shared.verify(against: item(FocusController.shared.session?.itemId))
+        guard let id = FocusController.shared.session?.itemId else { return }
+        let current = item(id)
+        if current?.status.isClosed == true && FocusController.shared.session?.isPinnedOnly == true {
+            return FocusController.shared.end()
+        }
+        FocusController.shared.verify(against: sealedIDs.contains(id) ? nil : current)
     }
 
     private func persist(_ fresh: CachedWorkspace, clearingPersistedUnverified verifiedIds: [String: Int] = [:],
@@ -820,6 +825,8 @@ final class AppModel {
     /// 条目要转成私密时，排着队的附件一起转，已经缓存的公开附件也清掉。
     func makeAttachmentsPrivate(of itemId: String) async {
         sealingItemIds.insert(itemId)
+        if FocusController.shared.session?.itemId == itemId { verifyFocus() }
+        if let workspace = credential?.workspace { reminders.withdraw(itemId, workspace: workspace) }
         maskQueuedAttachmentsInMemory()
         trimVault(excluding: itemId)
         await Task.detached(priority: .userInitiated) { AttachmentOutbox.shared.makePrivate(itemId: itemId) }.value
@@ -896,7 +903,7 @@ final class AppModel {
     func syncReminders(force: Bool = false) async {
         guard let api, let workspace = credential?.workspace, let snapshot else { return }
         await reminders.sync(.init(api: api, workspace: workspace, rev: snapshot.rev, items: items.map(\.withoutBilling), lists: lists,
-                                   zone: zone, unverified: unverifiedReminderIds), force: force)
+                                   settings: snapshot.settings, sealed: sealedIDs, unverified: unverifiedReminderIds), force: force)
     }
 
     func snooze(_ item: FolioItem, _ preset: ReminderPreset) async {
@@ -908,7 +915,7 @@ final class AppModel {
             clearMemoryUnverified(saved.id)
             replace(saved)
             Haptics.success()
-            let moment = WireDate.parse(saved.remindAt).map { ReminderAssurance.moment($0) } ?? preset.label
+            let moment = WireDate.parse(saved.remindAt).map { ReminderAssurance.moment($0) } ?? preset.label(settings: settings)
             say("\(moment) 再提醒", .done)
             if reminders.permission == .notAsked { _ = await reminders.requestPermission() }
         case .failure(let error):
@@ -921,7 +928,7 @@ final class AppModel {
         }
     }
 
-    /// 通知上的点击。先写进磁盘再发，没送到就如实告诉本人，联网后自动补。
+    /// 通知上的点击先写进磁盘再发，联网后补交。
     func handle(_ tap: ReminderTap) async {
         // 从锁屏唤起时可能还没读过凭证。
         if credential == nil { credential = KeychainVault.load() }
@@ -1130,7 +1137,7 @@ final class AppModel {
             let withdrew = ReminderPlan.mustWithdraw(from: original, to: next)
             replace(original)
             if withdrew {
-                if ReminderPlan.mayRestore(patch: patch, after: error) {
+                if ReminderPlan.mayRestore(patch: patch, after: error, lists: lists) {
                     restoreReminder(original.id)
                 } else {
                     markReminderUnverified(original.id)
@@ -1144,11 +1151,14 @@ final class AppModel {
     /// 详情页保存。冲突交给调用方处理，不在这里吞掉。
     func save(_ id: String, patch: ItemPatch, etag: String) async throws -> ItemEditReply {
         guard let api, let workspace = credential?.workspace else { throw FolioAPIError.notPaired }
-        // 要转私密、关闭或改提醒，旧通知先撤，不等服务器回应。
-        let withdrew = patch[.visibility] == .string(Visibility.restricted.rawValue)
-            || patch[.listSlug] == .string("private")
-            || patch[.status] != nil || patch[.remindAt] != nil
-        if withdrew { reminders.withdraw(id, workspace: workspace) }
+        // 要转私密、移入隐藏清单、关闭或改提醒，旧通知先撤，不等服务器回应。
+        let movingToHiddenList: Bool = {
+            guard case .string(let slug)? = patch[.listSlug] else { return false }
+            return slug == "private" || lists.contains { $0.slug == slug && $0.aiHidden }
+        }()
+        let turningPrivate = patch[.visibility] == .string(Visibility.restricted.rawValue) || movingToHiddenList
+        let withdrew = turningPrivate || patch[.status] != nil || patch[.remindAt] != nil || patch[.remindTier] != nil
+        if withdrew { reminders.withdraw(id, workspace: workspace, clearingBriefings: turningPrivate) }
         guard let result = await change({ try await api.editItem(id, patch: patch, etag: etag) }) else { throw CancellationError() }
         do {
             let reply = try result.get()
@@ -1160,7 +1170,7 @@ final class AppModel {
             return ItemEditReply(item: withholdBilling(reply.item), nextOccurrenceItemId: reply.nextOccurrenceItemId)
         } catch {
             if withdrew {
-                if ReminderPlan.mayRestore(patch: patch, after: error) {
+                if ReminderPlan.mayRestore(patch: patch, after: error, lists: lists) {
                     restoreReminder(id)
                 } else {
                     markReminderUnverified(id)
@@ -1477,7 +1487,7 @@ final class AppModel {
     /// 条目换成新内容时，跟它绑在一起的旧通知当场处理，不等下一次同步。
     private func noticeChange(from old: FolioItem, to new: FolioItem) {
         guard let workspace = credential?.workspace, ReminderPlan.mustWithdraw(from: old, to: new) else { return }
-        if old.isPrivate == new.isPrivate, !new.status.isClosed, let remindAt = new.remindAt, reminders.isScheduled(new.id, at: remindAt) {
+        if old.isPrivate == new.isPrivate, old.remindTier == new.remindTier, !new.status.isClosed, let remindAt = new.remindAt, reminders.isScheduled(new.id, at: remindAt) {
             // 在通知上推迟的，新时间已经排好了，只收走挂着的旧通知。
             return ReminderCenter.removeDelivered([ReminderPlan.identifier(for: new.id, workspace: workspace)])
         }
@@ -1486,7 +1496,7 @@ final class AppModel {
 
     /// 提前撤了通知、改动却没成功时，照条目现在的样子排回去，断网也不漏掉。
     private func restoreReminder(_ itemId: String) {
-        guard reminders.permission == .allowed, let workspace = credential?.workspace, let item = item(itemId),
+        guard reminders.permission == .allowed || reminders.alarms.permission == .allowed, let workspace = credential?.workspace, let item = item(itemId),
               let entry = ReminderPlan.entry(for: item, workspace: workspace, lists: lists,
                                              snoozes: ReminderActionOutbox.shared.pending(for: workspace)) else { return }
         Task { await reminders.place(entry, zone: zone.identifier) }
@@ -1563,6 +1573,18 @@ final class AppModel {
         await updateSettings(["agentWritesEnabled": .bool(enabled)]) { $0.agentWritesEnabled = enabled }
     }
 
+    func updateRhythm(_ patch: [String: JSONValue]) async {
+        guard let api, let workspace = credential?.workspace else { return }
+        guard let result = await change({ try await api.updateSettings(patch) }) else { return }
+        switch result {
+        case .success(let saved):
+            snapshot?.settings = saved
+            reminders.withdrawBriefings(workspace: workspace)
+            await syncReminders(force: true)
+        case .failure(let error): fail(error)
+        }
+    }
+
     private func updateSettings(_ patch: [String: JSONValue], local: (inout WorkspaceSettings) -> Void) async {
         guard let api, let original = snapshot?.settings else { return }
         var next = original
@@ -1579,6 +1601,51 @@ final class AppModel {
 
     // MARK: 专注
 
+    private var sealedIDs: Set<String> {
+        (snapshot?.sealedItemIDs(extra: items) ?? Set(items.filter(\.isPrivate).map(\.id))).union(sealingItemIds)
+    }
+
+    func isPinned(_ item: FolioItem) -> Bool {
+        guard let current = FocusController.shared.session else { return false }
+        return current.isPinnedOnly && current.workspace == credential?.workspace && current.itemId == item.id
+    }
+
+    func togglePin(_ item: FolioItem) {
+        if isPinned(item) { return FocusController.shared.end() }
+        if let active = FocusController.shared.session, !active.isPinnedOnly {
+            say("正在专注计时中，先结束专注再钉选", .problem)
+            return
+        }
+        guard let workspace = credential?.workspace else { return }
+        var safe = self.item(item.id) ?? item
+        if sealedIDs.contains(item.id) { safe.visibility = .restricted }
+        FocusController.shared.pin(safe, workspace: workspace, zone: zone)
+        isFocusPresented = false
+    }
+
+    func pinToday(cycling: Bool) async {
+        if credential == nil { credential = KeychainVault.load() }
+        guard let credential else { return }
+        let focus = FocusController.shared
+        let previous = focus.session
+        if let previous, !previous.isPinnedOnly {
+            if !cycling { say("正在专注计时中，先结束专注再钉选", .problem) }
+            return
+        }
+        if cycling && (previous?.workspace != credential.workspace || previous?.isPinnedOnly != true) { return }
+        if snapshot == nil { await restoreCache(for: credential) }
+        if snapshot == nil || !cycling || !isActive { await refresh() }
+        guard self.credential == credential, focus.session?.id == previous?.id, focus.session?.itemId == previous?.itemId else { return }
+        let current = cycling ? previous?.itemId : nil
+        guard let next = FocusController.Session.nextPublic(after: current, items: items, sealed: sealedIDs,
+                                                             due: dueToday) else {
+            if cycling { focus.end() } else { say("今日没有可钉的公开事项", .problem) }
+            return
+        }
+        isFocusPresented = false
+        focus.pin(next, workspace: credential.workspace, zone: zone)
+    }
+
     func startFocus(_ item: FolioItem?, minutes: Int? = nil) {
         guard credential != nil else { return }
         if hasUnsavedSheet { return promptUnsavedSheet() }
@@ -1593,14 +1660,16 @@ final class AppModel {
         guard credential != nil else { return }
         if hasUnsavedSheet { return promptUnsavedSheet() }
         guard let workspace = credential?.workspace else { return }
-        if FocusController.shared.session == nil {
+        if FocusController.shared.session == nil || FocusController.shared.session?.isPinnedOnly == true {
             FocusController.shared.begin(TodayPlan.essentials(TodayPlan.open(items)).first, minutes: minutes, workspace: workspace)
         }
         showFocus()
     }
 
     func completeFocusedItem() async {
-        let itemId = FocusController.shared.session?.itemId
+        if credential == nil { credential = KeychainVault.load() }
+        guard let credential, let session = FocusController.shared.session, session.workspace == credential.workspace else { return }
+        let itemId = session.itemId
         FocusController.shared.end()
         isFocusPresented = false
         guard let itemId else { return Haptics.success() }
@@ -1608,8 +1677,8 @@ final class AppModel {
             await setStatus(item, .done)
         } else {
             // 从锁屏唤起时工作区可能还没加载。
-            if let workspace = credential?.workspace { reminders.withdraw(itemId, workspace: workspace) }
-            do { try await HeadlessActions.setDone(true, itemId: itemId, using: HeadlessActions.api()) } catch { fail(error) }
+            reminders.withdraw(itemId, workspace: credential.workspace)
+            do { try await HeadlessActions.setDone(true, itemId: itemId, using: FolioAPI(credential)) } catch { fail(error) }
         }
     }
 
@@ -1627,6 +1696,9 @@ final class AppModel {
             present(.capture(CaptureSeed()))
         case .focus:
             guard credential != nil else { return }
+            if let session = FocusController.shared.session, session.isPinnedOnly, let id = session.itemId {
+                return open(.item(id))
+            }
             if FocusController.shared.session != nil {
                 if hasUnsavedSheet { return promptUnsavedSheet() }
                 return showFocus()

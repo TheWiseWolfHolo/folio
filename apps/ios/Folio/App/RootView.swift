@@ -109,7 +109,7 @@ private struct AccessoryBar: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
 
     var body: some View {
-        if let session = focus.session { focusBar(session) } else { captureBar }
+        if let session = focus.session, !session.isPinnedOnly { focusBar(session) } else { captureBar }
     }
 
     private var captureBar: some View {

@@ -76,10 +76,13 @@ struct ItemRow: View {
                 Button { model.present(.renew(item.id)) } label: { Label("已续费…", systemImage: "arrow.clockwise") }
             }
             if !isDone {
+                Button { model.togglePin(item) } label: {
+                    Label(model.isPinned(item) ? "取消钉岛" : "钉上灵动岛", systemImage: model.isPinned(item) ? "pin.slash" : "pin")
+                }
                 Button { model.startFocus(item) } label: { Label("开始专注", systemImage: "timer") }
                 Menu {
-                    ForEach(ReminderPreset.allCases, id: \.self) { preset in
-                        Button(preset.label) { Task { await model.snooze(item, preset) } }
+                    ForEach(ReminderPreset.choices, id: \.self) { preset in
+                        Button(preset.label(settings: model.settings)) { Task { await model.snooze(item, preset) } }
                     }
                 } label: { Label("提醒我", systemImage: "bell") }
                 Menu {

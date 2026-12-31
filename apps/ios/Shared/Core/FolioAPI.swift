@@ -241,94 +241,18 @@ private final class UploadWatcher: NSObject, URLSessionTaskDelegate, @unchecked 
     }
 }
 
-/// 限制响应体大小的流式读取，超限时立刻取消，不把超大响应整份装进内存。同样不跟跳转。
-private final class BoundedTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let maxBytes: Int
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<HTTPReply, Error>?
-    private var settled: Result<HTTPReply, Error>?
-    private var response: HTTPURLResponse?
-    private var data = Data()
-
-    init(maxBytes: Int) { self.maxBytes = maxBytes }
-
-    func run(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> HTTPReply {
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let task = session.dataTask(with: request)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPReply, Error>) in
-                let early = lock.withLock { () -> Result<HTTPReply, Error>? in
-                    if settled == nil { self.continuation = continuation }
-                    return settled
-                }
-                if let early { continuation.resume(with: early) } else { task.resume() }
-            }
-        } onCancel: {
-            task.cancel()
-        }
+/// 更新清单复用日常请求的连接，读取过程中仍限制声明长度和实际长度。
+private func boundedReply(_ request: URLRequest, session: URLSession, maxBytes: Int) async throws -> HTTPReply {
+    let (bytes, response) = try await session.bytes(for: request, delegate: RedirectRefuser.shared)
+    defer { bytes.task.cancel() }
+    guard let http = response as? HTTPURLResponse else { throw FolioAPIError.unexpectedResponse(status: 0) }
+    guard http.expectedContentLength <= Int64(maxBytes) else { throw FolioAPIError.responseTooLarge }
+    var data = Data()
+    for try await byte in bytes {
+        guard data.count < maxBytes else { throw FolioAPIError.responseTooLarge }
+        data.append(byte)
     }
-
-    private func settle(_ result: Result<HTTPReply, Error>) {
-        let waiting = lock.withLock { () -> CheckedContinuation<HTTPReply, Error>? in
-            guard settled == nil else { return nil }
-            settled = result
-            defer { continuation = nil }
-            return continuation
-        }
-        waiting?.resume(with: result)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse else {
-            settle(.failure(FolioAPIError.unexpectedResponse(status: 0)))
-            return completionHandler(.cancel)
-        }
-        if http.expectedContentLength > Int64(maxBytes) {
-            settle(.failure(FolioAPIError.responseTooLarge))
-            return completionHandler(.cancel)
-        }
-        lock.withLock { self.response = http }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        let overflow = lock.withLock { () -> Bool in
-            guard settled == nil else { return false }
-            if data.count + chunk.count > maxBytes {
-                data.removeAll(keepingCapacity: false)
-                return true
-            }
-            data.append(chunk)
-            return false
-        }
-        if overflow {
-            settle(.failure(FolioAPIError.responseTooLarge))
-            dataTask.cancel()
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
-            if (error as? URLError)?.code == .cancelled { return settle(.failure(CancellationError())) }
-            return settle(.failure(error))
-        }
-        let reply = lock.withLock { () -> HTTPReply? in
-            guard let http = response else { return nil }
-            return HTTPReply(data: data, status: http.statusCode, etag: http.value(forHTTPHeaderField: "ETag"))
-        }
-        if let reply {
-            settle(.success(reply))
-        } else {
-            settle(.failure(FolioAPIError.unexpectedResponse(status: 0)))
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest) async -> URLRequest? {
-        nil
-    }
+    return HTTPReply(data: data, status: http.statusCode, etag: http.value(forHTTPHeaderField: "ETag"))
 }
 
 /// 多久没动静算断、总共最多等多久。所有请求共用一个会话，所以时限跟着请求走。
@@ -447,7 +371,7 @@ struct FolioAPI: Sendable {
             return try await withThrowingTaskGroup(of: HTTPReply.self) { group in
                 group.addTask {
                     if let maxBytes, body == nil {
-                        return try await BoundedTransfer(maxBytes: maxBytes).run(prepared, configuration: session.configuration)
+                        return try await boundedReply(prepared, session: session, maxBytes: maxBytes)
                     }
                     let data: Data, response: URLResponse
                     if let body {
@@ -719,6 +643,11 @@ struct FolioAPI: Sendable {
     }
 
     func pushStatus() async throws -> PushStatusResponse { try await send("GET", "/push/status") }
+
+    func sendTestBriefing(kind: String) async throws {
+        struct Reply: Decodable { let ok: Bool }
+        let _: Reply = try await send("POST", "/push/briefing/test", body: .object(["kind": .string(kind)]))
+    }
 
     func sendTestPush() async throws {
         struct Reply: Decodable { let ok: Bool }

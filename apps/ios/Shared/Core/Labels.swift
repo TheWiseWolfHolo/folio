@@ -94,9 +94,39 @@ extension FocusMode {
     }
 }
 
+extension RemindTier {
+    var label: String {
+        switch self {
+        case .passive: "静默"
+        case .standard: "提醒"
+        case .alarm: "闹钟"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .passive: "不响铃，仅入通知中心"
+        case .standard: "到点弹窗提醒"
+        case .alarm: "静音或专注模式下也会响铃，贪睡后在灵动岛倒计时 10 分钟"
+        }
+    }
+}
+
+extension BriefingChannel {
+    var label: String {
+        switch self {
+        case .telegram: "Telegram"
+        case .ios: "iPhone"
+        case .both: "两端"
+        case .off: "关闭"
+        }
+    }
+}
+
 extension WriteMode {
     var label: String {
         switch self {
+        case .directFull: "全权直写"
         case .directSafe: "直接整理"
         case .proposeOnly: "需确认"
         case .readOnly: "只读"
@@ -148,7 +178,7 @@ enum Labels {
 
     private static let fields: [String: String] = [
         "title": "标题", "bodyMd": "备注", "aiSummary": "Agent 摘要", "firstStep": "第一步", "status": "状态",
-        "horizon": "时段", "listSlug": "清单", "hardDeadlineAt": "截止日期", "remindAt": "提醒", "snoozedUntil": "推迟到",
+        "horizon": "时段", "listSlug": "清单", "hardDeadlineAt": "截止日期", "remindAt": "提醒", "remindTier": "提醒方式", "snoozedUntil": "推迟到",
         "waitingOn": "等待", "energyLevel": "精力", "effortMin": "用时", "visibility": "可见性", "tags": "标签",
         "aiTags": "Agent 标签", "kind": "类型", "wontDoReason": "不做的原因", "triageState": "整理状态",
         "rolloverCount": "顺延次数", "isDone": "完成", "acceptanceState": "采纳", "recurrenceRule": "重复",
@@ -198,6 +228,7 @@ enum Labels {
             case "visibility": return raw == "private" ? "私密" : "常规"
             case "listSlug": return list(raw, in: lists)
             case "hardDeadlineAt": return String(raw.prefix(10))
+            case "remindTier": return RemindTier(rawValue: raw)?.label ?? raw
             case "remindAt", "archivedAt": return WireDate.parse(raw).map { moment($0) } ?? raw
             case "recurrenceRule": return RecurrenceRule(raw)?.label ?? raw
             case "icon": return ListIcon(rawValue: raw)?.label ?? raw

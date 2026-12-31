@@ -3,7 +3,7 @@ import Foundation
 /// 发给 `PATCH /api/v1/items/:id` 的字段，只含要改的。
 struct ItemPatch: Equatable, Sendable {
     enum Key: String, Sendable {
-        case title, bodyMd, firstStep, status, horizon, listSlug, hardDeadlineAt, remindAt, recurrenceRule
+        case title, bodyMd, firstStep, status, horizon, listSlug, hardDeadlineAt, remindAt, remindTier, recurrenceRule
         case energyLevel, effortMin, visibility, tags, wontDoReason, billing
     }
 
@@ -79,7 +79,7 @@ extension ItemEditing {
 /// 详情页的编辑稿。服务端内容变了以后做三方合并：没碰过的字段跟随服务端，碰过的字段保留输入。
 struct ItemDraft: Equatable, Sendable {
     enum Field: String, CaseIterable, Sendable {
-        case title, firstStep, bodyMd, horizon, listSlug, energyLevel, effortMin, hardDeadlineAt, remindAt, recurrenceRule, billing, tags, visibility
+        case title, firstStep, bodyMd, horizon, listSlug, energyLevel, effortMin, hardDeadlineAt, remindAt, remindTier, recurrenceRule, billing, tags, visibility
 
         var key: ItemPatch.Key {
             switch self {
@@ -92,6 +92,7 @@ struct ItemDraft: Equatable, Sendable {
             case .effortMin: .effortMin
             case .hardDeadlineAt: .hardDeadlineAt
             case .remindAt: .remindAt
+            case .remindTier: .remindTier
             case .recurrenceRule: .recurrenceRule
             case .billing: .billing
             case .tags: .tags
@@ -110,6 +111,7 @@ struct ItemDraft: Equatable, Sendable {
     var effortMin: Int?
     var hardDeadlineAt: String?
     var remindAt: String?
+    var remindTier: RemindTier
     var recurrenceRule: String?
     /// 正在填的账单，可能还没填完整。
     var billing: ItemBilling?
@@ -127,6 +129,7 @@ struct ItemDraft: Equatable, Sendable {
         effortMin = item.effortMin
         hardDeadlineAt = item.hardDeadlineAt
         remindAt = item.remindAt
+        remindTier = item.remindTier
         recurrenceRule = item.recurrenceRule
         billing = item.billing
         tags = item.tags
@@ -233,6 +236,7 @@ struct ItemDraft: Equatable, Sendable {
         case .effortMin: return JSONValue(effortMin)
         case .hardDeadlineAt: return JSONValue(hardDeadlineAt)
         case .remindAt: return JSONValue(remindAt)
+        case .remindTier: return .string(remindTier.rawValue)
         case .recurrenceRule: return JSONValue(recurrenceRule)
         case .billing: return billing?.json ?? .null
         case .tags: return .array(tags.map(JSONValue.string))
@@ -251,6 +255,7 @@ struct ItemDraft: Equatable, Sendable {
         case .effortMin: effortMin = other.effortMin
         case .hardDeadlineAt: hardDeadlineAt = other.hardDeadlineAt
         case .remindAt: remindAt = other.remindAt
+        case .remindTier: remindTier = other.remindTier
         case .recurrenceRule: recurrenceRule = other.recurrenceRule
         case .billing: billing = other.billing
         case .tags: tags = other.tags

@@ -78,7 +78,7 @@ struct TodayView: View {
                 if open.isEmpty {
                     empty
                 } else if open.count > 3 {
-                    Text("另外 \(open.count - 3) 件先收着，回到标准模式就能看到")
+                    Text("标准模式可查看其余 \(open.count - 3) 项")
                         .font(.footnote).foregroundStyle(Palette.muted)
                         .paperRow(top: 10, bottom: 10).listRowSeparator(.hidden)
                 }
@@ -378,9 +378,9 @@ private struct NudgeStrip: View {
         } else if !model.proposals.isEmpty {
             strip("Agent 提交了 \(model.proposals.count) 项修改，等你确认", "text.badge.checkmark") { model.tab = .agent }
         } else if model.mode == .standard, DayCapacity.isOver(planned: openCount, limit: limit) {
-            strip("今天排了 \(openCount) 件，先只看最要紧的三件", "scissors") { Task { await model.setMode(.floor) } }
+            strip("今日已排 \(openCount) 项，点此只显示三项", "scissors") { Task { await model.setMode(.floor) } }
         } else if !model.rawCaptures.isEmpty {
-            strip("收件箱有 \(model.rawCaptures.count) 条等着整理", "tray") { model.tab = .inbox }
+            strip("收件箱有 \(model.rawCaptures.count) 条待整理", "tray") { model.tab = .inbox }
         }
     }
 
@@ -424,6 +424,11 @@ private struct OneThing: View {
             }
             GlassEffectContainer(spacing: 10) {
                 FlowLayout(spacing: 10) {
+                    Button { model.togglePin(item) } label: {
+                        Label(model.isPinned(item) ? "取消钉岛" : "钉上灵动岛", systemImage: model.isPinned(item) ? "pin.slash" : "pin")
+                            .frame(minHeight: 32)
+                    }
+                    .buttonStyle(.glass)
                     Button { model.startFocus(item) } label: {
                         Label("专注 \(FocusClock.clamp(item.effortMin ?? 25)) 分", systemImage: "timer").frame(minHeight: 32)
                     }

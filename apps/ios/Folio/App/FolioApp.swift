@@ -53,7 +53,7 @@ private final class FolioAppDelegate: NSObject, UIApplicationDelegate {
     /// 必须在启动完成前接上，不然点通知按钮唤起 App 时会漏掉那一下。
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        ReminderCenter.registerCategories()
+        ReminderCenter.registerCategories(dayStartTime: ReminderCenter.dayStartTime)
         UNUserNotificationCenter.current().delegate = NotificationResponder.shared
         return true
     }

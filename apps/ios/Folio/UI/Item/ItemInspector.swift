@@ -207,6 +207,11 @@ struct ItemInspector: View {
                 action(status == .active ? "暂停" : "进行中", status == .active ? "pause" : "play") {
                     await apply(status == .active ? .open : .active)
                 }
+                let pinned = model.isPinned(draft.base)
+                action(pinned ? "取消钉岛" : "钉上灵动岛", pinned ? "pin.slash" : "pin") {
+                    if !pinned && hasUnsavedChanges { guard await save() else { return } }
+                    model.togglePin(self.draft?.base ?? draft.base)
+                }
                 action("专注", "timer") {
                     if hasUnsavedChanges {
                         guard await save() else { return }
@@ -268,7 +273,7 @@ struct ItemInspector: View {
                 }
             }
             row("截止日期") { DeadlineControl(value: draft.hardDeadlineAt) }
-            ReminderControl(value: draft.remindAt, item: draft.wrappedValue.base, isPrivate: draft.wrappedValue.visibility == .restricted)
+            ReminderControl(value: draft.remindAt, tier: draft.remindTier, item: draft.wrappedValue.base, isPrivate: draft.wrappedValue.isPrivate)
             RecurrenceControl(value: draft.recurrenceRule, remindAt: draft.wrappedValue.remindAt, deadline: draft.wrappedValue.hardDeadlineAt,
                               zone: model.zone)
             if editor.discardedBilling {
@@ -539,7 +544,7 @@ struct ItemInspector: View {
                     let done = reply.nextOccurrenceItemId == nil ? "已完成" : "已完成 · 已生成下一期"
                     model.say(status == .done ? done : "已标为\(status.label)", .done)
                 }
-                if patch[.remindAt] != nil, reply.item.remindAt != nil { await armReminder() }
+                if patch[.remindAt] != nil || patch[.remindTier] != nil, reply.item.remindAt != nil { await armReminder() }
                 patchSaved = true
                 break
             } catch let error as FolioAPIError where error.isConflict && attempt == 0 {

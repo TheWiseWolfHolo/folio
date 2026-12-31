@@ -77,7 +77,25 @@ enum TokenKind: String, Codable, Hashable, Sendable {
     init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: TokenKind.agt) }
 }
 
-enum WriteMode: String, Codable, Hashable, Sendable {
+enum RemindTier: String, Codable, CaseIterable, Hashable, Sendable {
+    case passive, standard, alarm
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: RemindTier.standard) }
+}
+
+// 旧快照没有分级字段，解码时沿用普通提醒。
+private extension KeyedDecodingContainer {
+    func decode(_ type: RemindTier.Type, forKey key: Key) throws -> RemindTier {
+        try decodeIfPresent(type, forKey: key) ?? .standard
+    }
+}
+
+enum BriefingChannel: String, Codable, CaseIterable, Hashable, Sendable {
+    case telegram, ios, both, off
+    init(from decoder: Decoder) throws { self = try WireEnum.decode(decoder, fallback: BriefingChannel.both) }
+}
+
+enum WriteMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case directFull = "direct_full"
     case directSafe = "direct_safe"
     case proposeOnly = "propose_only"
     case readOnly = "read_only"
@@ -381,6 +399,7 @@ struct FolioItem: Codable, Hashable, Identifiable, Sendable {
     var schedule: ItemSchedule?
     var billing: ItemBilling?
     var remindAt: String?
+    var remindTier: RemindTier = .standard
     var remindOrigin: Authorship?
     var recurrenceRule: String?
     var recurrenceSeriesId: String?
@@ -570,6 +589,17 @@ struct WorkspaceSettings: Codable, Hashable, Sendable {
     var r2ArchiveConfigured: Bool
     /// 1.0 的缓存里没有这一项，取不到时按手机所在时区算。
     var timezone: String?
+    var dayStartTime: String?
+    var eveningTime: String?
+    var morningBriefingEnabled: Bool?
+    var eveningBriefingEnabled: Bool?
+    var briefingChannel: BriefingChannel?
+
+    var startClock: String { dayStartTime ?? "11:00" }
+    var eveningClock: String { eveningTime ?? "21:00" }
+    var morningEnabled: Bool { morningBriefingEnabled ?? true }
+    var eveningEnabled: Bool { eveningBriefingEnabled ?? true }
+    var channel: BriefingChannel { briefingChannel ?? .both }
 
     var zone: TimeZone { timezone.flatMap { TimeZone(identifier: $0) } ?? .current }
 }
@@ -735,8 +765,11 @@ struct UpcomingReminderItem: Codable, Hashable, Identifiable, Sendable {
     let listSlug: String
     let etag: String
     let deliverySummary: Delivery
+    let remindTier: RemindTier?
+    let firstStep: String?
 
-    var isPrivate: Bool { visibility == .restricted }
+    var effectiveTier: RemindTier { remindTier ?? .standard }
+    var isPrivate: Bool { visibility == .restricted || listSlug == "private" }
 }
 
 struct UpcomingReminders: Codable, Hashable, Sendable {
@@ -754,6 +787,30 @@ struct PushStatusResponse: Codable, Hashable, Sendable {
         let lastError: String?
     }
 
+    struct Rhythm: Codable, Hashable, Sendable {
+        let dayStartTime: String
+        let eveningTime: String
+        let morningBriefingEnabled: Bool
+        let eveningBriefingEnabled: Bool
+        let briefingChannel: BriefingChannel
+    }
+
+    struct Briefing: Codable, Hashable, Sendable {
+        let id: String?
+        let workspaceDate: String
+        let kind: String
+        let channel: String
+        let state: String
+        let attempts: Int
+        let lastError: String?
+        let externalMessageId: String?
+        let leaseUntil: String?
+        let createdAt: String?
+        let updatedAt: String
+    }
+
+    let rhythm: Rhythm?
+    let recentBriefings: [Briefing]?
     let telegramConfigured: Bool
     let telegramChatBound: Bool
     let webhookConfigured: Bool

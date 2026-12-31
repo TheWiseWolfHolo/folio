@@ -4,6 +4,7 @@ import UIKit
 /// 提醒行：快捷时间、自选时间、清除，外加一句谁会来叫你。
 struct ReminderControl: View {
     @Binding var value: String?
+    @Binding var tier: RemindTier
     let item: FolioItem
     /// 编辑稿当前是否私密，还没存也按它显示。
     let isPrivate: Bool
@@ -26,16 +27,29 @@ struct ReminderControl: View {
             }
             .frame(minHeight: 48)
             ActionRow {
-                ForEach(ReminderPreset.allCases, id: \.self) { preset in
-                    Button(preset.label) {
+                ForEach(ReminderPreset.choices, id: \.self) { preset in
+                    Button(preset.label(settings: model.settings)) {
                         Haptics.tap()
-                        choose(preset.date(in: model.zone))
+                        choose(preset.date(in: model.zone, settings: model.settings))
                     }
                     .buttonStyle(.glass)
                     .font(.footnote)
                 }
             }
-            if let value { assurance(value) }
+            if let value {
+                Picker("提醒方式", selection: Binding(get: { tier }, set: { selected in
+                    tier = selected
+                    if selected == .alarm {
+                        Task { await model.reminders.alarms.requestPermission() }
+                    }
+                })) {
+                    ForEach(RemindTier.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.vertical, 4)
+                Text(tier.detail).font(.caption).foregroundStyle(Palette.muted)
+                assurance(value)
+            }
         }
         .padding(.bottom, 10)
         .overlay(alignment: .bottom) { Palette.line.frame(height: 1) }
@@ -53,6 +67,7 @@ struct ReminderControl: View {
             HStack(spacing: 4) {
                 DatePicker("提醒时间", selection: Binding(get: { date }, set: { choose($0) }), in: min(date, Date())...,
                            displayedComponents: [.date, .hourAndMinute])
+                    .environment(\.timeZone, model.zone)
                     .labelsHidden()
                     .fixedSize()
                 Button { value = nil } label: {
@@ -78,14 +93,21 @@ struct ReminderControl: View {
 
     @ViewBuilder
     private func assurance(_ value: String) -> some View {
-        let isSaved = value == item.remindAt
+        let isSaved = value == item.remindAt && tier == item.remindTier
         VStack(alignment: .leading, spacing: 2) {
             if isSaved {
                 let upcoming = model.reminders.deliveries[item.id].flatMap { $0.remindAt == value ? $0.deliverySummary : nil }
                 Text(ReminderAssurance.text(remindAt: value, delivery: upcoming, isOnPhone: model.reminders.isScheduled(item.id, at: value),
-                                            isPrivate: isPrivate) + (item.remindOrigin == .agent ? " · Agent 设的" : ""))
+                                            isPrivate: isPrivate, tier: tier,
+                                            alarmScheduled: QueuedReminderAction.isSame(model.reminders.alarms.scheduled[item.id], value),
+                                            calendar: .gregorian(in: model.zone)) + (item.remindOrigin == .agent ? " · Agent 设的" : ""))
             } else {
-                Text((WireDate.parse(value).map { ReminderAssurance.moment($0) } ?? "") + " · 存下后生效" + (isPrivate ? " · 私密脱敏" : ""))
+                Text((WireDate.parse(value).map { ReminderAssurance.moment($0, calendar: .gregorian(in: model.zone)) } ?? "") + " · 存下后生效" + (isPrivate ? " · 私密脱敏" : ""))
+            }
+            if tier == .alarm && model.reminders.alarms.permission == .denied {
+                permissionButton("系统闹钟未授权，前往设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
             }
             switch model.reminders.permission {
             case .denied:
@@ -93,7 +115,7 @@ struct ReminderControl: View {
                     if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
                 }
             case .notAsked:
-                permissionButton("让这台手机也来提醒") {
+                permissionButton("允许手机通知") {
                     Task { if await model.reminders.requestPermission() { await model.syncReminders(force: true) } }
                 }
             case .allowed, .unknown: EmptyView()
@@ -151,9 +173,9 @@ struct RecurrenceControl: View {
             .frame(minHeight: 48)
             detail
             if rule != nil {
-                Text("同一系列最多保留 1 条未完成，漏做的不会越堆越多").font(.caption).foregroundStyle(Palette.muted)
+                Text("同一系列最多保留 1 条未完成事项").font(.caption).foregroundStyle(Palette.muted)
             } else if let value {
-                Text("这条规则这个版本认不出来：\(value)。不动它就会原样保留").font(.caption).foregroundStyle(Palette.signalText)
+                Text("暂不支持规则 \(value)，未修改时保留原值").font(.caption).foregroundStyle(Palette.signalText)
             }
         }
         .padding(.bottom, value == nil ? 0 : 10)
