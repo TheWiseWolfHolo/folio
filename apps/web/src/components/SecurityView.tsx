@@ -425,7 +425,7 @@ export function SecurityView({
     }
   }
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://folio.example.com';
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const visibleScopes = kind === 'ro' ? READ_SCOPES : kind === 'pat' ? ALL_DEVICE_SCOPES : ALL_AGENT_SCOPES;
   const backendLabel =
     backups.backend === 'cloudflare-r2'

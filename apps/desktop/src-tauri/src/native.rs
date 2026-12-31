@@ -241,7 +241,7 @@ pub fn form(initial: &str, pairing: bool) -> io::Result<Option<(String, String)>
         child(
             w!("STATIC"),
             if pairing {
-                "服务器地址"
+                "服务器地址（例如 https://folio.example.com）"
             } else {
                 "组合键，例如 Ctrl+Shift+Space"
             },
@@ -306,7 +306,11 @@ pub fn form(initial: &str, pairing: bool) -> io::Result<Option<(String, String)>
         );
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
-        SetFocus(if pairing { second } else { first });
+        SetFocus(if pairing && !initial.is_empty() {
+            second
+        } else {
+            first
+        });
         let mut msg = MSG::default();
         let mut result = None;
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

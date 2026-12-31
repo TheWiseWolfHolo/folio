@@ -135,7 +135,7 @@ enum UpdateFailure: Error, Equatable {
         case .manifestSize: "更新清单大得不正常，没有采用"
         case .manifest: "更新清单内容不对，没有采用"
         case .packagePath: "安装包地址和版本号对不上，没有采用"
-        case .publicKey: "App 内置的更新公钥读不出来"
+        case .publicKey: "当前构建未配置有效的更新签名公钥"
         case .signature: "更新清单签名不对，没有采用"
         case .interrupted: "下载断了，再试一次"
         case .packageSize: "安装包大小和清单不符，已删掉"
@@ -151,10 +151,19 @@ enum UpdateFailure: Error, Equatable {
 
 /// 从已配对的服务器取更新清单和安装包。清单先验签，安装包下完再算摘要，对不上就删掉。
 enum AppUpdater {
-    static let bundleId = "dev.holo.folio"
+    static var bundleId: String {
+        if let configured = (Bundle.main.object(forInfoDictionaryKey: "FolioUpdateBundleId") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !configured.isEmpty {
+            return configured
+        }
+        return Bundle.main.bundleIdentifier ?? "dev.holo.folio"
+    }
     static let maxManifestBytes = 128 * 1024
     static let maxPackageBytes = 128 * 1024 * 1024
-    static let pinnedPublicKey = "REPLACE_WITH_ED25519_SPKI_PUBKEY"
+    static var pinnedPublicKey: String {
+        (Bundle.main.object(forInfoDictionaryKey: "FolioUpdatePublicKey") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
     /// 放缓存目录，临时目录随时会被系统清掉。不进备份。
     static let downloads = URL.cachesDirectory.appending(path: "FolioUpdates", directoryHint: .isDirectory)
     static let resumePoint = ResumePoint()

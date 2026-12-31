@@ -2,6 +2,7 @@
   "name": "folio-todo",
   "version": "0.1.0",
   "private": true,
+  "license": "GPL-3.0-only",
   "description": "Folio — Zero-loss ADHD capture vault, calm action workspace, scoped Agent capability layer (MCP / CLI / Skill), AES-256-GCM encryption, and Cloudflare D1/R2 portable sync.",
   "type": "module",
   "packageManager": "pnpm@10.0.0",
@@ -20,10 +21,10 @@
     "typecheck": "pnpm -r typecheck",
     "dev:api": "pnpm --filter @folio/api dev",
     "dev:web": "pnpm --filter @folio/web dev",
-    "start": "node apps/api/dist/entry-node.js",
-    "cli": "node apps/cli/dist/cli.js",
-    "mcp": "node packages/mcp/dist/stdio.js",
-    "seed:demo": "node scripts/seed-demo.mjs",
+    "start": "node --env-file-if-exists=.env apps/api/dist/entry-node.js",
+    "cli": "node --env-file-if-exists=.env apps/cli/dist/cli.js",
+    "mcp": "node --env-file-if-exists=.env packages/mcp/dist/stdio.js",
+    "seed:demo": "node --env-file-if-exists=.env scripts/seed-demo.mjs",
     "verify:security": "node scripts/verify-security.mjs"
   }
 }

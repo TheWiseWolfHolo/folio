@@ -9,6 +9,7 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "1.2.0"
     CURRENT_PROJECT_VERSION: "4"
+    FOLIO_UPDATE_PUBKEY: ""
     CODE_SIGN_STYLE: Automatic
     TARGETED_DEVICE_FAMILY: "1,2"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -41,6 +42,7 @@ targets:
         CFBundleDisplayName: Folio
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        FolioUpdatePublicKey: $(FOLIO_UPDATE_PUBKEY)
         ITSAppUsesNonExemptEncryption: false
         NSSupportsLiveActivities: true
         NSCameraUsageDescription: 扫描 Folio 网页「安全」页里的二维码，与你的工作区配对。

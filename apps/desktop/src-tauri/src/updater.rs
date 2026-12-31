@@ -10,12 +10,26 @@ use std::{
     time::Duration,
 };
 
-const KEY: &str = "REPLACE_WITH_ED25519_SPKI_PUBKEY";
 const CAP: u64 = 256 * 1024 * 1024;
+const NOT_CONFIGURED: &str =
+    "此构建未配置自更新签名公钥（构建时设置 FOLIO_UPDATE_PUBKEY 可启用自更新）";
 const INVALID: &str = "更新清单格式或签名无效";
 const DOWNLOAD: &str = "无法下载更新，请检查网络和配对";
 const STORE: &str = "无法保存更新文件";
 const HASH: &str = "安装包大小或 SHA-256 不匹配";
+
+fn configured_key() -> Option<&'static str> {
+    option_env!("FOLIO_UPDATE_PUBKEY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn configured_bundle_id() -> &'static str {
+    option_env!("FOLIO_BUNDLE_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(env!("FOLIO_DEFAULT_BUNDLE_ID"))
+}
 
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -44,12 +58,12 @@ impl Manifest {
             self.commit.to_ascii_lowercase()
         )
     }
-    fn verify(&self, key: &str, current: u64) -> Result<bool> {
+    fn verify(&self, key: &str, bundle_id: &str, current: u64) -> Result<bool> {
         let pattern=regex::Regex::new(r"^/api/v1/updates/windows/packages/folio-windows-v([0-9]+(?:\.[0-9]+)*)-b([1-9][0-9]*)\.(exe|msi|zip)$").unwrap();
         let groups = pattern.captures(&self.package_path).ok_or(INVALID)?;
         if self.schema_version != 1
             || self.platform != "windows"
-            || self.bundle_id != "dev.holo.folio.desktop"
+            || self.bundle_id != bundle_id
             || groups[1] != self.version_name
             || groups[2] != self.build.to_string()
             || self.commit.len() != 40
@@ -139,6 +153,7 @@ impl Verifier {
 }
 
 pub async fn check(client: &Client, s: &Session, root: &Path) -> Result<Option<PathBuf>> {
+    let key = configured_key().ok_or(NOT_CONFIGURED)?;
     let mut response = s
         .request(client, Method::GET, "/api/v1/updates/windows/latest.json")
         .header("Cache-Control", "no-store")
@@ -159,7 +174,11 @@ pub async fn check(client: &Client, s: &Session, root: &Path) -> Result<Option<P
         buf.extend_from_slice(&chunk);
     }
     let manifest: Manifest = serde_json::from_slice(&buf).map_err(|_| INVALID)?;
-    if !manifest.verify(KEY, env!("FOLIO_WINDOWS_BUILD").parse().unwrap())? {
+    if !manifest.verify(
+        key,
+        configured_bundle_id(),
+        env!("FOLIO_WINDOWS_BUILD").parse().unwrap(),
+    )? {
         return Ok(None);
     }
     manifest
@@ -173,15 +192,27 @@ mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    fn signed() -> (Manifest, String) {
-        let pair = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pair.as_ref()).unwrap();
-        let mut spki = STANDARD.decode(KEY).unwrap();
-        spki[12..].copy_from_slice(pair.public_key().as_ref());
+    // RFC 8410 Ed25519 SubjectPublicKeyInfo 12-byte DER header
+    const ED25519_SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+
+    fn spki_for(pair: &Ed25519KeyPair) -> String {
+        let mut spki = Vec::with_capacity(44);
+        spki.extend_from_slice(&ED25519_SPKI_PREFIX);
+        spki.extend_from_slice(pair.public_key().as_ref());
+        STANDARD.encode(spki)
+    }
+
+    fn signed() -> (Manifest, String, String) {
+        let rng = ring::rand::SystemRandom::new();
+        let pair = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+        let other = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+        let bundle_id = configured_bundle_id().to_string();
         let mut m = Manifest {
             schema_version: 1,
             platform: "windows".into(),
-            bundle_id: "dev.holo.folio.desktop".into(),
+            bundle_id,
             version_name: "1.2".into(),
             build: 3,
             sha256: "a".repeat(64),
@@ -192,16 +223,18 @@ mod tests {
             signature_mldsa65: STANDARD.encode(vec![1u8; 3309]),
         };
         m.signature_ed25519 = STANDARD.encode(pair.sign(m.payload().as_bytes()).as_ref());
-        (m, STANDARD.encode(spki))
+        (m, spki_for(&pair), spki_for(&other))
     }
 
     #[test]
     fn signature_tamper_and_downgrade() {
-        let (m, k) = signed();
-        assert!(m.verify(&k, 2).unwrap());
-        assert!(!m.verify(&k, 3).unwrap());
-        assert!(!m.verify(&k, 4).unwrap());
-        assert!(m.verify(KEY, 2).is_err());
+        let (m, k, wrong_k) = signed();
+        let bundle_id = configured_bundle_id();
+        assert!(m.verify(&k, bundle_id, 2).unwrap());
+        assert!(!m.verify(&k, bundle_id, 3).unwrap());
+        assert!(!m.verify(&k, bundle_id, 4).unwrap());
+        assert!(m.verify(&wrong_k, bundle_id, 2).is_err());
+        assert!(m.verify("", bundle_id, 2).is_err());
         for bad in [
             Manifest {
                 sha256: "d".repeat(64),
@@ -216,7 +249,7 @@ mod tests {
                 ..m.clone()
             },
             Manifest {
-                bundle_id: "dev.holo.folio".into(),
+                bundle_id: "com.example.other".into(),
                 ..m.clone()
             },
             Manifest {
@@ -228,12 +261,13 @@ mod tests {
                 ..m.clone()
             },
         ] {
-            assert!(bad.verify(&k, 1).is_err())
+            assert!(bad.verify(&k, bundle_id, 1).is_err())
         }
     }
     #[test]
     fn only_signed_path() {
-        let (m, k) = signed();
+        let (m, k, _) = signed();
+        let bundle_id = configured_bundle_id();
         for suffix in [
             "../v1.2-b3.exe",
             "v1.2-b3.ipa",
@@ -244,7 +278,7 @@ mod tests {
         ] {
             let mut bad = m.clone();
             bad.package_path = bad.package_path.replace("v1.2-b3.exe", suffix);
-            assert!(bad.verify(&k, 1).is_err())
+            assert!(bad.verify(&k, bundle_id, 1).is_err())
         }
     }
     #[test]

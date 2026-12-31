@@ -8,6 +8,20 @@ export interface TelegramEnv {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
+  FOLIO_PUBLIC_URL?: string;
+}
+
+export function normalizePublicUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    return parsed.pathname === '/' && !parsed.search && !parsed.hash ? parsed.origin : parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 const API = 'https://api.telegram.org';
@@ -38,11 +52,12 @@ export class TelegramHttpError extends Error {
 
 export function reminderMessage(item: {
   id: string; title: string; visibility: string; aiHidden: boolean; remindAt: string;
-}, timezone: string) {
+}, timezone: string, publicUrl?: string | null): { text: string; markup?: Markup } {
   if (item.visibility === 'private' || item.aiHidden) {
+    const safeUrl = normalizePublicUrl(publicUrl);
     return {
       text: '有一项私密提醒到了时间',
-      markup: { inline_keyboard: [[{ text: '打开 Folio', url: 'https://folio.example.com' }]] },
+      ...(safeUrl ? { markup: { inline_keyboard: [[{ text: '打开 Folio', url: safeUrl }]] } } : {}),
     };
   }
   const title = [...item.title.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()].slice(0, 100).join('');
@@ -76,6 +91,10 @@ export class TelegramBot {
 
   get configured() {
     return Boolean(this.env.TELEGRAM_BOT_TOKEN && this.env.TELEGRAM_CHAT_ID);
+  }
+
+  get publicUrl(): string | null {
+    return normalizePublicUrl(this.env.FOLIO_PUBLIC_URL);
   }
 
   private async call(method: 'sendMessage' | 'editMessageText' | 'answerCallbackQuery' | 'getFile', body: object) {

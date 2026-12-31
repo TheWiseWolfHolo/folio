@@ -7,7 +7,7 @@ struct PairingView: View {
     @Environment(\.scenePhase) private var phase
     @State private var isManual = false
     @State private var camera = AVCaptureDevice.authorizationStatus(for: .video)
-    @State private var server = "https://folio.example.com"
+    @State private var server = ""
     @State private var token = ""
     @State private var problem: String?
     @State private var isPairing = false
@@ -129,7 +129,7 @@ struct PairingView: View {
     private var manual: some View {
         VStack(alignment: .leading, spacing: 18) {
             field("服务器地址") {
-                TextField("https://", text: $server)
+                TextField("https://folio.example.com", text: $server)
                     .keyboardType(.URL)
                     .textContentType(.URL)
                     .submitLabel(.next)

@@ -202,7 +202,7 @@ function formatListForAgent(l: ListBucket) {
 }
 
 /**
- * Builds a scoped, stateless-ready 12-tool Folio MCP Server instance.
+ * Builds a scoped, stateless-ready 13-tool Folio MCP Server instance.
  *
  * Security & ergonomics:
  * - Dynamically registers ONLY tools permitted by the caller's `AuthPrincipal` scopes.

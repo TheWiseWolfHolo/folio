@@ -14,14 +14,15 @@
  *   # Export from Microsoft Graph with a read-only Tasks.Read Bearer token (via environment variable):
  *   MS_GRAPH_TOKEN=... node scripts/migrate-mstodo.mjs export --out ./mstodo-export.json
  *
- *   # Import exported JSON cleanly into local Folio DB:
- *   node scripts/migrate-mstodo.mjs import --in ./mstodo-export.json
+ *   # Import exported JSON cleanly into local Folio DB (loads .env so FOLIO_DATA_DIR and keys match):
+ *   node --env-file-if-exists=.env scripts/migrate-mstodo.mjs import --in ./mstodo-export.json
  *
  * Note on Microsoft Graph v1.0 known blind spots (documented honestly):
  * - "My Day" membership, sidebar list folders/groups, and manual drag ordering are NOT exposed by Graph v1.0.
  *   Before running export, tag any "My Day" items with a category or note if you want them lifted to Today.
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -175,7 +176,8 @@ async function runImport(inPath) {
 
   // Archive raw Graph export JSON immutably before creating derived items (zero-loss guarantee)
   const stamp = (bundle.exportedAt || new Date().toISOString()).replace(/[:.]/g, '-');
-  const rawArchiveKey = `migrations/mstodo-${stamp}.raw.json`;
+  const rawHash = createHash('sha256').update(rawJson).digest('hex').slice(0, 12);
+  const rawArchiveKey = `migrations/mstodo-${stamp}-${rawHash}.raw.json`;
   await archive.putImmutable(rawArchiveKey, rawJson, 'application/json');
 
   let imported = 0;
@@ -268,5 +270,5 @@ if (cmd === 'export') {
     process.exit(1);
   });
 } else {
-  console.log('Usage:\n  node scripts/migrate-mstodo.mjs export --out ./mstodo-export.json\n  node scripts/migrate-mstodo.mjs import --in ./mstodo-export.json');
+  console.log('Usage:\n  node scripts/migrate-mstodo.mjs export --out ./mstodo-export.json\n  node --env-file-if-exists=.env scripts/migrate-mstodo.mjs import --in ./mstodo-export.json');
 }

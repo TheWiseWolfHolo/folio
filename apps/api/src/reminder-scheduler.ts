@@ -68,7 +68,7 @@ export async function deliverDue(engine: FolioEngine, bot: TelegramBot, now = Da
     const { text, markup } = reminderMessage({
       id: current.id, title: current.title, visibility: current.visibility,
       aiHidden: Boolean(current.hidden), remindAt: row.remind_at,
-    }, timezone);
+    }, timezone, bot.publicUrl);
     let messageId: string;
     try {
       messageId = await bot.send(text, markup);

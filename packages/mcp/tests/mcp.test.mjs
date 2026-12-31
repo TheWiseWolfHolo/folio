@@ -179,7 +179,7 @@ test('mcp: dynamic tools/list scope filtering, untrusted_text wrapping, and end-
     const batchOrgRes = await stClient.callTool({
       name: 'organize_tasks',
       arguments: {
-        reason: '归入新建立的 日常运维分组',
+        reason: '归入新建立的日常运维分组',
         updates: triaged.createdItems.map((it) => ({
           itemId: it.id,
           ifMatchEtag: it.etag,

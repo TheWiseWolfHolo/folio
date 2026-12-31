@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: folio-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-node:
+    name: Node 24 Build, Typecheck, Tests & Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages and web bundle
+        run: pnpm run build
+
+      - name: Typecheck workspace
+        run: pnpm run typecheck
+
+      - name: Run unit and integration tests
+        run: pnpm test
+
+      - name: Run fail-closed security verification
+        run: pnpm run verify:security
+
+  verify-desktop:
+    name: Windows Desktop (Tauri v2 / Rust) Tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build embedded web frontend
+        run: pnpm --filter @folio/web build
+
+      - name: Run desktop Rust test suite
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

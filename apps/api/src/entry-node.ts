@@ -124,6 +124,7 @@ export async function startNodeServer(opts?: { host?: string; port?: number; dat
       TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
       TELEGRAM_CHAT_ID: process.env.TELEGRAM_CHAT_ID,
       TELEGRAM_WEBHOOK_SECRET: process.env.TELEGRAM_WEBHOOK_SECRET,
+      FOLIO_PUBLIC_URL: process.env.FOLIO_PUBLIC_URL,
     },
     tokenPepper: keys.pepper,
     sessionSecret: keys.sessionSecret,

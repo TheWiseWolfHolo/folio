@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: Optional numeric build number override for Windows and iOS artifacts
+        type: string
+        default: ''
+      prerelease:
+        description: Mark GitHub Release as pre-release (tag runs only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: folio-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows Installer (NSIS)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build embedded web frontend
+        run: pnpm --filter @folio/web build
+
+      - name: Run desktop Rust tests before bundling
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Build Windows NSIS installer
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          FOLIO_WINDOWS_BUILD: ${{ inputs.build_number || github.run_number }}
+          FOLIO_UPDATE_PUBKEY: ${{ vars.FOLIO_UPDATE_PUBKEY }}
+          FOLIO_BUNDLE_ID: ${{ vars.FOLIO_BUNDLE_ID }}
+        run: |
+          pnpm dlx @tauri-apps/cli@2 build --bundles nsis
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\release-windows" | Out-Null
+          $installers = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis\*.exe"
+          if (-not $installers) { throw "No NSIS installer produced." }
+          foreach ($f in $installers) {
+            Copy-Item -LiteralPath $f.FullName -Destination "$env:RUNNER_TEMP\release-windows\" -Force
+          }
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: folio-windows-nsis
+          path: ${{ runner.temp }}/release-windows/*.exe
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS Unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcodegen --version
+
+      - name: Build unsigned device Release IPA
+        env:
+          IPA_SOURCE_COMMIT: ${{ github.sha }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_BUILD_NUMBER" ]]; then
+            bash apps/ios/scripts/build-ipa.sh "$INPUT_BUILD_NUMBER"
+          else
+            bash apps/ios/scripts/build-ipa.sh
+          fi
+
+      - name: Upload unsigned iOS IPA artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: folio-ios-unsigned-ipa
+          path: apps/ios/Folio-unsigned-build*.ipa
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-ios]
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-dist
+        run: |
+          set -euo pipefail
+          ls -lh
+          LC_ALL=C sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined checksummed bundle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: folio-release-bundle
+          path: release-dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'EOF'
+          ## Folio Release
+
+          All binaries are built directly from this tagged commit by GitHub Actions. Verify file integrity against `SHA256SUMS.txt` before installing.
+
+          ### Windows (`*-setup.exe`)
+          - Native Windows 11 Tauri v2 companion (global quick capture, offline outbox, local authenticated WebView2 bridge, Windows Credential Manager).
+          - **SmartScreen notice**: This open-source installer is not Authenticode-signed. Windows Defender SmartScreen may display an "Unknown publisher" prompt; verify the SHA-256 digest against `SHA256SUMS.txt`, then choose **More info -> Run anyway**, or build from source with `cargo tauri build`.
+
+          ### iOS (`Folio-unsigned-build*.ipa`)
+          - Native iOS 26 client including `FolioWidget` (Widgets + Live Activity + Control Center controls) and `FolioShare` (Share Extension).
+          - **Sideloading notice**: This IPA is intentionally **unsigned** (no Apple Developer certificate or provisioning profile embedded). Install it by signing with your own Apple ID / certificate via AltStore, SideStore, LiveContainer, TrollStore, or Xcode.
+
+          ### License
+          Distributed under **GPL-3.0-only**. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+          EOF
+
+          args=(release create "$RELEASE_TAG" release-dist/* --repo "$GH_REPO" --title "Folio $RELEASE_TAG" --notes-file release-notes.md --generate-notes)
+          if [[ "$IS_PRERELEASE" == "true" || "$RELEASE_TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"

@@ -595,7 +595,7 @@ test('api: fail-closed passphrase auth, CSRF/Origin guard on /mcp, Cloud-Agent M
   }
 });
 
-async function reminderFixture(t) {
+async function reminderFixture(t, extraTelegram = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'folio-reminders-'));
   const db = new NodeSqliteAdapter(':memory:');
   t.after(async () => {
@@ -605,7 +605,12 @@ async function reminderFixture(t) {
   await runMigrations(db);
   const tokenPepper = randomHex(32);
   const engine = new FolioEngine({ db, archive: new LocalFsArchiveAdapter(dir), encryptionKey: randomHex(32) });
-  const telegram = { TELEGRAM_BOT_TOKEN: randomHex(16), TELEGRAM_CHAT_ID: '1234', TELEGRAM_WEBHOOK_SECRET: randomHex(16) };
+  const telegram = {
+    TELEGRAM_BOT_TOKEN: randomHex(16),
+    TELEGRAM_CHAT_ID: '1234',
+    TELEGRAM_WEBHOOK_SECRET: randomHex(16),
+    ...extraTelegram,
+  };
   const calls = [];
   const wakeups = [];
   const bot = new TelegramBot(telegram);
@@ -906,7 +911,7 @@ test('reminder routes require owner, bypass snapshot limit, replace per-device a
 });
 
 test('delivery: iOS grace, redaction, atomic claims, closure and no duplicate sends', async t => {
-  const { db, engine, bot, calls } = await reminderFixture(t);
+  const { db, engine, bot, calls } = await reminderFixture(t, { FOLIO_PUBLIC_URL: 'https://folio.example.com' });
   const now = Date.now();
   const remindAt = new Date(now).toISOString();
   const privateItem = await engine.createItem(OWNER_PRINCIPAL, { title: 'secret title', remindAt, visibility: 'private' });
@@ -937,6 +942,17 @@ test('delivery: iOS grace, redaction, atomic claims, closure and no duplicate se
   assert.equal(calls.at(-1).body.text, '✅ 已完成');
   assert.deepEqual(calls.at(-1).body.reply_markup.inline_keyboard, []);
   assert.equal((await db.all('SELECT * FROM device_reminder_acks')).length, 0);
+
+  // When FOLIO_PUBLIC_URL is unset or non-HTTPS, private reminder omits inline open-URL button cleanly
+  const noUrlBot = new TelegramBot({ TELEGRAM_BOT_TOKEN: randomHex(16), TELEGRAM_CHAT_ID: '1234', FOLIO_PUBLIC_URL: 'http://insecure.example' });
+  assert.equal(noUrlBot.publicUrl, null);
+  const privWithoutUrl = await engine.createItem(OWNER_PRINCIPAL, { title: 'secret no url', remindAt: new Date(now + 60_000).toISOString(), visibility: 'private' });
+  const prevCalls = calls.length;
+  await deliverDue(engine, noUrlBot, now + 60_000);
+  assert.equal(calls.length, prevCalls + 1);
+  assert.equal(calls.at(-1).body.text, '有一项私密提醒到了时间');
+  assert.equal(calls.at(-1).body.reply_markup, undefined);
+  assert.equal(JSON.stringify(calls.at(-1).body).includes(privWithoutUrl.id), false);
 });
 
 test('delivery: unknown is terminal, HTTP 4xx is final, HTTP 5xx backs off twice and cancellation clears retries', async t => {

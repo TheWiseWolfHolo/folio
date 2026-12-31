@@ -1,0 +1,55 @@
+name = "folio-todo"
+main = "apps/api/src/entry-cf.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+
+routes = [
+  { pattern = "folio.example.com", custom_domain = true }
+]
+
+[assets]
+directory = "./apps/web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/mcp"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "folio-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[[r2_buckets]]
+binding = "ARCHIVE"
+bucket_name = "folio-archive"
+
+[[r2_buckets]]
+binding = "RELEASES"
+bucket_name = "folio-releases"
+
+[[durable_objects.bindings]]
+name = "SYNC_HUB"
+class_name = "WorkspaceSyncDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WorkspaceSyncDO"]
+
+[triggers]
+crons = ["0 19 * * *"]
+
+[vars]
+FOLIO_PUBLIC_URL = "https://folio.example.com"
+FOLIO_CF_ACCESS_EMAILS = "owner@example.com"
+FOLIO_CF_ACCESS_TEAM_DOMAIN = "your-team.cloudflareaccess.com"
+FOLIO_CF_ACCESS_AUD = "REPLACE_WITH_CF_ACCESS_AUD"
+
+# Production Secrets (upload via `wrangler secret put` or `wrangler secret bulk`; NEVER commit real values):
+#   FOLIO_TOKEN_PEPPER      - 32-byte random hex string for HMAC-SHA256 token hashing
+#   FOLIO_ENCRYPTION_KEY    - 32-byte random hex master key for AES-256-GCM private vault & R2 backups
+#   FOLIO_SESSION_SECRET    - 32-byte random hex key for signed owner session cookies
+#   FOLIO_OWNER_PASSPHRASE  - Optional fallback owner passphrase (pbkdf2$sha256$100000$...);
+#                             when omitted, browser auth uses cryptographically verified RS256 Cloudflare Access JWT.
+#   TELEGRAM_BOT_TOKEN      - Optional Telegram Bot API token
+#   TELEGRAM_CHAT_ID        - Optional owner private Telegram chat ID
+#   TELEGRAM_WEBHOOK_SECRET - Optional Telegram webhook secret token

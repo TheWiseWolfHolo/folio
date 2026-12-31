@@ -2,12 +2,16 @@ node_modules/
 dist/
 .wrangler/
 .folio-data/
+.folio-demo/
+.tmp-demo/
+mstodo-export.json
 *.db
 *.db-wal
 *.db-shm
 .env
 .env.*
 !.env.example
+wrangler.toml
 .DS_Store
 Thumbs.db
 playwright-report/

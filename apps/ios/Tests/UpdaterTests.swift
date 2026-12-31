@@ -15,7 +15,7 @@ final class UpdaterTests: XCTestCase {
         let commit = String(repeating: "0f", count: 20)
         let payload = "folio-update-v1\nios\n\(version)\n\(build)\n\(sha256)\n\(size)\n\(commit)"
         var fields: [String: Any] = [
-            "schemaVersion": 1, "platform": "ios", "bundleId": "dev.holo.folio", "versionName": version, "build": build,
+            "schemaVersion": 1, "platform": "ios", "bundleId": AppUpdater.bundleId, "versionName": version, "build": build,
             "commit": commit, "publishedAt": "2026-12-30T07:00:00Z", "notes": "更新说明",
             "packagePath": "/api/v1/updates/ios/packages/folio-ios-v\(version)-b\(build).ipa",
             "sha256": sha256, "sizeBytes": size,
@@ -40,11 +40,20 @@ final class UpdaterTests: XCTestCase {
 
     func testOnlyThePinnedKeyIsTrusted() throws {
         let release = try manifest()
-        XCTAssertThrowsError(try AppUpdater.verifyManifest(release), "别的私钥签的不认，内置公钥本身要能解析") {
+        let otherKey = Curve25519.Signing.PrivateKey()
+        let otherPublicKey = (Data(base64Encoded: "MCowBQYDK2VwAyEA")! + otherKey.publicKey.rawRepresentation).base64EncodedString()
+        XCTAssertThrowsError(try AppUpdater.verifyManifest(release, publicKey: otherPublicKey), "别的私钥签的不认") {
             XCTAssertEqual($0 as? UpdateFailure, .signature)
+        }
+        XCTAssertThrowsError(try AppUpdater.verifyManifest(release, publicKey: "")) {
+            XCTAssertEqual($0 as? UpdateFailure, .publicKey)
         }
         XCTAssertThrowsError(try AppUpdater.verifyManifest(release, publicKey: "AAAA")) {
             XCTAssertEqual($0 as? UpdateFailure, .publicKey)
+        }
+        let expectedDefaultError: UpdateFailure = AppUpdater.pinnedPublicKey.isEmpty ? .publicKey : .signature
+        XCTAssertThrowsError(try AppUpdater.verifyManifest(release)) {
+            XCTAssertEqual($0 as? UpdateFailure, expectedDefaultError)
         }
     }
 

@@ -3,9 +3,18 @@
   Dual-signed (Ed25519 + FIPS 204 ML-DSA-65) Cloudflare R2 self-update publisher for Folio (iOS & Windows).
 .DESCRIPTION
   Uploads verified unsigned iOS .ipa or Windows desktop release artifacts + dual-signed latest.json
-  to the private R2 bucket `folio-releases` (served strictly via authenticated https://folio.example.com/api/v1/updates/*).
+  to the private R2 bucket (served via authenticated <FOLIO_PUBLIC_URL>/api/v1/updates/*).
   Enforces monotonic build numbers, refuses same-build hash swaps, reads back & verifies dual signatures + SHA-256,
   and retains strictly at most 2 versions per platform.
+
+  Required environment variables or parameters:
+    -AccountId / CLOUDFLARE_ACCOUNT_ID          Cloudflare account ID (required unless -SelfTestOffline)
+    -SecretsDir / FOLIO_UPDATE_SECRETS_DIR      Directory containing update-ed25519.{key,pub} & update-mldsa65.{key,pub}
+    CLOUDFLARE_API_TOKEN                        Cloudflare R2 API token (required unless -SelfTestOffline)
+  Optional:
+    -PublicUrl / FOLIO_PUBLIC_URL               Public HTTPS base URL of your Folio instance (informational)
+    -BundleId / FOLIO_BUNDLE_ID                 Expected app bundle identifier (auto-read from IPA or tauri.conf.json when omitted)
+    -OpenSslPath / OPENSSL_PATH                 Explicit path to OpenSSL 3.5+ executable (defaults to `openssl` on PATH)
 #>
 param(
   [ValidateSet('ios', 'windows')]
@@ -15,10 +24,12 @@ param(
   [int]$Build = 0,
   [string]$Commit = '',
   [string]$Notes = '',
-  [string]$AccountId = 'REPLACE_WITH_CF_ACCOUNT_ID',
+  [string]$AccountId = $env:CLOUDFLARE_ACCOUNT_ID,
   [string]$Bucket = 'folio-releases',
-  [string]$SecretsDir = './secrets',
-  [string]$OpenSslPath = 'C:\Program Files\Git\usr\bin\openssl.exe',
+  [string]$SecretsDir = $env:FOLIO_UPDATE_SECRETS_DIR,
+  [string]$PublicUrl = $env:FOLIO_PUBLIC_URL,
+  [string]$BundleId = $env:FOLIO_BUNDLE_ID,
+  [string]$OpenSslPath = $env:OPENSSL_PATH,
   [ValidateRange(1, 2)]
   [int]$KeepVersions = 2,
   [switch]$VerifyOnly,
@@ -37,10 +48,19 @@ if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains 'Tls13') {
 [Net.ServicePointManager]::SecurityProtocol = $tlsProtocols
 
 function Resolve-OpenSsl([string]$Preferred) {
-  if ($Preferred -and (Test-Path -LiteralPath $Preferred)) { return $Preferred }
-  $cmd = Get-Command openssl.exe -ErrorAction SilentlyContinue
-  if ($cmd) { return $cmd.Source }
-  throw "找不到 OpenSSL 可执行文件：$Preferred"
+  if (-not [string]::IsNullOrWhiteSpace($Preferred)) {
+    if (Test-Path -LiteralPath $Preferred) { return $Preferred }
+    throw "指定的 OpenSSL 可执行文件不存在：$Preferred"
+  }
+  foreach ($candidate in @('openssl', 'openssl.exe')) {
+    $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+  }
+  if ($env:ProgramFiles) {
+    $gitOpenSsl = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
+    if (Test-Path -LiteralPath $gitOpenSsl) { return $gitOpenSsl }
+  }
+  throw '找不到 OpenSSL 可执行文件：请确保 openssl 在 PATH 中，或通过 -OpenSslPath / OPENSSL_PATH 指定。'
 }
 
 function Assert-Sha256([string]$Value) {
@@ -154,7 +174,19 @@ function Get-BytesSha256Hex([byte[]]$Bytes) {
 function Get-CfApiToken {
   if ($env:CLOUDFLARE_API_TOKEN) { return $env:CLOUDFLARE_API_TOKEN.Trim() }
   if ($env:CLOUDFLARE_ACCOUNT_API_TOKEN) { return $env:CLOUDFLARE_ACCOUNT_API_TOKEN.Trim() }
-  throw '请设置环境变量 CLOUDFLARE_API_TOKEN'
+  throw '缺少 Cloudflare API 令牌：请设置环境变量 CLOUDFLARE_API_TOKEN（或 CLOUDFLARE_ACCOUNT_API_TOKEN）。'
+}
+
+function Resolve-DesktopBundleId([string]$ExplicitBundleId) {
+  if (-not [string]::IsNullOrWhiteSpace($ExplicitBundleId)) { return $ExplicitBundleId.Trim() }
+  $tauriConf = Join-Path (Split-Path -Parent $PSScriptRoot) 'apps\desktop\src-tauri\tauri.conf.json'
+  if (Test-Path -LiteralPath $tauriConf) {
+    $parsed = Get-Content -LiteralPath $tauriConf -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($parsed -and -not [string]::IsNullOrWhiteSpace([string]$parsed.identifier)) {
+      return ([string]$parsed.identifier).Trim()
+    }
+  }
+  throw '缺少桌面端 Bundle ID：请通过 -BundleId 或环境变量 FOLIO_BUNDLE_ID 指定。'
 }
 
 function Invoke-R2Get([string]$Acct, [string]$Bkt, [string]$Key, [string]$Token) {
@@ -217,10 +249,11 @@ function Get-R2Objects([string]$Acct, [string]$Bkt, [string]$Prefix, [string]$To
   return @($res.result)
 }
 
-function Inspect-FolioIpa([string]$IpaFile) {
+function Inspect-FolioIpa([string]$IpaFile, [string]$ExpectedBundleId) {
   $pyCode = @'
 import json, plistlib, sys, zipfile
 path = sys.argv[1]
+expected = sys.argv[2].strip() if len(sys.argv) > 2 else ''
 with zipfile.ZipFile(path, 'r') as z:
     names = z.namelist()
     if len(names) != len(set(names)):
@@ -235,16 +268,19 @@ with zipfile.ZipFile(path, 'r') as z:
     for req in [f'{root}/Assets.car', f'{root}/PrivacyInfo.xcprivacy']:
         if z.getinfo(req).file_size <= 0:
             raise SystemExit(f'missing/empty required resource: {req}')
-    if app.get('CFBundleIdentifier') != 'dev.holo.folio':
-        raise SystemExit(f"unexpected app bundle id: {app.get('CFBundleIdentifier')}")
-    if widget.get('CFBundleIdentifier') != 'dev.holo.folio.widget':
+    app_id = str(app.get('CFBundleIdentifier', '')).strip()
+    if not app_id:
+        raise SystemExit('missing app CFBundleIdentifier')
+    if expected and app_id != expected:
+        raise SystemExit(f"unexpected app bundle id: {app_id} (expected {expected})")
+    if widget.get('CFBundleIdentifier') != f'{app_id}.widget':
         raise SystemExit(f"unexpected widget bundle id: {widget.get('CFBundleIdentifier')}")
-    if share.get('CFBundleIdentifier') != 'dev.holo.folio.share':
+    if share.get('CFBundleIdentifier') != f'{app_id}.share':
         raise SystemExit(f"unexpected share bundle id: {share.get('CFBundleIdentifier')}")
     if not (app.get('CFBundleVersion') == widget.get('CFBundleVersion') == share.get('CFBundleVersion')):
         raise SystemExit('build number mismatch across app/widget/share')
     print(json.dumps({
-        'bundleId': str(app['CFBundleIdentifier']),
+        'bundleId': app_id,
         'versionName': str(app['CFBundleShortVersionString']),
         'build': int(app['CFBundleVersion']),
         'commit': str(app.get('FolioGitCommit', '')),
@@ -254,12 +290,16 @@ with zipfile.ZipFile(path, 'r') as z:
   $tmpPy = Join-Path $env:TEMP ("folio-inspect-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".py")
   try {
     [System.IO.File]::WriteAllText($tmpPy, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
-    $out = & python $tmpPy $IpaFile 2>&1
+    $out = & python $tmpPy $IpaFile ($ExpectedBundleId) 2>&1
     if ($LASTEXITCODE -ne 0) { throw "IPA 结构核验失败：$out" }
     return ($out | ConvertFrom-Json)
   } finally {
     Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
   }
+}
+
+if ([string]::IsNullOrWhiteSpace($SecretsDir)) {
+  throw '缺少签名密钥目录：请通过 -SecretsDir 或环境变量 FOLIO_UPDATE_SECRETS_DIR 指定。'
 }
 
 $openSsl = Resolve-OpenSsl $OpenSslPath
@@ -271,12 +311,13 @@ $mlPub = Join-Path $SecretsDir 'update-mldsa65.pub'
 if ($SelfTestOffline) {
   $sampleSha = 'a' * 64
   $sampleCommit = '1' * 40
+  $sampleBundleId = if (-not [string]::IsNullOrWhiteSpace($BundleId)) { $BundleId.Trim() } else { 'com.example.folio' }
   $payload = Get-CanonicalPayload -Plat 'ios' -Ver '1.0.0' -BuildNum 99 -Sha256 $sampleSha -SizeBytes 123456 -CommitSha $sampleCommit
   $sigs = New-DualSignatures -OpenSsl $openSsl -Payload $payload -EdKey $edKey -MlKey $mlKey
   $manifest = [pscustomobject]@{
     schemaVersion = 1
     platform = 'ios'
-    bundleId = 'dev.holo.folio'
+    bundleId = $sampleBundleId
     versionName = '1.0.0'
     build = 99
     commit = $sampleCommit
@@ -302,6 +343,10 @@ if ($SelfTestOffline) {
   if (-not $tamperRejected) { throw '防篡改自检失败：篡改后的清单居然通过验签！' }
   Write-Output 'SELFTEST_OK: Ed25519 (64B) + ML-DSA-65 (3309B) dual-sign, verify, and tamper-rejection passed.'
   exit 0
+}
+
+if ([string]::IsNullOrWhiteSpace($AccountId)) {
+  throw '缺少 Cloudflare Account ID：请通过 -AccountId 或环境变量 CLOUDFLARE_ACCOUNT_ID 指定。'
 }
 
 $cfToken = Get-CfApiToken
@@ -339,10 +384,10 @@ $resolvedPkg = (Resolve-Path -LiteralPath $PackagePath).Path
 $pkgItem = Get-Item -LiteralPath $resolvedPkg
 $sizeBytes = [long]$pkgItem.Length
 $sha256 = Get-FileSha256Hex $resolvedPkg
-$bundleId = if ($Platform -eq 'ios') { 'dev.holo.folio' } else { 'dev.holo.folio.desktop' }
 
 if ($Platform -eq 'ios') {
-  $ipaInfo = Inspect-FolioIpa $resolvedPkg
+  $ipaInfo = Inspect-FolioIpa -IpaFile $resolvedPkg -ExpectedBundleId $BundleId
+  $resolvedBundleId = $ipaInfo.bundleId
   $VersionName = $ipaInfo.versionName
   $Build = [int]$ipaInfo.build
   if ([string]::IsNullOrWhiteSpace($Commit)) { $Commit = $ipaInfo.commit }
@@ -351,6 +396,7 @@ if ($Platform -eq 'ios') {
   }
   $ext = 'ipa'
 } else {
+  $resolvedBundleId = Resolve-DesktopBundleId $BundleId
   $ext = $pkgItem.Extension.TrimStart('.').ToLowerInvariant()
   if ($ext -notin @('exe', 'msi', 'zip')) { throw "Windows 安装包扩展名仅支持 exe/msi/zip：$ext" }
   if ([string]::IsNullOrWhiteSpace($VersionName) -or $Build -le 0) {
@@ -384,7 +430,7 @@ $sigs = New-DualSignatures -OpenSsl $openSsl -Payload $canonical -EdKey $edKey -
 $manifestObj = [ordered]@{
   schemaVersion = 1
   platform = $Platform
-  bundleId = $bundleId
+  bundleId = $resolvedBundleId
   versionName = $VersionName
   build = $Build
   commit = $commitLower
@@ -431,5 +477,6 @@ foreach ($del in $toDelete) {
   Write-Output ("PRUNED_OLD: " + $del.Key)
 }
 
-Write-Output ("PUBLISHED_OK: {0} v{1} build {2} -> r2://{3}/{4} ({5} bytes, sha256={6})" -f `
-  $Platform, $VersionName, $Build, $Bucket, $pkgObjectKey, $sizeBytes, $sha256)
+$endpointNote = if (-not [string]::IsNullOrWhiteSpace($PublicUrl)) { " ($($PublicUrl.TrimEnd('/'))$packagePath)" } else { '' }
+Write-Output ("PUBLISHED_OK: {0} v{1} build {2} -> r2://{3}/{4}{5} ({6} bytes, sha256={7})" -f `
+  $Platform, $VersionName, $Build, $Bucket, $pkgObjectKey, $endpointNote, $sizeBytes, $sha256)

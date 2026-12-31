@@ -16,7 +16,10 @@ use windows_sys::{
     },
 };
 
-pub const DEFAULT: &str = "https://folio.example.com";
+pub const DEFAULT: &str = match option_env!("FOLIO_DEFAULT_SERVER") {
+    Some(value) => value,
+    None => "",
+};
 const TARGET: *const u16 = w!("folio-desktop:pat");
 pub type Result<T> = std::result::Result<T, &'static str>;
 

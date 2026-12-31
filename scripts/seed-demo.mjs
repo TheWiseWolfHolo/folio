@@ -20,12 +20,37 @@ const dataDir = process.env.FOLIO_DATA_DIR || join(process.cwd(), '.folio-data')
 mkdirSync(dataDir, { recursive: true });
 
 const keysPath = join(dataDir, '.local-keys.json');
-let keys;
+let stored = {};
 if (existsSync(keysPath)) {
-  keys = JSON.parse(readFileSync(keysPath, 'utf8'));
-} else {
-  keys = { pepper: randomHex(32), encryptionKey: randomHex(32), sessionSecret: randomHex(32) };
-  writeFileSync(keysPath, JSON.stringify(keys, null, 2), { mode: 0o600 });
+  try {
+    stored = JSON.parse(readFileSync(keysPath, 'utf8'));
+  } catch {
+    stored = {};
+  }
+}
+const keys = {
+  pepper: process.env.FOLIO_TOKEN_PEPPER || stored.pepper || randomHex(32),
+  encryptionKey: process.env.FOLIO_ENCRYPTION_KEY || stored.encryptionKey || randomHex(32),
+  sessionSecret: process.env.FOLIO_SESSION_SECRET || stored.sessionSecret || randomHex(32),
+};
+const needsWrite =
+  (!process.env.FOLIO_TOKEN_PEPPER && !stored.pepper) ||
+  (!process.env.FOLIO_ENCRYPTION_KEY && !stored.encryptionKey) ||
+  (!process.env.FOLIO_SESSION_SECRET && !stored.sessionSecret);
+if (needsWrite) {
+  writeFileSync(
+    keysPath,
+    JSON.stringify(
+      {
+        pepper: stored.pepper || (process.env.FOLIO_TOKEN_PEPPER ? undefined : keys.pepper),
+        encryptionKey: stored.encryptionKey || (process.env.FOLIO_ENCRYPTION_KEY ? undefined : keys.encryptionKey),
+        sessionSecret: stored.sessionSecret || (process.env.FOLIO_SESSION_SECRET ? undefined : keys.sessionSecret),
+      },
+      null,
+      2
+    ),
+    { mode: 0o600 }
+  );
 }
 
 const db = new NodeSqliteAdapter(join(dataDir, 'folio.db'));
