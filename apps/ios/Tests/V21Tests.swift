@@ -192,12 +192,19 @@ final class V21Tests: XCTestCase {
     }
 
     func testMayRestoreRejectsMovingToAiHiddenList() throws {
-        let hidden = try JSONDecoder().decode(ListBucket.self, from: Data("""
-        {"slug":"secret-list","name":"隐藏清单","icon":"lock","tone":"slate","aiHidden":true,"pinned":false,"itemCount":0}
-        """.utf8))
-        let error = FolioAPIError.server(status: 422, code: "invalid", message: "bad")
-        XCTAssertFalse(ReminderPlan.mayRestore(patch: ItemPatch(listSlug: "secret-list"), after: error, lists: [hidden]))
-        XCTAssertTrue(ReminderPlan.mayRestore(patch: ItemPatch(listSlug: "inbox"), after: error, lists: [hidden]))
+        let baseList = try XCTUnwrap(Fixture.decode(WorkspaceSnapshot.self, "snapshot").lists.first)
+        let data = try JSONEncoder().encode(baseList)
+        var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        obj["slug"] = "secret-list"
+        obj["aiHidden"] = true
+        let hidden = try JSONDecoder().decode(ListBucket.self, from: JSONSerialization.data(withJSONObject: obj))
+        let error = FolioAPIError.server(status: 422, type: "invalid", message: "bad")
+        var moveHidden = ItemPatch()
+        moveHidden[.listSlug] = .string("secret-list")
+        var moveInbox = ItemPatch()
+        moveInbox[.listSlug] = .string("inbox")
+        XCTAssertFalse(ReminderPlan.mayRestore(patch: moveHidden, after: error, lists: [hidden]))
+        XCTAssertTrue(ReminderPlan.mayRestore(patch: moveInbox, after: error, lists: [hidden]))
     }
 
     func testPinHidesPrivateContentAndTargetWithoutTimer() throws {
