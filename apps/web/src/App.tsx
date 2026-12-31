@@ -17,6 +17,14 @@ import {
 } from 'lucide-react';
 import { api, ApiError, enqueueOfflineCapture, flushOfflineOutbox, readOfflineOutbox } from './lib/api';
 import { dateInZone, deadlineDay, tryDateInZone, weekdayOf } from './lib/dates';
+import {
+  applyOptimisticCarryover,
+  applyOptimisticItemPatch,
+  applyOptimisticStepToggle,
+  patchFolioItem,
+  reconcileRenewedItems,
+  reconcileSnapshotItem,
+} from './lib/optimistic';
 import { displayListName, formatDay, formatRemindBadge, formatUserError, HORIZON_LABELS } from './lib/format';
 import { CLOSED_STATUSES, useCollapsedKeys, WorkspaceContext } from './lib/workspace';
 import { playCompleteChime } from './lib/sound';
@@ -124,6 +132,14 @@ export function App() {
   const sheetCaptureInputRef = useRef<HTMLTextAreaElement | null>(null);
   const sideFolioFlushRef = useRef<(() => Promise<boolean>) | null>(null);
   const latestRevRef = useRef(0);
+  const latestDateRef = useRef('');
+  const snapshotEtagRef = useRef<string | null>(null);
+  const mutationEpochRef = useRef(0);
+  const inFlightMutationsRef = useRef(0);
+  const refreshPromiseRef = useRef<Promise<'ok' | 'locked' | 'offline'> | null>(null);
+  const wantsRefreshRef = useRef(false);
+  const forceRefreshRef = useRef(false);
+  const bgSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const chordPrefixRef = useRef<{ key: string; at: number } | null>(null);
 
@@ -158,11 +174,12 @@ export function App() {
       tone: 'sage' | 'signal' | 'danger' = 'sage'
     ) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setReceipts((prev) => [{ id, label, sub, tone, actionLabel, onAction }, ...prev].slice(0, 3));
+      const ttl = actionLabel || tone === 'danger' ? 4500 : 2600;
+      setReceipts((prev) => [{ id, label, sub, tone, actionLabel, onAction }, ...prev].slice(0, 2));
       const t = setTimeout(() => {
         toastTimersRef.current.delete(id);
         setReceipts((prev) => prev.filter((r) => r.id !== id));
-      }, 4800);
+      }, ttl);
       toastTimersRef.current.set(id, t);
     },
     []
@@ -170,28 +187,89 @@ export function App() {
 
   useEffect(() => {
     return () => {
+      if (bgSyncTimerRef.current) clearTimeout(bgSyncTimerRef.current);
       for (const t of toastTimersRef.current.values()) clearTimeout(t);
       toastTimersRef.current.clear();
     };
   }, []);
 
-  const refreshSnapshot = useCallback(async (): Promise<'ok' | 'locked' | 'offline'> => {
-    try {
-      const data = await api.getSnapshot();
-      latestRevRef.current = data.rev;
-      setSnapshot(data);
-      setFocusMode(data.settings.focusMode);
-      setTransportState('live');
-      return 'ok';
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthState('locked');
-        return 'locked';
-      }
-      setTransportState('offline');
-      return 'offline';
-    }
-  }, []);
+  const refreshSnapshot = useCallback(
+    async (opts?: { force?: boolean }): Promise<'ok' | 'locked' | 'offline'> => {
+      if (opts?.force) forceRefreshRef.current = true;
+      wantsRefreshRef.current = true;
+      if (refreshPromiseRef.current) return refreshPromiseRef.current;
+
+      const runner = (async (): Promise<'ok' | 'locked' | 'offline'> => {
+        let lastResult: 'ok' | 'locked' | 'offline' = 'ok';
+        try {
+          while (wantsRefreshRef.current) {
+            wantsRefreshRef.current = false;
+            const force = forceRefreshRef.current;
+            forceRefreshRef.current = false;
+            const epochBefore = mutationEpochRef.current;
+            try {
+              const res = await api.getSnapshotConditional(force ? null : snapshotEtagRef.current);
+              if (res.status === 'not_modified') {
+                setTransportState('live');
+                lastResult = 'ok';
+                continue;
+              }
+              const data = res.data;
+              setTransportState('live');
+              lastResult = 'ok';
+              // Never clobber an active local optimistic edit with an older snapshot.
+              if (inFlightMutationsRef.current > 0 || mutationEpochRef.current !== epochBefore) {
+                continue;
+              }
+              if (
+                !force &&
+                data.rev < latestRevRef.current &&
+                data.workspaceDate === latestDateRef.current
+              ) {
+                continue;
+              }
+              latestRevRef.current = data.rev;
+              latestDateRef.current = data.workspaceDate ?? '';
+              snapshotEtagRef.current = res.etag;
+              setSnapshot(data);
+              setFocusMode(data.settings.focusMode);
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 401) {
+                snapshotEtagRef.current = null;
+                setAuthState('locked');
+                return 'locked';
+              }
+              setTransportState('offline');
+              return 'offline';
+            }
+          }
+          return lastResult;
+        } finally {
+          refreshPromiseRef.current = null;
+        }
+      })();
+
+      refreshPromiseRef.current = runner;
+      return runner;
+    },
+    []
+  );
+
+  const scheduleBackgroundSync = useCallback(
+    (delayMs = 260, force = false) => {
+      if (force) forceRefreshRef.current = true;
+      if (bgSyncTimerRef.current) clearTimeout(bgSyncTimerRef.current);
+      bgSyncTimerRef.current = setTimeout(() => {
+        bgSyncTimerRef.current = null;
+        if (inFlightMutationsRef.current > 0) {
+          scheduleBackgroundSync(200);
+          return;
+        }
+        void refreshSnapshot();
+      }, delayMs);
+    },
+    [refreshSnapshot]
+  );
 
   const handleApiError = useCallback(
     (err: unknown) => {
@@ -203,12 +281,12 @@ export function App() {
         }
         if (err.status === 412) {
           pushReceipt('内容已被更新，已为你刷新', '请基于最新内容重试', undefined, undefined, 'signal');
-          void refreshSnapshot();
+          void refreshSnapshot({ force: true });
           return;
         }
         if (err.status === 423 || err.status === 403) {
           pushReceipt('操作未获允许', formatUserError(err), undefined, undefined, 'danger');
-          void refreshSnapshot();
+          void refreshSnapshot({ force: true });
           return;
         }
         pushReceipt('操作未完成', formatUserError(err), undefined, undefined, 'danger');
@@ -267,12 +345,14 @@ export function App() {
     let closed = false;
     let backoffMs = 1000;
 
+    // Silent real-time sync: never spam self-echo toasts (e.g. "PC 已同步") or race in-flight writes.
     const handleSyncSignal = (payload: { rev?: number; actor?: string; summary?: string }) => {
       if (typeof payload.rev === 'number' && payload.rev <= latestRevRef.current) return;
-      void refreshSnapshot();
-      if (payload.actor && payload.actor !== 'Owner') {
-        pushReceipt(`${payload.actor} 已同步`, '列表已更新');
+      if (inFlightMutationsRef.current > 0) {
+        scheduleBackgroundSync(250);
+        return;
       }
+      scheduleBackgroundSync(160);
     };
 
     const connectWs = () => {
@@ -373,7 +453,7 @@ export function App() {
       window.removeEventListener('online', onWake);
       document.removeEventListener('visibilitychange', onWake);
     };
-  }, [authState, realtimeMode, pushReceipt, refreshSnapshot]);
+  }, [authState, realtimeMode, pushReceipt, refreshSnapshot, scheduleBackgroundSync]);
 
   // The workspace day turns over at its own midnight, wherever the browser is.
   const nextDayAt = snapshot?.nextDayAt;
@@ -384,7 +464,7 @@ export function App() {
     let timer: ReturnType<typeof setTimeout>;
     let cancelled = false;
     const turnPage = async () => {
-      if ((await refreshSnapshot()) === 'offline' && !cancelled) timer = setTimeout(turnPage, 60_000);
+      if ((await refreshSnapshot({ force: true })) === 'offline' && !cancelled) timer = setTimeout(turnPage, 60_000);
     };
     timer = setTimeout(turnPage, Math.max(1000, targetMs - Date.now() + 1000));
     return () => {
@@ -394,6 +474,7 @@ export function App() {
   }, [authState, nextDayAt, refreshSnapshot]);
 
   // A quiet extra line. Without encryption or billing access Today simply goes without it.
+  // Debounced so rapid clicks never trigger a cascade of summary fetches.
   const rev = snapshot?.rev ?? 0;
   const zone = snapshot?.settings.timezone ?? '';
   const workspaceDate =
@@ -403,23 +484,28 @@ export function App() {
   useEffect(() => {
     if (authState !== 'ready') return;
     const controller = new AbortController();
-    api
-      .getBillingSummary(30, controller.signal)
-      .then((summary) => {
-        if (controller.signal.aborted) return;
-        setAutoChargeIds(
-          summary.todayAutoCount > 0
-            ? (summary.byCard ?? [])
-                .flatMap((card) => card.items)
-                .filter((entry) => entry.settle === 'auto' && entry.date === summary.workspaceDate)
-                .map((entry) => entry.itemId)
-            : []
-        );
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setAutoChargeIds([]);
-      });
-    return () => controller.abort();
+    const timer = setTimeout(() => {
+      api
+        .getBillingSummary(30, controller.signal)
+        .then((summary) => {
+          if (controller.signal.aborted) return;
+          setAutoChargeIds(
+            summary.todayAutoCount > 0
+              ? (summary.byCard ?? [])
+                  .flatMap((card) => card.items)
+                  .filter((entry) => entry.settle === 'auto' && entry.date === summary.workspaceDate)
+                  .map((entry) => entry.itemId)
+              : []
+          );
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setAutoChargeIds([]);
+        });
+    }, 350);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [authState, rev, workspaceDate]);
 
   // Input-Modality Detection (`data-kbd` disables list transition lag during rapid keyboard traversal)
@@ -544,24 +630,49 @@ export function App() {
     return { today: workspaceDate, zone, listsMap, attachmentCounts };
   }, [allAttachments, workspaceDate, zone, listsMap]);
 
-  const refreshReminderMeta = useCallback(async () => {
+  const refreshPushStatus = useCallback(async () => {
     try {
-      const [up, ps] = await Promise.all([api.getUpcomingReminders(64), api.getPushStatus()]);
-      const map = new Map<string, ReminderDeliverySummary>();
-      for (const r of up.items) {
-        map.set(r.id, r.deliverySummary);
-      }
-      setReminderDeliveryMap(map);
+      const ps = await api.getPushStatus();
       setPushStatus(ps);
     } catch {
       // non-fatal metadata refresh
     }
   }, []);
 
+  const refreshUpcomingReminders = useCallback(async () => {
+    try {
+      const up = await api.getUpcomingReminders(64);
+      const map = new Map<string, ReminderDeliverySummary>();
+      for (const r of up.items) {
+        map.set(r.id, r.deliverySummary);
+      }
+      setReminderDeliveryMap(map);
+    } catch {
+      // non-fatal metadata refresh
+    }
+  }, []);
+
+  const refreshReminderMeta = useCallback(async () => {
+    await Promise.all([refreshUpcomingReminders(), refreshPushStatus()]);
+  }, [refreshUpcomingReminders, refreshPushStatus]);
+
   useEffect(() => {
     if (authState !== 'ready') return;
-    void refreshReminderMeta();
-  }, [authState, snapshot?.rev, refreshReminderMeta]);
+    void refreshPushStatus();
+  }, [authState, refreshPushStatus]);
+
+  useEffect(() => {
+    if (authState !== 'ready' || tab !== 'security') return;
+    void refreshPushStatus();
+  }, [authState, tab, refreshPushStatus]);
+
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    const timer = setTimeout(() => {
+      void refreshUpcomingReminders();
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [authState, rev, refreshUpcomingReminders]);
 
   const notifyReminderToast = useCallback(
     (label: string, sub?: string) => pushReceipt(label, sub, undefined, undefined, 'signal'),
@@ -689,25 +800,61 @@ export function App() {
 
   const handleUpdateItem = useCallback(
     async (itemId: string, patch: Record<string, unknown>, etag: string): Promise<FolioItem | null> => {
+      const prevItem = itemsById.get(itemId) ?? null;
+      const nowIso = new Date().toISOString();
+      mutationEpochRef.current += 1;
+      inFlightMutationsRef.current += 1;
+
+      // 0ms optimistic UI transition so status/horizon/list/field edits feel native and instant.
+      if (prevItem) {
+        setSnapshot((curr) => {
+          if (!curr) return curr;
+          const applied = applyOptimisticItemPatch(curr, itemId, patch, nowIso, workspaceDate, zone, prevItem);
+          return applied ? applied.snapshot : curr;
+        });
+        setDetachedItem((prev) => (prev && prev.id === itemId ? patchFolioItem(prev, patch, nowIso) : prev));
+      }
+
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+        }
+      };
+
       try {
         const res = await api.updateItem(itemId, patch, etag);
+        release();
         const saved = res.item;
-        if (saved) setDetachedItem((prev) => (prev?.id === itemId ? saved : prev));
-        await refreshSnapshot();
+        if (saved) {
+          setDetachedItem((prev) => (prev?.id === itemId ? saved : prev));
+          setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, saved, prevItem, workspaceDate, zone) : curr));
+        }
         if (patch.status === 'done' && res.nextOccurrenceItemId) {
           pushReceipt('已完成', '下一期已经排好');
         } else if (patch.status === 'wont_do') {
           pushReceipt('已标记为不做', undefined, '撤销', () => {
-            void api.updateItem(itemId, { status: 'open' }).then(refreshSnapshot).catch(handleApiError);
+            void handleUpdateItem(itemId, { status: 'open' }, saved?.etag ?? '');
           });
         }
-        return res.item ?? null;
+        scheduleBackgroundSync(res.nextOccurrenceItemId ? 0 : 280);
+        return saved ?? null;
       } catch (err) {
+        release();
+        // Restore only this item on failure and force-reconcile from server.
+        if (prevItem) {
+          setDetachedItem((prev) => (prev?.id === itemId ? prevItem : prev));
+          setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, prevItem, null, workspaceDate, zone) : curr));
+        }
         handleApiError(err);
+        void refreshSnapshot({ force: true });
         return null;
+      } finally {
+        release();
       }
     },
-    [handleApiError, pushReceipt, refreshSnapshot]
+    [handleApiError, itemsById, pushReceipt, refreshSnapshot, scheduleBackgroundSync, workspaceDate, zone]
   );
 
   const handleSnoozeReminder = useCallback(
@@ -715,18 +862,47 @@ export function App() {
       itemId: string,
       body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
     ): Promise<FolioItem | null> => {
+      const prevItem = itemsById.get(itemId) ?? null;
+      mutationEpochRef.current += 1;
+      inFlightMutationsRef.current += 1;
+      if (prevItem && 'remindAt' in body) {
+        const nowIso = new Date().toISOString();
+        setSnapshot((curr) => {
+          if (!curr) return curr;
+          const applied = applyOptimisticItemPatch(curr, itemId, { remindAt: body.remindAt }, nowIso, workspaceDate, zone, prevItem);
+          return applied ? applied.snapshot : curr;
+        });
+      }
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+        }
+      };
       try {
         const res = await api.snoozeReminder(itemId, body);
-        await Promise.all([refreshSnapshot(), refreshReminderMeta()]);
+        release();
+        setDetachedItem((prev) => (prev?.id === itemId ? res.item : prev));
+        setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, res.item, prevItem, workspaceDate, zone) : curr));
         const label = formatRemindBadge(res.item.remindAt, zone, workspaceDate);
         pushReceipt(label ? `提醒已设为 ${label}` : '提醒时间已更新');
+        scheduleBackgroundSync(260);
+        void refreshUpcomingReminders();
         return res.item;
       } catch (err) {
+        release();
+        if (prevItem) {
+          setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, prevItem, null, workspaceDate, zone) : curr));
+        }
         handleApiError(err);
+        void refreshSnapshot({ force: true });
         return null;
+      } finally {
+        release();
       }
     },
-    [handleApiError, pushReceipt, refreshReminderMeta, refreshSnapshot, workspaceDate, zone]
+    [handleApiError, itemsById, pushReceipt, refreshSnapshot, refreshUpcomingReminders, scheduleBackgroundSync, workspaceDate, zone]
   );
 
   // Unsaved drawer edits go first, so the renewal starts from the version on screen.
@@ -737,10 +913,23 @@ export function App() {
 
   const handleRenew = useCallback(
     async (item: FolioItem, choice: RenewChoice) => {
+      mutationEpochRef.current += 1;
+      inFlightMutationsRef.current += 1;
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+        }
+      };
       try {
-        const { nextItem } = await api.renewItem(item.id, item.etag, choice);
+        const { completedItem, nextItem } = await api.renewItem(item.id, item.etag, choice);
+        release();
         playCompleteChime();
-        await refreshSnapshot();
+        setSnapshot((curr) =>
+          curr ? reconcileRenewedItems(curr, completedItem, nextItem, item, workspaceDate, zone) : curr
+        );
+        setDetachedItem((prev) => (prev?.id === item.id ? completedItem : prev));
         setRenewItemId((cur) => (cur === item.id ? null : cur));
         setSelectedItemId((open) => (open === item.id ? nextItem?.id ?? null : open));
         const nextDay =
@@ -764,18 +953,20 @@ export function App() {
               'stopRenewing' in choice ? { recurrenceRule: item.recurrenceRule ?? null, schedule: item.schedule } : {};
             void api
               .updateItem(item.id, { status: 'open', ...restore })
-              .then(refreshSnapshot)
+              .then(() => refreshSnapshot({ force: true }))
               .catch(handleApiError);
           }
         );
+        scheduleBackgroundSync(260);
       } catch (err) {
+        release();
         if (err instanceof ApiError && err.status === 409) {
           setRenewItemId((cur) => (cur === item.id ? null : cur));
           pushReceipt('这一期已经处理过', '列表已刷新', undefined, undefined, 'signal');
-          await refreshSnapshot();
+          await refreshSnapshot({ force: true });
         } else if (err instanceof ApiError && err.status === 412) {
           // The sheet stays open on the fresh version. One more tap finishes it.
-          const refreshed = await refreshSnapshot();
+          const refreshed = await refreshSnapshot({ force: true });
           if (refreshed === 'ok') {
             pushReceipt('这一项刚被改过，已换成最新内容', '核对日期后再点一次', undefined, undefined, 'signal');
           } else {
@@ -784,22 +975,24 @@ export function App() {
         } else {
           handleApiError(err);
         }
+      } finally {
+        release();
       }
     },
-    [handleApiError, pushReceipt, refreshSnapshot, workspaceDate, zone]
+    [handleApiError, pushReceipt, refreshSnapshot, scheduleBackgroundSync, workspaceDate, zone]
   );
 
   const handleMergeList = useCallback(
     async (source: ListBucket, target: ListBucket): Promise<boolean> => {
       try {
         const res = await api.mergeList(source.slug, target.slug);
-        await refreshSnapshot();
+        await refreshSnapshot({ force: true });
         pushReceipt(
           `已并入「${displayListName(target)}」`,
           `移过去 ${res.movedCount} 项，「${displayListName(source)}」已隐藏`,
           '撤销',
           () => {
-            void api.rollbackRun(res.runId).then(refreshSnapshot).catch(handleApiError);
+            void api.rollbackRun(res.runId).then(() => refreshSnapshot({ force: true })).catch(handleApiError);
           }
         );
         return true;
@@ -813,10 +1006,21 @@ export function App() {
 
   const handleResolveCarryover = useCallback(
     async (action: 'keep_today' | 'defer_soon' | 'defer_someday', itemIds?: string[]) => {
+      const prevSnap = snapshot;
       setCarryoverBusy(true);
+      mutationEpochRef.current += 1;
+      inFlightMutationsRef.current += 1;
+      setSnapshot((curr) => (curr ? applyOptimisticCarryover(curr, action, itemIds, workspaceDate, zone) : curr));
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+        }
+      };
       try {
         const res = await api.resolveCarryover(action, itemIds);
-        await refreshSnapshot();
+        release();
         if (res.count > 0) {
           pushReceipt(
             action === 'keep_today'
@@ -826,13 +1030,18 @@ export function App() {
                 : `已将 ${res.count} 项移至以后`
           );
         }
+        scheduleBackgroundSync(220);
       } catch (err) {
+        release();
+        if (prevSnap) setSnapshot(prevSnap);
         handleApiError(err);
+        void refreshSnapshot({ force: true });
       } finally {
+        release();
         setCarryoverBusy(false);
       }
     },
-    [handleApiError, pushReceipt, refreshSnapshot]
+    [handleApiError, pushReceipt, refreshSnapshot, scheduleBackgroundSync, snapshot, workspaceDate, zone]
   );
 
   const selectionSeqRef = useRef(0);
@@ -1041,7 +1250,7 @@ export function App() {
             ? `已设为现在做 #${receiptNo}`
             : `已加入${HORIZON_LABELS[payload.directTaskHorizon]} #${receiptNo}`;
         pushReceipt(receiptLabel, undefined, '撤销', () => {
-          void api.rollbackRun(triaged.runId).then(refreshSnapshot).catch(handleApiError);
+          void api.rollbackRun(triaged.runId).then(() => refreshSnapshot({ force: true })).catch(handleApiError);
         });
       } catch {
         pushReceipt(
@@ -1093,33 +1302,59 @@ export function App() {
   async function handleCalmComplete(item: FolioItem) {
     if (completingIds[item.id]) return;
     const nextStatus = item.status === 'done' ? 'open' : 'done';
+    const nowIso = new Date().toISOString();
     setCompletingIds((prev) => ({ ...prev, [item.id]: true }));
     if (nextStatus === 'done') playCompleteChime();
 
-    setTimeout(async () => {
-      try {
-        const res = await api.updateItem(item.id, { status: nextStatus }, item.etag);
-        await refreshSnapshot();
-        if (nextStatus === 'done') {
-          pushReceipt(
-            `已完成 · ${item.title.slice(0, 22)}`,
-            res.nextOccurrenceItemId ? '下一期已经排好' : undefined,
-            '撤销',
-            () => {
-              void api.updateItem(item.id, { status: 'open' }).then(refreshSnapshot).catch(handleApiError);
-            }
-          );
-        }
-      } catch (err) {
-        handleApiError(err);
-      } finally {
-        setCompletingIds((prev) => {
-          const copy = { ...prev };
-          delete copy[item.id];
-          return copy;
-        });
+    // 0ms optimistic completion — no artificial 280ms wait or serial snapshot block.
+    mutationEpochRef.current += 1;
+    inFlightMutationsRef.current += 1;
+    setSnapshot((curr) => {
+      if (!curr) return curr;
+      const applied = applyOptimisticItemPatch(curr, item.id, { status: nextStatus }, nowIso, workspaceDate, zone, item);
+      return applied ? applied.snapshot : curr;
+    });
+
+    let released = false;
+    const release = () => {
+      if (!released) {
+        released = true;
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       }
-    }, 280);
+    };
+
+    try {
+      const res = await api.updateItem(item.id, { status: nextStatus }, item.etag);
+      release();
+      const saved = res.item;
+      if (saved) {
+        setDetachedItem((prev) => (prev?.id === item.id ? saved : prev));
+        setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, saved, item, workspaceDate, zone) : curr));
+      }
+      if (nextStatus === 'done') {
+        pushReceipt(
+          `已完成 · ${item.title.slice(0, 22)}`,
+          res.nextOccurrenceItemId ? '下一期已经排好' : undefined,
+          '撤销',
+          () => {
+            void handleUpdateItem(item.id, { status: 'open' }, saved?.etag ?? '');
+          }
+        );
+      }
+      scheduleBackgroundSync(res.nextOccurrenceItemId ? 0 : 280);
+    } catch (err) {
+      release();
+      setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, item, null, workspaceDate, zone) : curr));
+      handleApiError(err);
+      void refreshSnapshot({ force: true });
+    } finally {
+      release();
+      setCompletingIds((prev) => {
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
+    }
   }
 
   async function handleLogin(e: React.FormEvent) {
@@ -2058,10 +2293,21 @@ export function App() {
                     undefined,
                     '撤销',
                     () => {
-                      void api.rollbackRun(res.runId).then(refreshSnapshot).catch(handleApiError);
+                      void api.rollbackRun(res.runId).then(() => refreshSnapshot({ force: true })).catch(handleApiError);
                     }
                   );
-                  await refreshSnapshot();
+                  setSnapshot((curr) => {
+                    if (!curr) return curr;
+                    let next: WorkspaceSnapshot = {
+                      ...curr,
+                      rawCaptures: (curr.rawCaptures ?? []).filter((c) => c.id !== cap.id),
+                    };
+                    for (const created of res.createdItems ?? []) {
+                      next = reconcileSnapshotItem(next, created, null, workspaceDate, zone);
+                    }
+                    return next;
+                  });
+                  scheduleBackgroundSync(240);
                 } catch (err) {
                   handleApiError(err);
                 }
@@ -2070,15 +2316,18 @@ export function App() {
                 try {
                   const res = await api.triageCapture(cap.id, { markState: 'parked', items: [] });
                   pushReceipt(`#${String(cap.receiptNo).padStart(3, '0')} 已归档`, undefined, '撤销', () => {
-                    void api.rollbackRun(res.runId).then(refreshSnapshot).catch(handleApiError);
+                    void api.rollbackRun(res.runId).then(() => refreshSnapshot({ force: true })).catch(handleApiError);
                   });
-                  await refreshSnapshot();
+                  setSnapshot((curr) =>
+                    curr ? { ...curr, rawCaptures: (curr.rawCaptures ?? []).filter((c) => c.id !== cap.id) } : curr
+                  );
+                  scheduleBackgroundSync(240);
                 } catch (err) {
                   handleApiError(err);
                 }
               }}
               onChanged={async () => {
-                await refreshSnapshot();
+                await refreshSnapshot({ force: true });
               }}
               onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
               onError={handleApiError}
@@ -2315,18 +2564,45 @@ export function App() {
           paymentAliases={paymentAliases}
           onAddStep={async (id, title, isStarter) => {
             try {
-              await api.addStep(id, title, isStarter);
-              await refreshSnapshot();
+              const res = await api.addStep(id, title, isStarter);
+              if (res.item) {
+                setDetachedItem((prev) => (prev?.id === id ? res.item : prev));
+                setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, res.item, null, workspaceDate, zone) : curr));
+              }
+              scheduleBackgroundSync(240);
             } catch (err) {
               handleApiError(err);
             }
           }}
           onToggleStep={async (id, stepId, patch) => {
+            const prevItem = itemsById.get(id) ?? null;
+            mutationEpochRef.current += 1;
+            inFlightMutationsRef.current += 1;
+            let released = false;
+            const release = () => {
+              if (!released) {
+                released = true;
+                inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+              }
+            };
+            setSnapshot((curr) => (curr ? applyOptimisticStepToggle(curr, id, stepId, patch) : curr));
             try {
-              await api.toggleStep(id, stepId, patch);
-              await refreshSnapshot();
+              const res = await api.toggleStep(id, stepId, patch);
+              release();
+              if (res.item) {
+                setDetachedItem((prev) => (prev?.id === id ? res.item : prev));
+                setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, res.item, null, workspaceDate, zone) : curr));
+              }
+              scheduleBackgroundSync(240);
             } catch (err) {
+              release();
+              if (prevItem) {
+                setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, prevItem, null, workspaceDate, zone) : curr));
+              }
               handleApiError(err);
+              void refreshSnapshot({ force: true });
+            } finally {
+              release();
             }
           }}
           onOpenCapture={(captureId) => {

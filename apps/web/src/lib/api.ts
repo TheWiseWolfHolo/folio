@@ -144,6 +144,38 @@ export const api = {
 
   getSnapshot: () => apiFetch<{ ok: boolean } & WorkspaceSnapshot>('/api/v1/snapshot'),
 
+  getSnapshotConditional: async (
+    ifNoneMatch?: string | null
+  ): Promise<
+    | { status: 'fresh'; data: { ok: boolean } & WorkspaceSnapshot; etag: string | null }
+    | { status: 'not_modified' }
+  > => {
+    const headers = new Headers();
+    if (ifNoneMatch) headers.set('If-None-Match', ifNoneMatch);
+    const res = await fetch('/api/v1/snapshot', {
+      headers,
+      credentials: 'same-origin',
+    });
+    if (res.status === 304) {
+      return { status: 'not_modified' };
+    }
+    let data: ({ ok?: boolean; error?: { type?: string; message?: string } } & { ok: boolean } & WorkspaceSnapshot) | undefined;
+    try {
+      data = (await res.json()) as { ok?: boolean; error?: { type?: string; message?: string } } & {
+        ok: boolean;
+      } & WorkspaceSnapshot;
+    } catch {
+      if (res.ok) {
+        throw new ApiError(res.status, 'invalid_json', '服务器返回了无法解析的内容');
+      }
+      data = {} as { ok: boolean } & WorkspaceSnapshot;
+    }
+    if (!res.ok || data.ok === false) {
+      throw new ApiError(res.status, data.error?.type || 'http_error', data.error?.message || `请求失败（${res.status}）`);
+    }
+    return { status: 'fresh', data, etag: res.headers.get('ETag') };
+  },
+
   getAgenda: (days: number, signal?: AbortSignal) =>
     apiFetch<AgendaResponse>(`/api/v1/agenda?days=${days}`, { signal }),
 
