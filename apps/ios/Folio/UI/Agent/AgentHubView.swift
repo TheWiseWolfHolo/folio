@@ -52,9 +52,30 @@ private struct ProposalRow: View {
     @Environment(AppModel.self) private var model
     @Environment(BiometricGate.self) private var gate
     let proposal: ChangeProposal
+    @State private var showAll = false
+
+    private static let previewLimit = 5
 
     var body: some View {
         if !gate.isOpen, Privacy.hidesProposal(proposal, items: model.items) { hidden } else { details }
+    }
+
+    private func itemTitle(for op: ProposalOperation) -> String {
+        if let item = model.item(op.itemId) { return model.title(of: item) }
+        if let title = op.beforeSnapshot?["title"]?.stringValue, !title.isEmpty {
+            return title == "[private]" ? "私密条目" : title
+        }
+        return "相关事项"
+    }
+
+    private var headline: String {
+        if proposal.operations.count == 1, let first = proposal.operations.first {
+            return "修改建议 · \(itemTitle(for: first))"
+        }
+        if proposal.operations.count > 1 {
+            return "修改建议 · 共 \(proposal.operations.count) 项"
+        }
+        return proposal.serverDiffSummary
     }
 
     /// 看不到内容就不能同意，只留验证入口。
@@ -68,29 +89,65 @@ private struct ProposalRow: View {
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let active = model.proposalAction[proposal.id]
+        let isBusy = active != nil || model.busy.contains(proposal.id)
+        let visibleOps = showAll ? proposal.operations : Array(proposal.operations.prefix(Self.previewLimit))
+        let hiddenCount = max(0, proposal.operations.count - visibleOps.count)
+
+        return VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(proposal.serverDiffSummary).font(.body.weight(.medium)).foregroundStyle(Palette.ink)
+                Text(headline).font(.body.weight(.semibold)).foregroundStyle(Palette.ink)
                 Text(Labels.relative(proposal.createdAt)).font(.caption).foregroundStyle(Palette.muted)
             }
             if let reason = proposal.agentReason, !reason.isEmpty {
                 // 理由由 Agent 自己填写，和服务端算出的差异分开显示。
-                Text("Agent 的说明：" + reason).font(.subheadline).foregroundStyle(Palette.ink2)
+                Text("说明：" + reason).font(.subheadline).foregroundStyle(Palette.ink2)
             }
-            ForEach(Array(proposal.operations.enumerated()), id: \.offset) { OperationDiff(operation: $1) }
+            ForEach(Array(visibleOps.enumerated()), id: \.offset) {
+                OperationDiff(operation: $1, showItemTitle: proposal.operations.count > 1)
+            }
+            if hiddenCount > 0 {
+                Button("展开其余 \(hiddenCount) 项") { withAnimation(.snappy) { showAll = true } }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Palette.signalText)
+                    .buttonStyle(.plain)
+            } else if showAll, proposal.operations.count > Self.previewLimit {
+                Button("收起明细") { withAnimation(.snappy) { showAll = false } }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Palette.muted)
+                    .buttonStyle(.plain)
+            }
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     Button { Task { await model.resolve(proposal, approve: true) } } label: {
-                        Label("同意修改", systemImage: "checkmark").frame(minHeight: 28)
+                        HStack(spacing: 6) {
+                            if active == .approving {
+                                ProgressView().controlSize(.small)
+                                Text("应用中…")
+                            } else {
+                                Image(systemName: "checkmark")
+                                Text("同意修改")
+                            }
+                        }
+                        .frame(minHeight: 28)
                     }
                     .buttonStyle(.glassProminent)
                     Button { Task { await model.resolve(proposal, approve: false) } } label: {
-                        Label("拒绝", systemImage: "xmark").frame(minHeight: 28)
+                        HStack(spacing: 6) {
+                            if active == .rejecting {
+                                ProgressView().controlSize(.small)
+                                Text("处理中…")
+                            } else {
+                                Image(systemName: "xmark")
+                                Text("拒绝")
+                            }
+                        }
+                        .frame(minHeight: 28)
                     }
                     .buttonStyle(.glass)
                 }
             }
-            .disabled(model.busy.contains(proposal.id))
+            .disabled(isBusy)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -99,24 +156,44 @@ private struct ProposalRow: View {
 private struct OperationDiff: View {
     @Environment(AppModel.self) private var model
     let operation: ProposalOperation
+    var showItemTitle: Bool = true
+
+    private static let hiddenKeys: Set<String> = [
+        "serverDiffSummary", "runId", "sourceCaptureId", "recurrenceSeriesId", "recurrenceSeq", "remindOrigin"
+    ]
 
     private func name(_ item: FolioItem?) -> String {
         if let item { return model.title(of: item) }
-        return operation.beforeSnapshot?["title"]?.stringValue ?? "条目 \(operation.itemId)"
+        if let title = operation.beforeSnapshot?["title"]?.stringValue, !title.isEmpty {
+            return title == "[private]" ? "私密条目" : title
+        }
+        return "相关事项"
+    }
+
+    private func isEmptyValue(_ value: JSONValue?) -> Bool {
+        guard let value else { return true }
+        switch value {
+        case .null: return true
+        case .string(let s): return s.isEmpty
+        default: return false
+        }
     }
 
     var body: some View {
         let item = model.item(operation.itemId)
+        let keys = operation.patch.keys.filter { !Self.hiddenKeys.contains($0) }.sorted()
         VStack(alignment: .leading, spacing: 6) {
-            Text(name(item))
-                .font(.subheadline.weight(.medium)).foregroundStyle(Palette.ink)
-            ForEach(operation.patch.keys.sorted(), id: \.self) { key in
+            if showItemTitle {
+                Text(name(item))
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Palette.ink)
+            }
+            ForEach(keys, id: \.self) { key in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(Labels.field(key)).font(.caption).foregroundStyle(Palette.muted)
-                    if let old = operation.beforeSnapshot?[key] {
-                        Text(Labels.value(old, for: key)).strikethrough().foregroundStyle(Palette.muted)
+                    if let old = operation.beforeSnapshot?[key], !isEmptyValue(old) {
+                        Text(Labels.value(old, for: key, lists: model.lists)).strikethrough().foregroundStyle(Palette.muted)
                     }
-                    Text(Labels.value(operation.patch[key], for: key)).foregroundStyle(Palette.ink)
+                    Text(Labels.value(operation.patch[key], for: key, lists: model.lists)).foregroundStyle(Palette.ink)
                 }
                 .font(.subheadline)
             }
@@ -154,9 +231,18 @@ private struct RunRow: View {
                 if run.reverted {
                     Chip(text: "已撤销")
                 } else {
-                    Button("撤销", action: rollback)
-                        .buttonStyle(.glass)
-                        .disabled(model.busy.contains(run.runId))
+                    Button(action: rollback) {
+                        if model.busy.contains(run.runId) {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.small)
+                                Text("撤销中…")
+                            }
+                        } else {
+                            Text("撤销")
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(model.busy.contains(run.runId))
                 }
             }
             if isExpanded {

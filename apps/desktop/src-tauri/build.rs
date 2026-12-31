@@ -5,7 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", web.display());
     println!("cargo:rerun-if-env-changed=FOLIO_WINDOWS_BUILD");
     let build: u64 = env::var("FOLIO_WINDOWS_BUILD")
-        .unwrap_or_else(|_| "4".into())
+        .unwrap_or_else(|_| "5".into())
         .parse()
         .expect("invalid build number");
     println!("cargo:rustc-env=FOLIO_WINDOWS_BUILD={build}");

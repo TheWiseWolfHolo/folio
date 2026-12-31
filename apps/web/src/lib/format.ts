@@ -221,7 +221,7 @@ export function formatMoney(amount: string, currency: string): string {
   return sign ? `${sign}${amount}` : `${currency} ${amount}`;
 }
 
-export function formatAuditFieldValue(field: string, value: unknown): string {
+export function formatAuditFieldValue(field: string, value: unknown, listMap?: Map<string, ListBucket>): string {
   if (value === null || value === undefined || value === '') return '空';
   if (value === '[private]') return '私密内容';
   if (typeof value === 'boolean') return value ? '是' : '否';
@@ -231,8 +231,12 @@ export function formatAuditFieldValue(field: string, value: unknown): string {
   }
   if (field === 'schedule' && typeof value === 'object') {
     const s = value as Partial<ItemSchedule>;
-    const lead = s.leadDays ? `提前 ${s.leadDays} 天` : '当天';
-    return s.surfaceMode === 'forecast_only' ? '仅入账页' : `${s.anchorDate ?? ''} 起，${lead}${s.reminderLocalTime ? ` ${s.reminderLocalTime}` : ''}`;
+    if (s.surfaceMode === 'forecast_only') return '仅入账页（不主动提醒）';
+    const basis = s.basis === 'reminder' ? '按提醒日' : '按截止日';
+    const anchor = s.anchorDate ? ` ${s.anchorDate}` : '';
+    const lead = s.leadDays && s.leadDays > 0 ? `提前 ${s.leadDays} 天` : '当天';
+    const time = s.reminderLocalTime ? ` ${s.reminderLocalTime} 提醒` : '不设提醒';
+    return `${basis}${anchor} · ${lead}${time}`;
   }
   if (Array.isArray(value)) {
     if (value.length === 0) return '空';
@@ -251,7 +255,7 @@ export function formatAuditFieldValue(field: string, value: unknown): string {
   if (field === 'kind') return KIND_LABELS[str as ItemKind] ?? CAPTURE_KIND_LABELS[str as CaptureKind] ?? LIST_KIND_LABELS[str as ListKind] ?? str;
   if (field === 'energyLevel') return ENERGY_LABELS[str as EnergyLevel] ?? str;
   if (field === 'visibility') return VISIBILITY_LABELS[str] ?? str;
-  if (field === 'listSlug') return displayListName(str);
+  if (field === 'listSlug') return displayListName(str, listMap);
   if (field === 'acceptanceState') return ACCEPTANCE_LABELS[str] ?? str;
   if (field === 'effortMin') return `${str} 分钟`;
   if (

@@ -3118,6 +3118,13 @@ select:focus-visible,
   gap: 5px;
 }
 
+.proposal-op-title {
+  font-size: 13px;
+  font-weight: 520;
+  color: var(--ink);
+  margin-top: 2px;
+}
+
 .diff-visual-row {
   display: flex;
   align-items: center;

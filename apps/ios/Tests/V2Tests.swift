@@ -501,4 +501,26 @@ final class V2Tests: XCTestCase {
         legacyMonthly.hardDeadlineAt = "2027-02-28"
         XCTAssertEqual(Renewal.preview(legacyMonthly, months: 12, zone: gmt), "2028-02-29")
     }
+
+    func testScheduleAndCustomListLabelsFormatHumanChinese() throws {
+        let schedule: JSONValue = .object([
+            "basis": .string("deadline"),
+            "anchorDate": .string("2027-03-24"),
+            "leadDays": .number(7),
+            "reminderLocalTime": .string("09:00"),
+            "surfaceMode": .string("normal"),
+        ])
+        XCTAssertEqual(Labels.value(schedule, for: "schedule"), "按截止日 2027-03-24 · 提前 7 天 09:00 提醒")
+
+        let silent: JSONValue = .object([
+            "basis": .string("deadline"),
+            "anchorDate": .string("2027-03-24"),
+            "surfaceMode": .string("forecast_only"),
+        ])
+        XCTAssertEqual(Labels.value(silent, for: "schedule"), "仅入账页（不主动提醒）")
+
+        let customListJSON = Data(#"{"id":"lst_subs","slug":"subs-ai","name":"AI 与会员订阅","aiHidden":false,"icon":"wallet","tone":"plum","kind":"area"}"#.utf8)
+        let customList = try JSONDecoder().decode(ListBucket.self, from: customListJSON)
+        XCTAssertEqual(Labels.value(.string("subs-ai"), for: "listSlug", lists: [customList]), "AI 与会员订阅")
+    }
 }

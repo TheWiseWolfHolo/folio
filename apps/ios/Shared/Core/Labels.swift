@@ -158,7 +158,7 @@ enum Labels {
 
     static func field(_ key: String) -> String { fields[key] ?? key }
 
-    static func value(_ value: JSONValue?, for field: String) -> String {
+    static func value(_ value: JSONValue?, for field: String, lists: [ListBucket] = []) -> String {
         guard let value else { return "空" }
         switch value {
         case .null: return "空"
@@ -167,11 +167,25 @@ enum Labels {
             let text = number.rounded() == number ? String(Int(number)) : String(number)
             return field == "effortMin" ? text + " 分钟" : text
         case .array(let values):
-            return values.isEmpty ? "空" : values.map { Labels.value($0, for: "") }.joined(separator: "、")
+            return values.isEmpty ? "空" : values.map { Labels.value($0, for: "", lists: lists) }.joined(separator: "、")
         case .object(let fields):
-            guard field == "billing", let amount = fields["amount"]?.stringValue, let currency = fields["currency"]?.stringValue else { return "一组数据" }
-            return [Money.text(amount, currency), fields["paymentAlias"]?.stringValue,
-                    fields["settle"]?.stringValue.flatMap(BillingSettle.init(rawValue:))?.label].compactMap { $0 }.joined(separator: " · ")
+            if field == "billing", let amount = fields["amount"]?.stringValue, let currency = fields["currency"]?.stringValue {
+                return [Money.text(amount, currency), fields["paymentAlias"]?.stringValue,
+                        fields["settle"]?.stringValue.flatMap(BillingSettle.init(rawValue:))?.label].compactMap { $0 }.joined(separator: " · ")
+            }
+            if field == "schedule" {
+                if fields["surfaceMode"]?.stringValue == "forecast_only" { return "仅入账页（不主动提醒）" }
+                let basis = fields["basis"]?.stringValue == "reminder" ? "按提醒日" : "按截止日"
+                let anchor = fields["anchorDate"]?.stringValue.map { " \($0)" } ?? ""
+                let lead: String = if case .number(let days) = fields["leadDays"], days > 0 {
+                    "提前 \(Int(days.rounded())) 天"
+                } else {
+                    "当天"
+                }
+                let time = fields["reminderLocalTime"]?.stringValue.map { " \($0) 提醒" } ?? "不设提醒"
+                return "\(basis)\(anchor) · \(lead)\(time)"
+            }
+            return "一组数据"
         case .string(let raw):
             if raw.isEmpty { return "空" }
             if raw == "[private]" { return "私密内容" }
@@ -182,7 +196,7 @@ enum Labels {
             case "energyLevel": return EnergyLevel(rawValue: raw)?.label ?? raw
             case "triageState": return TriageState(rawValue: raw)?.label ?? raw
             case "visibility": return raw == "private" ? "私密" : "常规"
-            case "listSlug": return list(raw)
+            case "listSlug": return list(raw, in: lists)
             case "hardDeadlineAt": return String(raw.prefix(10))
             case "remindAt", "archivedAt": return WireDate.parse(raw).map { moment($0) } ?? raw
             case "recurrenceRule": return RecurrenceRule(raw)?.label ?? raw

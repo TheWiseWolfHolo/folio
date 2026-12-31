@@ -513,3 +513,57 @@ test('N1/N2/N3: year bounds & resilient forecast, human deadline schedule guard,
   assert.equal(nextYearly.hardDeadlineAt, '2028-03-02');
   assert.equal(nextYearly.remindAt, null);
 });
+
+test('v2: human-readable proposal summary and atomic multi-item approval', async t => {
+  const { engine, token } = await fixture(t);
+  const agent = await token(['tasks:read', 'tasks:organize', 'proposals:create', 'proposals:read']);
+  const a = await engine.createItem(owner, { title: '云服务器续费', hardDeadlineAt: '2027-03-24' });
+  const b = await engine.createItem(owner, { title: '域名续费', hardDeadlineAt: '2027-07-01' });
+  const priv = await engine.createItem(owner, { title: '绝密体检单 998877', visibility: 'private' });
+
+  const proposal = await engine.createProposal(agent, {
+    agentReason: '升级季付和年付周期',
+    operations: [
+      {
+        op: 'update_item',
+        itemId: a.id,
+        ifMatchEtag: a.etag,
+        patch: {
+          recurrenceRule: 'every_months:3:24',
+          schedule: { basis: 'deadline', anchorDate: '2027-03-24', timeZone: 'Asia/Shanghai', leadDays: 7, reminderLocalTime: '09:00', surfaceMode: 'normal' },
+        },
+      },
+      {
+        op: 'update_item',
+        itemId: b.id,
+        ifMatchEtag: b.etag,
+        patch: {
+          recurrenceRule: 'yearly:07-01',
+          schedule: { basis: 'deadline', anchorDate: '2027-07-01', timeZone: 'Asia/Shanghai', leadDays: 7, reminderLocalTime: '09:00', surfaceMode: 'normal' },
+        },
+      },
+    ],
+  });
+
+  // No raw JSON or internal item IDs in human-readable serverDiffSummary
+  assert.doesNotMatch(proposal.serverDiffSummary, /"basis"|itm_|\[update_item\]/);
+  assert.match(proposal.serverDiffSummary, /云服务器续费/);
+  assert.match(proposal.serverDiffSummary, /每季 24 日/);
+  assert.match(proposal.serverDiffSummary, /按截止日 2027-03-24，提前 7 天 09:00 提醒/);
+  assert.match(proposal.serverDiffSummary, /每年 7 月 1 日/);
+
+  // Atomic approval applies both items and rejects duplicate approval with 409
+  const approved = await engine.approveProposal(owner, proposal.id);
+  assert.equal(approved.proposal.status, 'approved');
+  assert.equal(approved.appliedItems.length, 2);
+  assert.equal((await engine.getItemDetail(owner, a.id)).recurrenceRule, 'every_months:3:24');
+  assert.equal((await engine.getItemDetail(owner, b.id)).recurrenceRule, 'yearly:07-01');
+  await assert.rejects(() => engine.approveProposal(owner, proposal.id), (err) => err.httpStatus === 409);
+
+  // Private item proposal summary never leaks plaintext
+  const privProp = await engine.createProposal(owner, {
+    operations: [{ op: 'update_item', itemId: priv.id, ifMatchEtag: priv.etag, patch: { title: '新绝密标题 665544' } }],
+  });
+  assert.doesNotMatch(privProp.serverDiffSummary, /998877|665544/);
+  assert.match(privProp.serverDiffSummary, /私密条目/);
+});

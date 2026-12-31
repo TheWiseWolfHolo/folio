@@ -2374,22 +2374,50 @@ export function App() {
             <AgentView
               proposals={snapshot?.pendingProposals ?? []}
               runs={snapshot?.runs ?? []}
+              items={allItems}
+              lists={snapshot?.lists ?? []}
               agentWritesEnabled={Boolean(snapshot?.settings.agentWritesEnabled ?? true)}
               onApproveProposal={async (id) => {
                 try {
-                  await api.approveProposal(id);
+                  const res = await api.approveProposal(id);
+                  setSnapshot((prev) => {
+                    if (!prev) return prev;
+                    let next: WorkspaceSnapshot = {
+                      ...prev,
+                      pendingProposals: (prev.pendingProposals ?? []).filter((p) => p.id !== id),
+                    };
+                    for (const applied of res.appliedItems ?? []) {
+                      next = reconcileSnapshotItem(next, applied, null, workspaceDate, zone);
+                    }
+                    return next;
+                  });
                   pushReceipt('已确认应用修改');
-                  await refreshSnapshot();
+                  void refreshSnapshot({ force: true });
                 } catch (err) {
+                  if (err instanceof ApiError && (err.status === 409 || err.status === 412)) {
+                    setSnapshot((prev) =>
+                      prev ? { ...prev, pendingProposals: (prev.pendingProposals ?? []).filter((p) => p.id !== id) } : prev
+                    );
+                    void refreshSnapshot({ force: true });
+                  }
                   handleApiError(err);
                 }
               }}
               onRejectProposal={async (id) => {
                 try {
                   await api.rejectProposal(id);
+                  setSnapshot((prev) =>
+                    prev ? { ...prev, pendingProposals: (prev.pendingProposals ?? []).filter((p) => p.id !== id) } : prev
+                  );
                   pushReceipt('已拒绝该修改');
-                  await refreshSnapshot();
+                  void refreshSnapshot({ force: true });
                 } catch (err) {
+                  if (err instanceof ApiError && (err.status === 409 || err.status === 412)) {
+                    setSnapshot((prev) =>
+                      prev ? { ...prev, pendingProposals: (prev.pendingProposals ?? []).filter((p) => p.id !== id) } : prev
+                    );
+                    void refreshSnapshot({ force: true });
+                  }
                   handleApiError(err);
                 }
               }}

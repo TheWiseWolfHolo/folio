@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Pause, Play, RotateCcw, X } from 'lucide-react';
 import { formatAuditFieldValue, formatAuditReason, formatRelativeTime } from '../lib/format';
-import type { AgentRunSummary, AuditEvent, ChangeProposal } from '../lib/types';
+import type { AgentRunSummary, AuditEvent, ChangeProposal, FolioItem, ListBucket } from '../lib/types';
 
 interface AgentViewProps {
   proposals: ChangeProposal[];
   runs: AgentRunSummary[];
+  items?: FolioItem[];
+  lists?: ListBucket[];
   agentWritesEnabled: boolean;
   onApproveProposal: (id: string) => Promise<void>;
   onRejectProposal: (id: string) => Promise<void>;
@@ -93,7 +95,7 @@ function summarizeRunHuman(run: AgentRunSummary): string {
   return parts.join('，');
 }
 
-function summarizeEventFields(ev: AuditEvent): string[] {
+function summarizeEventFields(ev: AuditEvent, listMap?: Map<string, ListBucket>): string[] {
   const before = ev.before ?? {};
   const after = ev.after ?? {};
   const keys = Array.from(new Set([...Object.keys(before), ...Object.keys(after)]));
@@ -104,11 +106,11 @@ function summarizeEventFields(ev: AuditEvent): string[] {
     const av = after[k];
     if (JSON.stringify(bv) === JSON.stringify(av)) continue;
     const label = FIELD_ZH[k] ?? k;
-    const afterText = formatAuditFieldValue(k, av);
+    const afterText = formatAuditFieldValue(k, av, listMap);
     if (bv === undefined || bv === null || bv === '') {
       lines.push(`${label}：${afterText}`);
     } else {
-      lines.push(`${label}：${formatAuditFieldValue(k, bv)} → ${afterText}`);
+      lines.push(`${label}：${formatAuditFieldValue(k, bv, listMap)} → ${afterText}`);
     }
   }
   return lines.slice(0, 6);
@@ -117,6 +119,8 @@ function summarizeEventFields(ev: AuditEvent): string[] {
 export function AgentView({
   proposals,
   runs,
+  items = [],
+  lists = [],
   agentWritesEnabled,
   onApproveProposal,
   onRejectProposal,
@@ -125,12 +129,25 @@ export function AgentView({
   onJumpToSecurity,
 }: AgentViewProps) {
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [expandedProposals, setExpandedProposals] = useState<Record<string, boolean>>({});
+  const [busyAction, setBusyAction] = useState<{ id: string; kind: 'approve' | 'reject' | 'rollback' } | null>(null);
 
   const pendingProposals = proposals.filter((p) => p.status === 'pending');
+  const itemTitleById = useMemo(() => new Map(items.map((it) => [it.id, it.title])), [items]);
+  const listMap = useMemo(() => new Map(lists.map((l) => [l.slug, l])), [lists]);
 
   function toggleRun(runId: string) {
     setExpandedRuns((prev) => ({ ...prev, [runId]: !prev[runId] }));
+  }
+
+  function resolveOpTitle(op: ChangeProposal['operations'][number]): string {
+    const live = itemTitleById.get(op.itemId);
+    if (live) return live;
+    const beforeTitle = op.beforeSnapshot?.title;
+    if (typeof beforeTitle === 'string' && beforeTitle.trim()) {
+      return beforeTitle === '[private]' ? '私密条目' : beforeTitle;
+    }
+    return '相关事项';
   }
 
   return (
@@ -167,11 +184,20 @@ export function AgentView({
         {pendingProposals.length === 0 ? (
           <div className="quiet-inline-empty">暂无待确认的修改</div>
         ) : (
-          pendingProposals.map((p) => (
+          pendingProposals.map((p) => {
+            const isBusy = busyAction?.id === p.id;
+            const showAll = Boolean(expandedProposals[p.id]);
+            const visibleOps = showAll ? p.operations : p.operations.slice(0, 6);
+            const hiddenCount = Math.max(0, p.operations.length - visibleOps.length);
+            const headerLabel =
+              p.operations.length === 1
+                ? `修改建议 · ${resolveOpTitle(p.operations[0]!)}`
+                : `修改建议 · 共 ${p.operations.length} 项`;
+            return (
             <div key={p.id} className="proposal-row">
               <div className="run-header">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <span style={{ fontWeight: 520, color: 'var(--ink)' }}>{p.operations.length} 项变更</span>
+                  <span style={{ fontWeight: 520, color: 'var(--ink)' }}>{headerLabel}</span>
                   <span className="mono" style={{ fontSize: 11.5, color: 'var(--muted)' }}>
                     {formatRelativeTime(p.createdAt)}
                   </span>
@@ -180,65 +206,80 @@ export function AgentView({
                   <button
                     type="button"
                     className="btn-ink btn-xs"
-                    disabled={busyId === p.id}
+                    disabled={isBusy}
                     onClick={async () => {
-                      setBusyId(p.id);
+                      setBusyAction({ id: p.id, kind: 'approve' });
                       try {
                         await onApproveProposal(p.id);
                       } finally {
-                        setBusyId(null);
+                        setBusyAction(null);
                       }
                     }}
                   >
                     <Check size={12} strokeWidth={2} />
-                    <span>确认应用</span>
+                    <span>{isBusy && busyAction.kind === 'approve' ? '应用中…' : '确认应用'}</span>
                   </button>
                   <button
                     type="button"
                     className="btn-secondary btn-xs"
-                    disabled={busyId === p.id}
+                    disabled={isBusy}
                     onClick={async () => {
-                      setBusyId(p.id);
+                      setBusyAction({ id: p.id, kind: 'reject' });
                       try {
                         await onRejectProposal(p.id);
                       } finally {
-                        setBusyId(null);
+                        setBusyAction(null);
                       }
                     }}
                   >
                     <X size={12} strokeWidth={1.8} />
-                    <span>拒绝</span>
+                    <span>{isBusy && busyAction.kind === 'reject' ? '处理中…' : '拒绝'}</span>
                   </button>
                 </div>
               </div>
 
+              {formatAuditReason(p.agentReason) && (
+                <div className="proposal-reason">说明：{formatAuditReason(p.agentReason)}</div>
+              )}
+
               <div className="proposal-diff-list">
-                {p.operations.map((op, i) => {
+                {visibleOps.map((op, i) => {
                   const entries = Object.entries(op.patch).filter(
                     ([k, v]) => v !== undefined && !SKIPPED_AUDIT_KEYS.has(k)
                   );
                   const before = op.beforeSnapshot ?? {};
                   return (
                     <div key={`${op.itemId}-${i}`} className="proposal-op-block">
+                      {p.operations.length > 1 && (
+                        <div className="proposal-op-title">{resolveOpTitle(op)}</div>
+                      )}
                       {entries.map(([k, v]) => (
                         <div key={k} className="diff-visual-row">
                           <span className="diff-field-name">{FIELD_ZH[k] ?? k}</span>
                           {before[k] !== undefined && before[k] !== null && before[k] !== '' && (
-                            <span className="diff-old">{formatAuditFieldValue(k, before[k])}</span>
+                            <span className="diff-old">{formatAuditFieldValue(k, before[k], listMap)}</span>
                           )}
                           <span className="diff-arrow">→</span>
-                          <span className="diff-new">{formatAuditFieldValue(k, v)}</span>
+                          <span className="diff-new">{formatAuditFieldValue(k, v, listMap)}</span>
                         </div>
                       ))}
                     </div>
                   );
                 })}
-                {formatAuditReason(p.agentReason) && (
-                  <div className="proposal-reason">说明：{formatAuditReason(p.agentReason)}</div>
+                {hiddenCount > 0 && (
+                  <button
+                    type="button"
+                    className="bare-link"
+                    style={{ alignSelf: 'flex-start', fontSize: 12 }}
+                    onClick={() => setExpandedProposals((prev) => ({ ...prev, [p.id]: true }))}
+                  >
+                    展开其余 {hiddenCount} 项
+                  </button>
                 )}
               </div>
             </div>
-          ))
+            );
+          })
         )}
       </section>
 
@@ -284,18 +325,18 @@ export function AgentView({
                     <button
                       type="button"
                       className="ghost-btn"
-                      disabled={busyId === run.runId}
+                      disabled={busyAction?.id === run.runId}
                       onClick={async () => {
-                        setBusyId(run.runId);
+                        setBusyAction({ id: run.runId, kind: 'rollback' });
                         try {
                           await onRollbackRun(run.runId);
                         } finally {
-                          setBusyId(null);
+                          setBusyAction(null);
                         }
                       }}
                     >
                       <RotateCcw size={12} strokeWidth={1.75} />
-                      <span>撤销</span>
+                      <span>{busyAction?.id === run.runId ? '撤销中…' : '撤销'}</span>
                     </button>
                   )}
                 </div>
@@ -304,7 +345,7 @@ export function AgentView({
                   <div className="run-diff-inner">
                     {run.events.map((ev) => {
                       const opKind = ev.op.includes('create') ? 'add' : ev.op.includes('revert') ? 'del' : 'mod';
-                      const fieldLines = summarizeEventFields(ev);
+                      const fieldLines = summarizeEventFields(ev, listMap);
                       const formattedReason = formatAuditReason(ev.reason);
                       return (
                         <div key={ev.eventId} className="diff-line" data-op={opKind}>

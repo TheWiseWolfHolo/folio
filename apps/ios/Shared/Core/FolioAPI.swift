@@ -570,9 +570,13 @@ struct FolioAPI: Sendable {
         try await send("POST", "/items/" + Self.segment(itemId) + "/renew", body: renewal.body(etag: etag))
     }
 
-    func approve(_ proposalId: String) async throws {
-        struct Reply: Decodable { let proposal: ChangeProposal }
-        let _: Reply = try await send("POST", "/proposals/" + Self.segment(proposalId) + "/approve")
+    struct ProposalApproveReply: Decodable, Sendable {
+        let proposal: ChangeProposal
+        let appliedItems: [FolioItem]?
+    }
+
+    func approve(_ proposalId: String) async throws -> ProposalApproveReply {
+        try await send("POST", "/proposals/" + Self.segment(proposalId) + "/approve")
     }
 
     func reject(_ proposalId: String) async throws {

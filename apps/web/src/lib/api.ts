@@ -330,7 +330,7 @@ export const api = {
     }),
 
   approveProposal: (id: string) =>
-    apiFetch<{ ok: boolean; proposal: ChangeProposal }>(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {
+    apiFetch<{ ok: boolean; proposal: ChangeProposal; appliedItems?: FolioItem[] }>(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {
       method: 'POST',
     }),
 

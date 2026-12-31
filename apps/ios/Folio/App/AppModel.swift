@@ -106,7 +106,9 @@ final class AppModel {
     @ObservationIgnored weak var editor: InspectorDraft?
     /// 每次配对或解除配对加一。请求回来时号码变了，结果就作废。
     private(set) var epoch = 0
+    enum ProposalAction: Equatable { case approving, rejecting }
     private(set) var busy: Set<String> = []
+    private(set) var proposalAction: [String: ProposalAction] = [:]
     /// 在后台时不取附件，免得刚清掉又下回来。
     private(set) var isActive = false
 
@@ -461,6 +463,7 @@ final class AppModel {
         wantsRefresh = false
         isRefreshing = false
         busy = []
+        proposalAction = [:]
         awaiting = []
         receipt = nil
         sheet = nil
@@ -1505,12 +1508,40 @@ final class AppModel {
 
     func resolve(_ proposal: ChangeProposal, approve: Bool) async {
         guard let api, busy.insert(proposal.id).inserted else { return }
-        guard let result = await change({
-            if approve { try await api.approve(proposal.id) } else { try await api.reject(proposal.id) }
+        let started = epoch
+        proposalAction[proposal.id] = approve ? .approving : .rejecting
+        Haptics.tap()
+        defer {
+            if started == epoch {
+                busy.remove(proposal.id)
+                proposalAction.removeValue(forKey: proposal.id)
+            }
+        }
+        guard let result = await change({ () async throws -> [FolioItem] in
+            if approve {
+                let reply = try await api.approve(proposal.id)
+                return reply.appliedItems ?? []
+            } else {
+                try await api.reject(proposal.id)
+                return []
+            }
         }) else { return }
-        busy.remove(proposal.id)
-        if case .success = result { snapshot?.pendingProposals.removeAll { $0.id == proposal.id } }
-        finish(result, done: approve ? "已按建议修改" : "已拒绝，内容没有变")
+        switch result {
+        case .success(let appliedItems):
+            snapshot?.pendingProposals.removeAll { $0.id == proposal.id }
+            for item in appliedItems { replace(item) }
+            if approve { Haptics.success() } else { Haptics.tap() }
+            say(approve ? "已按建议修改" : "已拒绝，内容没有变", .done)
+        case .failure(let error):
+            if let apiError = error as? FolioAPIError, apiError.status == 409 || apiError.isConflict {
+                snapshot?.pendingProposals.removeAll { $0.id == proposal.id }
+                Haptics.warning()
+                say(apiError.status == 409 ? "这条建议已经处理过了" : "相关条目刚在别处改过，这条建议已自动作废", .problem)
+                scheduleRefresh()
+            } else {
+                fail(error)
+            }
+        }
     }
 
     func rollback(_ run: AgentRunSummary) async {

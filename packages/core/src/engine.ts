@@ -151,6 +151,115 @@ const requireOneChange: SqlStatement = {
   sql: "INSERT INTO settings(key,value_json,updated_at) SELECT 'workspace_rev',NULL,'' WHERE changes() <> 1",
 };
 
+const PROPOSAL_FIELD_ZH: Record<string, string> = {
+  title: '标题',
+  bodyMd: '备注',
+  firstStep: '第一步',
+  horizon: '时段',
+  listSlug: '清单',
+  status: '状态',
+  kind: '类型',
+  hardDeadlineAt: '截止日期',
+  remindAt: '提醒时间',
+  snoozedUntil: '推迟到',
+  recurrenceRule: '重复',
+  schedule: '排期',
+  energyLevel: '精力',
+  effortMin: '耗时',
+  tags: '标签',
+  aiTags: '标签',
+  visibility: '可见性',
+  wontDoReason: '不做原因',
+  waitingOn: '等待对象',
+};
+
+const PROPOSAL_ENUM_ZH: Record<string, Record<string, string>> = {
+  horizon: { now: '现在', today: '今日', evening: '今晚', soon: '近期', someday: '以后', vault: '资料库' },
+  status: { inbox: '收件箱', open: '待处理', active: '进行中', blocked: '受阻', done: '已完成', wont_do: '不做', archived: '已归档' },
+  kind: { task: '任务', idea: '灵感', reference: '资料', waiting_for: '跟进', project: '项目' },
+  energyLevel: { low: '低', medium: '中', high: '高' },
+  visibility: { standard: '常规', private: '私密' },
+};
+
+const WEEKDAY_ZH = ['', '一', '二', '三', '四', '五', '六', '日'];
+
+function formatSummaryRecurrence(rule: string): string {
+  if (rule === 'daily') return '每天';
+  if (rule === 'weekdays') return '工作日';
+  if (rule.startsWith('weekly:')) {
+    const days = rule.slice(7).split(',').map((d) => WEEKDAY_ZH[Number(d)]).filter(Boolean);
+    return days.length ? `每周${days.join('、')}` : '每周';
+  }
+  if (rule.startsWith('monthly:')) {
+    const d = Number(rule.slice(8));
+    return Number.isFinite(d) ? `每月 ${d} 日` : '每月';
+  }
+  if (rule.startsWith('every_months:')) {
+    const [, n, d] = rule.split(':');
+    const span = n === '3' ? '每季' : n === '6' ? '每半年' : `每 ${n} 月`;
+    return `${span} ${Number(d)} 日`;
+  }
+  if (rule.startsWith('yearly:')) {
+    const m = Number(rule.slice(7, 9));
+    const d = Number(rule.slice(10));
+    return `每年 ${m} 月 ${d} 日`;
+  }
+  if (rule.startsWith('after_done:')) {
+    const n = Number(rule.slice(11));
+    return Number.isFinite(n) ? `完成后隔 ${n} 天` : '完成后重复';
+  }
+  return rule;
+}
+
+function formatProposalValue(field: string, value: unknown, zone: string, listNames: Map<string, string>): string {
+  if (value === null || value === undefined || value === '') return '空';
+  if (value === '[private]') return '私密内容';
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  if (field === 'schedule' && typeof value === 'object') {
+    const s = value as { basis?: string; anchorDate?: string; leadDays?: number | null; reminderLocalTime?: string | null; surfaceMode?: string };
+    if (s.surfaceMode === 'forecast_only') return '仅入账页';
+    const basis = s.basis === 'reminder' ? '按提醒日' : '按截止日';
+    const anchor = s.anchorDate ? ` ${s.anchorDate}` : '';
+    const lead = s.leadDays && s.leadDays > 0 ? `提前 ${s.leadDays} 天` : '当天';
+    const time = s.reminderLocalTime ? ` ${s.reminderLocalTime} 提醒` : '不设提醒';
+    return `${basis}${anchor}，${lead}${time}`;
+  }
+  if (Array.isArray(value)) {
+    return value.length ? value.map((v) => String(v)).join('、') : '空';
+  }
+  const str = String(value);
+  if (PROPOSAL_ENUM_ZH[field]?.[str]) return PROPOSAL_ENUM_ZH[field]![str]!;
+  if (field === 'listSlug') return listNames.get(str) ?? str;
+  if (field === 'effortMin') return `${str} 分钟`;
+  if (field === 'hardDeadlineAt') return str.slice(0, 10);
+  if ((field === 'remindAt' || field === 'snoozedUntil') && validInstant(str)) {
+    return `${localDate(zone, Date.parse(str))} ${localTime(zone, str)}`;
+  }
+  if (field === 'recurrenceRule') return formatSummaryRecurrence(str);
+  if (field === 'bodyMd') {
+    const oneLine = str.replace(/\s+/g, ' ').trim();
+    return oneLine.length > 48 ? `${oneLine.slice(0, 48)}…` : oneLine;
+  }
+  return str;
+}
+
+function formatProposalFieldDiff(
+  field: string,
+  oldVal: unknown,
+  newVal: unknown,
+  zone: string,
+  listNames: Map<string, string>
+): string {
+  const label = PROPOSAL_FIELD_ZH[field] ?? field;
+  const oldEmpty = oldVal === null || oldVal === undefined || oldVal === '';
+  const newEmpty = newVal === null || newVal === undefined || newVal === '';
+  if (newEmpty) return `清空${label}`;
+  const newText = formatProposalValue(field, newVal, zone, listNames);
+  if (oldEmpty) return `${label}设为 ${newText}`;
+  const oldText = formatProposalValue(field, oldVal, zone, listNames);
+  return field === 'title' ? `${label}「${oldText}」→「${newText}」` : `${label} ${oldText} → ${newText}`;
+}
+
 type UpdateResult = { mode: 'applied'; item: FolioItem; runId: string; cancelledTelegramMessageIds: string[]; nextOccurrenceItemId?: string }
   | { mode: 'proposed'; proposal: ChangeProposal };
 type MutationStatement = SqlStatement & { committed?: (seq: number) => void };
@@ -3132,6 +3241,10 @@ export class FolioEngine {
 
     const enrichedOps: ProposalOperation[] = [];
     const summaryLines: string[] = [];
+    const settings = await this.getSettings();
+    const zone = settings.timezone || 'UTC';
+    const listRows = await this.db.all<{ slug: string; name: string }>(`SELECT slug, name FROM lists`);
+    const listNames = new Map(listRows.map((l) => [l.slug, l.name]));
 
     // Deterministically generate human-readable diff summary on server (never trust Agent prose alone!)
     for (const op of input.operations.slice(0, 50)) {
@@ -3149,6 +3262,7 @@ export class FolioEngine {
       }
       const changedFields: string[] = [];
       const beforeSnapshot: Record<string, unknown> = {};
+      const isPrivateTarget = target.visibility === 'private';
       for (const [k, v] of Object.entries(op.patch)) {
         if (v === undefined) continue;
         if (k === 'billing') {
@@ -3159,8 +3273,8 @@ export class FolioEngine {
         }
         const oldVal = (target as unknown as Record<string, unknown>)[k];
         beforeSnapshot[k] = oldVal ?? null;
-        if (JSON.stringify(oldVal) !== JSON.stringify(v)) {
-          changedFields.push(`${k}: ${JSON.stringify(oldVal ?? null)} -> ${JSON.stringify(v)}`);
+        if (JSON.stringify(oldVal) !== JSON.stringify(v) && !isPrivateTarget) {
+          changedFields.push(formatProposalFieldDiff(k, oldVal ?? null, v, zone, listNames));
         }
       }
       enrichedOps.push({
@@ -3170,10 +3284,13 @@ export class FolioEngine {
         patch: op.patch as Record<string, unknown>,
         beforeSnapshot,
       });
-      const safeTitle = target.visibility === 'private' ? '[private]' : target.title;
-      summaryLines.push(
-        `[${op.op}] "${safeTitle}" (${target.id}): ${changedFields.length > 0 ? changedFields.join('; ') : 'no-op'}`
-      );
+      if (isPrivateTarget) {
+        summaryLines.push('私密条目：内容已脱敏');
+      } else {
+        summaryLines.push(
+          `「${target.title}」：${changedFields.length > 0 ? changedFields.join('；') : '无变更'}`
+        );
+      }
     }
 
     const id = prefixedId('prp');
@@ -3269,9 +3386,12 @@ export class FolioEngine {
     const stored = JSON.parse(row.operations_json) as ProposalOperation[];
     if (stored.some(op => op.patch.billing !== undefined)) assertScope(principal, 'billing:write');
     const ops = await this.proposalOperations(OWNER_PRINCIPAL, row.id, stored);
-    // Pre-verify every operation's ETag before mutating anything (fail-closed)
+    // Pre-verify every operation's ETag in parallel before mutating anything (fail-closed)
+    const uniqueItemIds = [...new Set(ops.map((op) => op.itemId))];
+    const preTargets = await Promise.all(uniqueItemIds.map((itemId) => this.getItemDetail(OWNER_PRINCIPAL, itemId)));
+    const targetById = new Map(uniqueItemIds.map((id, i) => [id, preTargets[i]!]));
     for (const op of ops) {
-      const target = await this.getItemDetail(OWNER_PRINCIPAL, op.itemId);
+      const target = targetById.get(op.itemId)!;
       if (op.ifMatchEtag && normalizeEtag(op.ifMatchEtag) !== normalizeEtag(target.etag)) {
         const conflict = await this.db.run(`UPDATE proposals SET status = 'conflicted', resolved_at = ?1 WHERE id = ?2 AND status = 'pending'`, [
           new Date().toISOString(),
@@ -3292,45 +3412,104 @@ export class FolioEngine {
       }
     }
 
-    const appliedItems: FolioItem[] = [];
-    const latestEtagByItem = new Map<string, string>();
-    for (const op of ops) {
-      const effectiveEtag = latestEtagByItem.get(op.itemId) ?? op.ifMatchEtag;
-      const res = await this.updateItem(OWNER_PRINCIPAL, op.itemId, {
-        ...(op.patch as Record<string, unknown>),
-        ifMatchEtag: effectiveEtag,
-        runId: row.run_id,
-        reason: `Approved proposal ${proposalId}`,
-      });
-      if (res.mode === 'applied') {
-        latestEtagByItem.set(op.itemId, res.item.etag);
-        if (!canReadBilling(principal)) delete res.item.billing;
-        appliedItems.push(res.item);
-      }
-    }
-
     const now = new Date().toISOString();
-    const markRes = await this.db.run(
-      `UPDATE proposals SET status = 'approved', resolved_at = ?1 WHERE id = ?2 AND status = 'pending'`,
-      [now, proposalId]
-    );
-    if (markRes.changes !== 1) {
-      throw new FolioError({
-        message: `Proposal '${proposalId}' was concurrently resolved.`,
-        type: 'proposal_not_pending',
-        httpStatus: 409,
-        exitCode: 5,
+    const appliedItems: FolioItem[] = [];
+    if (uniqueItemIds.length === ops.length) {
+      // Fast atomic path: prepare all distinct item updates in parallel and commit in ONE D1 batch.
+      const plans = await Promise.all(
+        ops.map((op) =>
+          this.prepareUpdate(
+            OWNER_PRINCIPAL,
+            op.itemId,
+            {
+              ...(op.patch as Record<string, unknown>),
+              ifMatchEtag: op.ifMatchEtag,
+              runId: row.run_id,
+              reason: `Approved proposal ${proposalId}`,
+            },
+            { skipQuotaGuard: true }
+          )
+        )
+      );
+      const statements: MutationStatement[] = [
+        ...plans.flatMap((plan) => plan.statements),
+        {
+          sql: `UPDATE proposals SET status = 'approved', resolved_at = ?1 WHERE id = ?2 AND status = 'pending'`,
+          params: [now, proposalId],
+        },
+        requireOneChange,
+        this.prepareAudit({
+          principal,
+          runId: row.run_id,
+          entityType: 'proposal',
+          entityId: proposalId,
+          op: 'proposal.approve',
+          before: { status: 'pending' },
+          after: { status: 'approved', appliedCount: plans.length },
+        }),
+      ];
+      try {
+        await this.guardedBatch(statements);
+      } catch (err) {
+        if (err instanceof FolioError && err.httpStatus === 412) {
+          const latest = await this.db.get<{ status: string }>(`SELECT status FROM proposals WHERE id = ?1`, [proposalId]);
+          if (latest && latest.status !== 'pending') {
+            throw new FolioError({
+              message: `Proposal '${proposalId}' was concurrently resolved.`,
+              type: 'proposal_not_pending',
+              httpStatus: 409,
+              exitCode: 5,
+            });
+          }
+        }
+        throw err;
+      }
+      const results = await Promise.all(plans.map((plan) => plan.finish()));
+      for (const res of results) {
+        if (res.mode === 'applied') {
+          if (!canReadBilling(principal)) delete res.item.billing;
+          appliedItems.push(res.item);
+        }
+      }
+    } else {
+      // Fallback when multiple operations in one proposal sequentially touch the same item.
+      const latestEtagByItem = new Map<string, string>();
+      for (const op of ops) {
+        const effectiveEtag = latestEtagByItem.get(op.itemId) ?? op.ifMatchEtag;
+        const res = await this.updateItem(OWNER_PRINCIPAL, op.itemId, {
+          ...(op.patch as Record<string, unknown>),
+          ifMatchEtag: effectiveEtag,
+          runId: row.run_id,
+          reason: `Approved proposal ${proposalId}`,
+        });
+        if (res.mode === 'applied') {
+          latestEtagByItem.set(op.itemId, res.item.etag);
+          if (!canReadBilling(principal)) delete res.item.billing;
+          appliedItems.push(res.item);
+        }
+      }
+      const markRes = await this.db.run(
+        `UPDATE proposals SET status = 'approved', resolved_at = ?1 WHERE id = ?2 AND status = 'pending'`,
+        [now, proposalId]
+      );
+      if (markRes.changes !== 1) {
+        throw new FolioError({
+          message: `Proposal '${proposalId}' was concurrently resolved.`,
+          type: 'proposal_not_pending',
+          httpStatus: 409,
+          exitCode: 5,
+        });
+      }
+      await this.recordAuditAndBumpRev({
+        principal,
+        runId: row.run_id,
+        entityType: 'proposal',
+        entityId: proposalId,
+        op: 'proposal.approve',
+        before: { status: 'pending' },
+        after: { status: 'approved', appliedCount: appliedItems.length },
       });
     }
-    await this.recordAuditAndBumpRev({
-      principal,
-      runId: row.run_id,
-      entityType: 'proposal',
-      entityId: proposalId,
-      op: 'proposal.approve',
-      before: { status: 'pending' },
-      after: { status: 'approved', appliedCount: appliedItems.length },
-    });
 
     return {
       proposal: {
