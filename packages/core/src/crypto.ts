@@ -425,7 +425,14 @@ export async function decryptBackupEnvelope<T = unknown>(
       throw new Error('Backup integrity SHA-256 mismatch');
     }
   }
-  return JSON.parse(plaintext) as T;
+  const payload: unknown = JSON.parse(plaintext);
+  if (payload && typeof payload === 'object' && 'schemaVersion' in payload &&
+      (payload.schemaVersion === 1 || payload.schemaVersion === 2) && 'items' in payload && Array.isArray(payload.items)) {
+    for (const item of payload.items as unknown[]) {
+      if (item && typeof item === 'object' && !('remindTier' in item)) Object.assign(item, { remindTier: 'standard' });
+    }
+  }
+  return payload as T;
 }
 
 /**

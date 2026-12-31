@@ -1,5 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
+import { briefingMessage } from './briefing.js';
 import { snooze, TelegramBot, type TelegramEnv } from './telegram.js';
 import {
   assertAnyReadScope,
@@ -14,7 +15,7 @@ import {
   listCapabilityTokens,
   MAX_ATTACHMENT_BYTES,
   OWNER_PRINCIPAL,
-  ReminderTimeSchema,
+  ReminderTimeSchema, RHYTHM_KEYS, SNOOZE_PRESETS,
   DateOnlySchema, WindowDaysSchema,
   revokeCapabilityToken,
   sha256Hex,
@@ -690,7 +691,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
   app.post('/api/v1/reminders/:itemId/snooze', async c => {
     const principal = await deviceOwner(c);
     const input = z.union([
-      z.object({ preset: z.enum(['1h', 'tonight', 'tomorrow_9am']) }).strict(),
+      z.object({ preset: z.enum(SNOOZE_PRESETS) }).strict(),
       z.object({ remindAt: ReminderTimeSchema }).strict(),
     ]).parse(await c.req.json());
     const ifMatch = c.req.header('if-match') ?? undefined;
@@ -701,7 +702,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
   app.post('/api/v1/items/carryover', async c => {
     const principal = await deviceOwner(c);
     const { action, itemIds } = z.object({
-      action: z.enum(['keep_today', 'defer_soon', 'defer_someday']),
+      action: z.enum(['keep_today', 'defer_soon', 'defer_someday', 'tomorrow']),
       itemIds: z.array(z.string().min(1).max(64)).optional(),
     }).parse(await c.req.json());
     const items = await engine.carryover(principal, action, itemIds);
@@ -710,14 +711,36 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
 
   app.get('/api/v1/push/status', async c => {
     await deviceOwner(c);
+    const { dayStartTime, eveningTime, morningBriefingEnabled, eveningBriefingEnabled, briefingChannel } = await engine.getSettings();
+    const recentBriefings = await engine.db.all(
+      `SELECT id,workspace_date AS workspaceDate,kind,channel,state,external_message_id AS externalMessageId,
+        lease_until AS leaseUntil,attempts,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt
+       FROM briefing_deliveries ORDER BY updated_at DESC,id DESC LIMIT 10`);
     const recentDeliveries = await engine.db.all(
       `SELECT channel,state,attempts,remind_at AS remindAt,updated_at AS updatedAt,last_error AS lastError
        FROM reminder_deliveries ORDER BY updated_at DESC LIMIT 20`);
     return c.json({
+      rhythm: { dayStartTime, eveningTime, morningBriefingEnabled, eveningBriefingEnabled, briefingChannel },
+      recentBriefings,
       ok: true, telegramConfigured: Boolean(deps.telegram?.TELEGRAM_BOT_TOKEN),
       telegramChatBound: Boolean(deps.telegram?.TELEGRAM_CHAT_ID),
       webhookConfigured: Boolean(deps.telegram?.TELEGRAM_WEBHOOK_SECRET), recentDeliveries,
     });
+  });
+
+  app.post('/api/v1/push/briefing/test', async c => {
+    await deviceOwner(c);
+    const { kind } = z.object({ kind: z.enum(['morning', 'evening']) }).strict().parse(await c.req.json());
+    if (!telegram.configured) return c.json({ ok: false, error: { type: 'telegram_unconfigured' } }, 503);
+    const { timezone } = await engine.getSettings();
+    const sample = await briefingMessage(engine, kind, timezone, Date.now(), true);
+    if (!sample) throw new Error('Expected a test briefing');
+    try {
+      await telegram.send(sample.text, sample.markup);
+      return c.json({ ok: true });
+    } catch {
+      return c.json({ ok: false, error: { type: 'telegram_unavailable' } }, 502);
+    }
   });
 
   app.post('/api/v1/push/test', async c => {
@@ -924,12 +947,14 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
   app.post('/api/v1/tokens', async (c) => {
     const principal = await resolvePrincipal(c);
     assertHumanOnly(principal!, 'tokens:admin');
-    const body = (await c.req.json()) as { scopes?: string[]; kind?: string; [k: string]: unknown };
-    // Prevent privilege escalation: a narrow PAT with `tokens:admin` can NEVER mint scopes it does not hold itself
+    const body = (await c.req.json()) as { scopes?: string[]; kind?: string; writeMode?: string; [k: string]: unknown };
+    // Prevent privilege escalation: a narrow PAT with `tokens:admin` can NEVER mint scopes or writeModes broader than itself
     if (!isOwnerPrincipal(principal!)) {
       const requested = Array.isArray(body.scopes) ? body.scopes : [];
       const escalated = requested.filter((s) => !principal!.scopes.has(s as never));
-      if (body.kind === 'pat' || escalated.length > 0) {
+      const escalatedMode = body.writeMode === 'direct_full' ||
+        (principal!.writeMode === 'propose_only' && body.writeMode !== 'propose_only' && body.writeMode !== 'read_only');
+      if (body.kind === 'pat' || escalated.length > 0 || escalatedMode) {
         throw new FolioError({
           message: 'Cannot mint a token with broader privileges than the issuing principal.',
           type: 'privilege_escalation_blocked',
@@ -969,6 +994,7 @@ export function createFolioApp(deps: FolioAppDeps): Hono {
     const principal = await resolvePrincipal(c);
     const body = await c.req.json();
     const settings = await engine.updateSettings(principal!, body);
+    if (['timezone', ...Object.keys(RHYTHM_KEYS)].some(key => Object.hasOwn(body, key))) await deps.reschedule?.();
     return c.json({ ok: true, settings });
   });
 

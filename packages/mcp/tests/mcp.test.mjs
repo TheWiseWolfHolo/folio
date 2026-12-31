@@ -348,3 +348,44 @@ test('MCP v2: scoped agenda, billing, groups, protected proposals and atomic org
   await db.run('DROP TRIGGER reject_second');
   assert.equal((await call('organize_tasks', { updates })).count, 2);
 });
+
+test('MCP v2.1 tier schemas, direct triage, protected proposals and workspace rhythm', async t => {
+  const db = new NodeSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  await runMigrations(db);
+  const engine = new FolioEngine({ db });
+  const pepper = randomHex(32);
+  const { plaintextToken } = await createCapabilityToken(db, pepper, { name: 'Agent', kind: 'agt',
+    scopes: ['tasks:read','tasks:organize','tasks:create','capture:read','proposals:create'] });
+  const principal = await authenticateBearerToken(db, pepper, plaintextToken, { surface: 'mcp' });
+  const server = createFolioMcpServer(engine, principal);
+  const client = new Client({ name: 'test', version: '2.1' });
+  const [a,b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  t.after(async () => { await client.close(); await server.close(); });
+  const call = async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  const { tools } = await client.listTools();
+  const fields = name => tools.find(tool => tool.name === name).inputSchema.properties;
+  for (const schema of [fields('triage_capture').items.items.properties, fields('organize_tasks'),
+    fields('organize_tasks').updates.items.properties, fields('propose_changes').operations.items.properties.patch.properties]) {
+    assert.deepEqual(schema.remindTier.enum, ['passive','standard','alarm']);
+  }
+  const rhythm = { dayStartTime: '10:10', eveningTime: '20:20', morningBriefingEnabled: false,
+    eveningBriefingEnabled: true, briefingChannel: 'telegram' };
+  await engine.updateSettings(OWNER_PRINCIPAL, rhythm);
+  const { capture } = await engine.appendCapture(OWNER_PRINCIPAL, { rawText: 'alarm' });
+  const result = await call('triage_capture', { captureId: capture.id,
+    items: [{ title: 'alarm', remindAt: '2031-02-02T00:00Z', remindTier: 'alarm' }] });
+  const [created] = result.createdItems;
+  assert.equal(created.remindTier, 'alarm');
+  const snap = await call('get_context_snapshot');
+  for (const [key, value] of Object.entries(rhythm)) assert.equal(snap[key], value);
+  assert.equal(snap.todayItems[0].remindTier, 'alarm');
+  const batch = await call('organize_tasks', { updates: [{ itemId: created.id, ifMatchEtag: created.etag, remindTier: 'passive' }] });
+  assert.equal(batch.results[0].remindTier, 'passive');
+  const { item } = await engine.updateItem(OWNER_PRINCIPAL, created.id, { remindTier: 'standard' });
+  const target = { itemId: item.id, ifMatchEtag: item.etag };
+  assert.equal((await call('organize_tasks', { ...target, remindTier: 'alarm' })).mode, 'proposed');
+  const proposal = await call('propose_changes', { operations: [{ ...target, op: 'update_item', patch: { remindTier: 'passive' } }] });
+  assert.match(proposal.proposal.serverDiffSummary, /常规.*静默/);
+});

@@ -51,7 +51,7 @@ import {
   TriageCaptureInputSchema,
   UpdateItemInputSchema,
   UpdateListInputSchema,
-  UpdateSettingsInputSchema,
+  UpdateSettingsInputSchema, RHYTHM_DEFAULTS, RHYTHM_KEYS,
   type AgentAnnotation,
   type AgentRunSummary,
   type AttachmentKind,
@@ -162,6 +162,7 @@ const PROPOSAL_FIELD_ZH: Record<string, string> = {
   kind: '类型',
   hardDeadlineAt: '截止日期',
   remindAt: '提醒时间',
+  remindTier: '提醒级别',
   snoozedUntil: '推迟到',
   recurrenceRule: '重复',
   schedule: '排期',
@@ -180,6 +181,7 @@ const PROPOSAL_ENUM_ZH: Record<string, Record<string, string>> = {
   kind: { task: '任务', idea: '灵感', reference: '资料', waiting_for: '跟进', project: '项目' },
   energyLevel: { low: '低', medium: '中', high: '高' },
   visibility: { standard: '常规', private: '私密' },
+  remindTier: { passive: '静默', standard: '常规', alarm: '闹钟' },
 };
 
 const WEEKDAY_ZH = ['', '一', '二', '三', '四', '五', '六', '日'];
@@ -282,6 +284,7 @@ interface ItemRow {
   hard_deadline_at: string | null;
   remind_at: string | null;
   remind_origin: FolioItem['remindOrigin'];
+  remind_tier: FolioItem['remindTier'];
   recurrence_rule: string | null;
   recurrence_series_id: string | null;
   recurrence_seq: number | null;
@@ -645,7 +648,7 @@ export class FolioEngine {
       schedule: this.parseStoredSchedule(row.schedule_json),
       ...(row.billing_payload ? { billing: await this.readBilling(row.id, row.billing_payload, row.billing_encrypted!) } : {}),
       remindAt: row.remind_at,
-      remindOrigin: row.remind_origin,
+      remindTier: row.remind_tier, remindOrigin: row.remind_origin,
       recurrenceRule: row.recurrence_rule,
       recurrenceSeriesId: row.recurrence_series_id,
       recurrenceSeq: row.recurrence_seq,
@@ -844,6 +847,10 @@ export class FolioEngine {
   private parseSettings(rows: SettingRow[]) {
     const map = new Map(rows.map((r) => [r.key, JSON.parse(r.value_json) as unknown]));
     const settings: WorkspaceSettings = {
+      ...RHYTHM_DEFAULTS,
+      ...UpdateSettingsInputSchema.parse(Object.fromEntries(
+        Object.entries(RHYTHM_KEYS).filter(([, column]) => map.has(column)).map(([key, column]) => [key, map.get(column)]),
+      )),
       agentWritesEnabled: Boolean(map.get('agent_writes_enabled') ?? true),
       timezone: String(map.get('timezone') ?? 'Asia/Shanghai'),
       todayCapacityLimit: Number(map.get('today_capacity_limit') ?? 5),
@@ -856,17 +863,18 @@ export class FolioEngine {
   }
 
   private snapshotVersionRows() {
-    return this.db.all<SettingRow>("SELECT key, value_json FROM settings WHERE key IN ('workspace_rev','timezone')");
+    return this.db.all<SettingRow>("SELECT key, value_json FROM settings WHERE key IN ('workspace_rev','timezone','day_start_time')");
   }
 
-  async getSnapshotEtag(principal: AuthPrincipal, state?: { rev: number; settings: WorkspaceSettings; workspaceDate?: string }): Promise<string> {
+  async getSnapshotEtag(principal: AuthPrincipal, state?: { rev: number; settings: WorkspaceSettings; workspaceDate?: string }, now = Date.now()): Promise<string> {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
     const { rev, settings } = state ?? this.parseSettings(await this.snapshotVersionRows());
-    const date = state?.workspaceDate ?? localDate(settings.timezone);
+    const date = state?.workspaceDate ?? localDate(settings.timezone, now);
+    const opened = now >= Date.parse(atLocalTime(date, settings.timezone, settings.dayStartTime));
     // Runs and proposals can differ even between tokens with identical grants.
     const scope = await sha256Hex(JSON.stringify([
-      2, isOwnerPrincipal(principal), principal.tokenId, [...principal.scopes].sort(), [...principal.allowedLists].sort(),
-      settings.timezone, settings.encryptionEnabled, settings.r2ArchiveConfigured,
+      '2.1', isOwnerPrincipal(principal), principal.tokenId, [...principal.scopes].sort(), [...principal.allowedLists].sort(),
+      settings.timezone, opened, settings.encryptionEnabled, settings.r2ArchiveConfigured,
     ]));
     return `"snap:${rev}:${date}:${scope.slice(0, 32)}"`;
   }
@@ -891,6 +899,9 @@ export class FolioEngine {
     }
     if (patch.focusMode) updates.push(['focus_mode', patch.focusMode]);
     if (patch.timezone) updates.push(['timezone', patch.timezone]);
+    for (const key of Object.keys(RHYTHM_KEYS) as (keyof typeof RHYTHM_KEYS)[]) {
+      if (patch[key] !== undefined) updates.push([RHYTHM_KEYS[key], patch[key]]);
+    }
     if (typeof patch.staleDaysThreshold === 'number') {
       updates.push(['stale_days_threshold', Math.max(1, Math.min(60, Math.round(patch.staleDaysThreshold)))]);
     }
@@ -1840,7 +1851,7 @@ export class FolioEngine {
 
     const input = CreateItemInputSchema.parse(rawInput);
     if (input.billing !== undefined) assertScope(principal, 'billing:write');
-    if (input.remindAt || input.recurrenceRule || input.schedule) assertScope(principal, 'tasks:organize');
+    if (input.remindAt || input.remindTier || input.recurrenceRule || input.schedule) assertScope(principal, 'tasks:organize');
     await this.assertRunIdOwnership(principal, input.runId);
     const { aiHidden } = await this.assertListAccessible(principal, input.listSlug);
 
@@ -1938,13 +1949,13 @@ export class FolioEngine {
           visibility, encrypted, tags_json, ai_tags_json, contexts_json,
           source_capture_id, source_quote, source_span_start, source_span_end,
           authored_by, sort_rank, version, etag, created_by_actor_id, created_at, moved_at, updated_at, completed_at,
-          remind_origin, recurrence_rule, recurrence_series_id, recurrence_seq, schedule_json
+          remind_origin, recurrence_rule, recurrence_series_id, recurrence_seq, schedule_json, remind_tier
         ) VALUES (
           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
           ?10, ?11, ?12, ?13, ?14, ?15, ?16,
           ?17, ?18, ?19, ?20, ?21,
           ?22, ?23, ?24, ?25,
-          ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39
+          ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40
         )`,
         params: [
           id,
@@ -1981,11 +1992,11 @@ export class FolioEngine {
           now,
           now,
           completedAt,
-          input.remindAt || input.schedule ? authoredBy : 'human',
+          authoredBy,
           input.recurrenceRule ?? null,
           input.recurrenceRule ? prefixedId('rec') : null,
           input.recurrenceRule ? 1 : null,
-          input.schedule ? JSON.stringify(input.schedule) : null,
+          input.schedule ? JSON.stringify(input.schedule) : null, input.remindTier ?? 'standard',
         ],
       },
     ];
@@ -2061,6 +2072,7 @@ export class FolioEngine {
           horizon: input.horizon,
           listSlug: input.listSlug,
           status: input.status,
+          remindTier: item.remindTier,
           sourceCaptureId: input.sourceCaptureId ?? null,
           ...(input.billing ? { billingChanged: true } : {}),
         },
@@ -2099,7 +2111,7 @@ export class FolioEngine {
     // Private captures ALWAYS propagate private visibility to derived items so private content never leaks.
     for (const itemSpec of input.items) {
       if (itemSpec.billing !== undefined) assertScope(principal, 'billing:write');
-      if (itemSpec.remindAt || itemSpec.recurrenceRule || itemSpec.schedule) assertScope(principal, 'tasks:organize');
+      if (itemSpec.remindAt || itemSpec.remindTier || itemSpec.recurrenceRule || itemSpec.schedule) assertScope(principal, 'tasks:organize');
       const { aiHidden } = await this.assertListAccessible(principal, itemSpec.listSlug);
       const effectiveVisibility: Visibility =
         capture.visibility === 'private' || itemSpec.visibility === 'private' || aiHidden ? 'private' : 'standard';
@@ -2521,12 +2533,12 @@ export class FolioEngine {
         snoozed_until, waiting_on, energy_level, effort_min, stance, confidence,
         visibility, encrypted, tags_json, ai_tags_json, contexts_json,
         source_capture_id, source_quote, source_span_start, source_span_end, authored_by,
-        sort_rank, etag, created_by_actor_id, created_at, moved_at, updated_at, hard_deadline_at, schedule_json
+        sort_rank, etag, created_by_actor_id, created_at, moved_at, updated_at, hard_deadline_at, schedule_json, remind_tier
       ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9, ?10, ?11, ?12,
         COALESCE((SELECT MAX(recurrence_seq) FROM items WHERE recurrence_series_id = ?12), ?13) + 1,
         ?14, ?15, ?16, ?17, stance, confidence, ?18, ?19, ?20, ?21, contexts_json,
         source_capture_id, ?22, source_span_start, source_span_end, ?23,
-        sort_rank, ?24, ?28, ?25, ?25, ?25, ?29, ?30
+        sort_rank, ?24, ?28, ?25, ?25, ?25, ?29, ?30, ?31
         FROM items WHERE id = ?26 AND version = ?27
         AND NOT EXISTS (SELECT 1 FROM items WHERE recurrence_series_id = ?12 AND id <> ?26
           AND status NOT IN ('done','wont_do','archived'))`,
@@ -2537,7 +2549,7 @@ export class FolioEngine {
         target.startsAt, item.waitingOn, item.energyLevel, item.effortMin, item.visibility,
         item.visibility === 'private' ? 1 : 0, JSON.stringify(item.tags), JSON.stringify(item.aiTags),
         await encrypt('source_quote', item.sourceQuote), item.authoredBy, makeEtag(id, 1), now, item.id, item.version,
-        creatorActorId, target.hardDeadlineAt, this.safeScheduleJson(schedule),
+        creatorActorId, target.hardDeadlineAt, this.safeScheduleJson(schedule), item.remindTier,
       ],
     };
     const statements = [insert, requireOneChange];
@@ -2547,17 +2559,24 @@ export class FolioEngine {
     return { id, statements, horizon };
   }
 
-  private async reminderChanged(current: FolioItem, remindAt: string | null, status: ItemStatus) {
+  private async reminderChanged(current: FolioItem, remindAt: string | null, status: ItemStatus,
+    remindTier = current.remindTier, becamePrivate = false) {
     const closed = (s: ItemStatus) => ['done', 'archived', 'wont_do'].includes(s);
-    if (remindAt === current.remindAt && closed(status) === closed(current.status)) return [];
+    const cancel = !!current.remindAt && (becamePrivate || (remindTier === 'passive' && current.remindTier !== 'passive'));
+    if (!cancel && remindAt === current.remindAt && closed(status) === closed(current.status)) {
+      if (remindTier !== current.remindTier && remindAt && !closed(status)) {
+        await this.onReminderChange?.({ messageIds: [], reason: 'schedule' });
+      }
+      return [];
+    }
     const messages = current.remindAt && !closed(current.status)
       ? await this.db.all<{ external_message_id: string }>(
         `SELECT external_message_id FROM reminder_deliveries WHERE item_id = ?1 AND remind_at = ?2
-         AND channel = 'telegram' AND external_message_id IS NOT NULL`, [current.id, current.remindAt])
+         AND channel IN ('telegram','telegram_nudge') AND external_message_id IS NOT NULL ORDER BY channel`, [current.id, current.remindAt])
       : [];
     const messageIds = messages.map(row => row.external_message_id);
     await this.onReminderChange?.({
-      messageIds, reason: status === 'done' ? 'done' : closed(status) || !remindAt ? 'cancelled'
+      messageIds, reason: cancel ? 'cancelled' : status === 'done' ? 'done' : closed(status) || !remindAt ? 'cancelled'
         : current.remindAt ? 'snoozed' : 'schedule',
     });
     return messageIds;
@@ -2612,7 +2631,7 @@ export class FolioEngine {
 
   private async prepareUpdate(
     principal: AuthPrincipal, itemId: string, rawPatch: unknown,
-    opts?: { skipQuotaGuard?: boolean; refreshMovedAt?: boolean; renewal?: RenewItemInput }
+    opts?: { skipQuotaGuard?: boolean; refreshMovedAt?: boolean; planStartAt?: string; renewal?: RenewItemInput }
   ): Promise<Prepared<UpdateResult>> {
     const patch = UpdateItemInputSchema.parse(rawPatch);
     if (patch.billing !== undefined) {
@@ -2636,6 +2655,7 @@ export class FolioEngine {
       patch.listSlug !== undefined ||
       patch.hardDeadlineAt !== undefined ||
       patch.remindAt !== undefined ||
+      patch.remindTier !== undefined ||
       patch.recurrenceRule !== undefined ||
       patch.schedule !== undefined ||
       patch.billing !== undefined ||
@@ -2761,30 +2781,40 @@ export class FolioEngine {
       if (patch.schedule && patch.hardDeadlineAt === undefined) nextHardDeadline ??= schedule.anchorDate;
       if (nextHardDeadline && patch.remindAt === undefined) nextRemindAt = scheduledReminder(nextHardDeadline, schedule);
     }
-    const remindOrigin = nextRemindAt === current.remindAt && (patch.remindAt === undefined || !isOwner)
-      ? current.remindOrigin : isOwner ? 'human' : 'agent';
+    const remindTier = patch.remindTier ?? current.remindTier;
+    const remindOrigin = isOwner && (patch.remindAt !== undefined || patch.remindTier !== undefined || nextRemindAt !== current.remindAt)
+      ? 'human' : current.remindOrigin;
     const generate = !!opts?.renewal && !opts.renewal.stopRenewing;
     const series = rule || generate ? current.recurrenceSeriesId ?? prefixedId('rec')
       : patch.recurrenceRule === undefined ? current.recurrenceSeriesId : null;
     const seq = series ? current.recurrenceSeq ?? 1 : null;
-    const nextSnoozedUntil = patch.snoozedUntil !== undefined ? patch.snoozedUntil : current.snoozedUntil;
+    const deferred = (isOwner || principal.writeMode === 'direct_full') && !opts?.planStartAt && current.movedAt > now;
+    let resumeToday = deferred && (patch.horizon === 'today' || patch.horizon === 'now' || patch.horizon === 'evening');
+    if (deferred && !resumeToday && nextRemindAt && (patch.remindAt !== undefined || nextRemindAt !== current.remindAt)) {
+      const { timezone } = await this.getSettings();
+      resumeToday = instantDate(timezone, nextRemindAt) === localDate(timezone, Date.parse(now));
+    }
+    // Recurring items use snoozedUntil as the occurrence cursor, independent of carryover.
+    const nextSnoozedUntil = patch.snoozedUntil !== undefined ? patch.snoozedUntil
+      : resumeToday && !rule ? null : current.snoozedUntil;
     // Review effective values, including changes derived from billing and schedule.
-    const humanReminder = current.remindAt !== null && current.remindOrigin === 'human';
     const hasBilling = !!current.billing || (patch.billing === undefined && !!billing) ||
       (!isOwner && !canReadBilling(principal) &&
-      (patch.billing !== undefined || patch.snoozedUntil !== undefined || patch.recurrenceRule !== undefined) &&
+      (patch.billing !== undefined || patch.snoozedUntil !== undefined || patch.recurrenceRule !== undefined || patch.remindTier !== undefined) &&
       !!await this.db.get('SELECT 1 FROM item_billing WHERE item_id=?1', [itemId]));
-    const protectedSchedule = current.authoredBy === 'human' || humanReminder || hasBilling;
+    const protectedSchedule = current.authoredBy === 'human' || current.remindOrigin === 'human' || hasBilling;
     const deadlineChanged = nextHardDeadline !== current.hardDeadlineAt;
     const scheduleChanged = schedule !== current.schedule && JSON.stringify(schedule) !== JSON.stringify(current.schedule);
     const touchesSensitiveHumanField = deadlineChanged ||
+      (remindTier !== current.remindTier && (protectedSchedule ||
+        !!current.schedule || !!current.recurrenceRule || current.hardDeadlineAt !== null)) ||
       (current.authoredBy === 'human' && (nextTitle !== current.title || nextBodyMd !== current.bodyMd)) ||
       (protectedSchedule && (patch.billing !== undefined || nextRemindAt !== current.remindAt ||
         rule !== current.recurrenceRule || nextSnoozedUntil !== current.snoozedUntil)) ||
       (scheduleChanged && (protectedSchedule || !!current.schedule || !!current.remindAt || !!current.recurrenceRule || current.hardDeadlineAt !== null)) ||
       ((current.schedule !== null || current.hardDeadlineAt !== null) && rule !== current.recurrenceRule);
 
-    if (!isOwner && (principal.writeMode === 'propose_only' || touchesSensitiveHumanField)) {
+    if (!isOwner && (principal.writeMode === 'propose_only' || (principal.writeMode !== 'direct_full' && touchesSensitiveHumanField))) {
       const { ifMatchEtag: _e, runId: _r, reason: _rsn, ...proposedPatch } = patch;
       const proposal = await this.prepareProposal(
         principal,
@@ -2836,8 +2866,9 @@ export class FolioEngine {
         ? 'human'
         : current.authoredBy;
 
-    const nextMovedAt = opts?.refreshMovedAt || nextListSlug !== current.listSlug || nextHorizon !== current.horizon
-      ? now : current.movedAt;
+    // Re-selecting Today explicitly releases a future carryover even when the horizon is unchanged.
+    const nextMovedAt = opts?.planStartAt ?? (resumeToday || opts?.refreshMovedAt || nextListSlug !== current.listSlug || nextHorizon !== current.horizon
+      ? now : current.movedAt);
     const nextCompletedAt =
       nextStatus === 'done'
         ? current.completedAt ?? now
@@ -2871,7 +2902,7 @@ export class FolioEngine {
            tags_json = ?17, ai_tags_json = ?18, source_quote = ?19, authored_by = ?20,
            version = ?21, etag = ?22, rollover_count = ?23, wont_do_reason = ?24,
            moved_at = ?25, updated_at = ?26, completed_at = ?27, remind_origin = ?30,
-           recurrence_rule = ?31, recurrence_series_id = ?32, recurrence_seq = ?33, schedule_json = ?34
+           recurrence_rule = ?31, recurrence_series_id = ?32, recurrence_seq = ?33, schedule_json = ?34, remind_tier = ?35
        WHERE id = ?28 AND version = ?29`,
       params: [
         nextKind,
@@ -2903,7 +2934,7 @@ export class FolioEngine {
         nextCompletedAt,
         current.id,
         current.version,
-        remindOrigin, rule, series, seq, this.safeScheduleJson(schedule),
+        remindOrigin, rule, series, seq, this.safeScheduleJson(schedule), remindTier,
       ],
     };
     let occurrence: { id: string; statements: SqlStatement[]; horizon: Horizon } | undefined;
@@ -2911,7 +2942,7 @@ export class FolioEngine {
       occurrence = await this.prepareOccurrence({
         ...current, billing: billing ?? undefined, schedule, hardDeadlineAt: nextHardDeadline,
         title: nextTitle, bodyMd: nextBodyMd, aiSummary: nextAiSummary, firstStep: nextFirstStep,
-        kind: nextKind, horizon: nextHorizon, listSlug: nextListSlug, remindAt: nextRemindAt, remindOrigin,
+        kind: nextKind, horizon: nextHorizon, listSlug: nextListSlug, remindAt: nextRemindAt, remindOrigin, remindTier,
         waitingOn: nextWaitingOn, energyLevel: nextEnergy, effortMin: nextEffort, visibility: nextVisibility,
         tags: nextTags, aiTags: nextAiTags, authoredBy: nextAuthoredBy,
       }, rule, series, seq, now, principal.actorId, opts?.renewal);
@@ -2930,7 +2961,7 @@ export class FolioEngine {
         )
       : [];
     if (reopeningRecurring) {
-      cas.sql += ` AND NOT EXISTS (SELECT 1 FROM items other WHERE other.recurrence_series_id=?35
+      cas.sql += ` AND NOT EXISTS (SELECT 1 FROM items other WHERE other.recurrence_series_id=?36
         AND other.id<>?28 AND other.status NOT IN ('done','wont_do','archived'))`;
       cas.params!.push(current.recurrenceSeriesId);
     }
@@ -2945,13 +2976,23 @@ export class FolioEngine {
 
     const statements: SqlStatement[] = [...(occurrence?.statements ?? []),
       ...reopenArchiveStmts.flatMap(stmt => [stmt, requireOneChange]), cas, requireOneChange];
+    let auditBeforeBilling: { payload: string; encrypted: number } | null | undefined;
+    let auditAfterBilling: { payload: string; encrypted: number } | null | undefined;
     if (patch.billing !== undefined || (shouldEncrypt && !current.encrypted && billing)) {
-      statements.push(await this.billingWrite(itemId, billing ?? null, now));
+      const prevRow = patch.billing !== undefined
+        ? await this.db.get<{ payload: string; encrypted: number }>('SELECT payload, encrypted FROM item_billing WHERE item_id=?1', [itemId])
+        : undefined;
+      const bStmt = await this.billingWrite(itemId, billing ?? null, now);
+      statements.push(bStmt);
+      if (patch.billing !== undefined && (!prevRow || prevRow.encrypted === 1)) {
+        auditBeforeBilling = prevRow ? { payload: prevRow.payload, encrypted: 1 } : null;
+        auditAfterBilling = billing ? { payload: String(bStmt.params![1]), encrypted: 1 } : null;
+      }
     }
     const changed = { ...current, title: nextTitle, bodyMd: nextBodyMd, aiSummary: nextAiSummary, firstStep: nextFirstStep,
       visibility: nextVisibility, listSlug: nextListSlug, hardDeadlineAt: nextHardDeadline, remindAt: nextRemindAt,
       tags: nextTags, aiTags: nextAiTags, recurrenceRule: rule, recurrenceSeriesId: series, recurrenceSeq: seq,
-      schedule, status: nextStatus, horizon: nextHorizon, remindOrigin, energyLevel: nextEnergy,
+      schedule, status: nextStatus, horizon: nextHorizon, remindOrigin, remindTier, energyLevel: nextEnergy,
       effortMin: nextEffort, wontDoReason: nextWontDoReason };
     statements.push(...await this.itemIndexStatements(changed));
     if (occurrence) statements.push(this.prepareAudit({
@@ -2959,6 +3000,14 @@ export class FolioEngine {
       after: { status: 'open', horizon: occurrence.horizon, autoGeneratedRecurrence: true },
       summary: 'Created next occurrence',
     }));
+    const redactAudit = current.visibility === 'private' || nextVisibility === 'private' || listMeta.aiHidden;
+    const bodyChanged = nextBodyMd !== current.bodyMd;
+    const aiSummaryChanged = nextAiSummary !== current.aiSummary;
+    const firstStepChanged = nextFirstStep !== current.firstStep;
+    const kindChanged = nextKind !== current.kind;
+    const waitingOnChanged = nextWaitingOn !== current.waitingOn;
+    const rolloverChanged = nextRollover !== current.rolloverCount;
+    const aiTagsChanged = JSON.stringify(nextAiTags) !== JSON.stringify(current.aiTags);
     statements.push(this.prepareAudit({
       principal,
       runId,
@@ -2966,34 +3015,51 @@ export class FolioEngine {
       entityId: current.id,
       op: nextStatus === 'done' && current.status !== 'done' ? 'item.complete' : 'item.update',
       before: {
-        title: current.visibility === 'private' || nextVisibility === 'private' ? '[private]' : current.title,
+        title: redactAudit ? '[private]' : current.title,
+        ...(bodyChanged ? { bodyMd: redactAudit ? '[private]' : current.bodyMd } : {}),
+        ...(aiSummaryChanged ? { aiSummary: redactAudit ? '[private]' : current.aiSummary } : {}),
+        ...(firstStepChanged ? { firstStep: redactAudit ? '[private]' : current.firstStep } : {}),
+        ...(kindChanged ? { kind: current.kind } : {}),
+        ...(waitingOnChanged ? { waitingOn: redactAudit ? '[private]' : current.waitingOn } : {}),
+        ...(rolloverChanged ? { rolloverCount: current.rolloverCount } : {}),
+        ...(auditBeforeBilling !== undefined ? { billingState: auditBeforeBilling } : {}),
         status: current.status,
         horizon: current.horizon,
+        movedAt: current.movedAt, snoozedUntil: current.snoozedUntil,
         listSlug: current.listSlug,
         hardDeadlineAt: current.hardDeadlineAt, schedule: current.schedule,
-        remindAt: current.remindAt, remindOrigin: current.remindOrigin, recurrenceRule: current.recurrenceRule,
+        remindAt: current.remindAt, remindOrigin: current.remindOrigin, remindTier: current.remindTier, recurrenceRule: current.recurrenceRule,
         recurrenceSeriesId: current.recurrenceSeriesId, recurrenceSeq: current.recurrenceSeq,
         energyLevel: current.energyLevel,
         effortMin: current.effortMin,
         tags: current.tags,
+        ...(aiTagsChanged ? { aiTags: current.aiTags } : {}),
         wontDoReason: current.wontDoReason,
       },
       after: {
-        title: changed.visibility === 'private' ? '[private]' : changed.title,
+        title: redactAudit ? '[private]' : changed.title,
+        ...(bodyChanged ? { bodyMd: redactAudit ? '[private]' : changed.bodyMd } : {}),
+        ...(aiSummaryChanged ? { aiSummary: redactAudit ? '[private]' : changed.aiSummary } : {}),
+        ...(firstStepChanged ? { firstStep: redactAudit ? '[private]' : changed.firstStep } : {}),
+        ...(kindChanged ? { kind: nextKind } : {}),
+        ...(waitingOnChanged ? { waitingOn: redactAudit ? '[private]' : nextWaitingOn } : {}),
+        ...(rolloverChanged ? { rolloverCount: nextRollover } : {}),
         status: changed.status,
         horizon: changed.horizon,
+        movedAt: nextMovedAt, snoozedUntil: nextSnoozedUntil,
         listSlug: changed.listSlug,
         hardDeadlineAt: changed.hardDeadlineAt, schedule: changed.schedule,
-        ...(patch.billing !== undefined ? { billingChanged: true } : {}),
-        remindAt: changed.remindAt, remindOrigin: changed.remindOrigin, recurrenceRule: changed.recurrenceRule,
+        ...(patch.billing !== undefined ? { billingChanged: true, ...(auditAfterBilling !== undefined ? { billingState: auditAfterBilling } : {}) } : {}),
+        remindAt: changed.remindAt, remindOrigin: changed.remindOrigin, remindTier, recurrenceRule: changed.recurrenceRule,
         recurrenceSeriesId: changed.recurrenceSeriesId, recurrenceSeq: changed.recurrenceSeq,
         energyLevel: changed.energyLevel,
         effortMin: changed.effortMin,
         tags: changed.tags,
+        ...(aiTagsChanged ? { aiTags: changed.aiTags } : {}),
         wontDoReason: changed.wontDoReason,
       },
       reason: patch.reason ?? null,
-      summary: `Updated ${changed.visibility === 'private' ? '[private]' : changed.title}`,
+      summary: `Updated ${redactAudit ? '[private]' : changed.title}`,
     }));
 
     const finish = async (): Promise<UpdateResult> => {
@@ -3004,7 +3070,9 @@ export class FolioEngine {
       }
 
       const nextOccurrenceItemId = occurrence?.id;
-      const cancelledTelegramMessageIds = await this.reminderChanged(current, nextRemindAt, nextStatus);
+      const becamePrivate = (nextVisibility === 'private' && current.visibility !== 'private') ||
+        (listMeta.aiHidden && nextListSlug !== current.listSlug);
+      const cancelledTelegramMessageIds = await this.reminderChanged(current, nextRemindAt, nextStatus, remindTier, becamePrivate);
       if (nextOccurrenceItemId) {
         const child = await this.getItemDetail(OWNER_PRINCIPAL, nextOccurrenceItemId);
         await this.mirrorItemToArchive(child);
@@ -3033,9 +3101,10 @@ export class FolioEngine {
           if (!raw) return null;
           try {
             const obj = JSON.parse(raw) as Record<string, unknown>;
-            for (const k of ['title', 'bodyMd', 'aiSummary', 'firstStep', 'sourceQuote', 'wontDoReason']) {
+            for (const k of ['title', 'bodyMd', 'aiSummary', 'firstStep', 'waitingOn', 'sourceQuote', 'wontDoReason']) {
               if (k in obj && obj[k] !== null && obj[k] !== undefined) obj[k] = '[private]';
             }
+            delete obj.billingState;
             return JSON.stringify(obj);
           } catch {
             return raw;
@@ -3300,7 +3369,7 @@ export class FolioEngine {
     const summaryLines: string[] = [];
     const settings = await this.getSettings();
     const zone = settings.timezone || 'UTC';
-    const listRows = await this.db.all<{ slug: string; name: string }>(`SELECT slug, name FROM lists`);
+    const listRows = await this.db.all<{ slug: string; name: string; ai_hidden: number }>(`SELECT slug, name, ai_hidden FROM lists`);
     const listNames = new Map(listRows.map((l) => [l.slug, l.name]));
 
     // Deterministically generate human-readable diff summary on server (never trust Agent prose alone!)
@@ -3319,7 +3388,7 @@ export class FolioEngine {
       }
       const changedFields: string[] = [];
       const beforeSnapshot: Record<string, unknown> = {};
-      const isPrivateTarget = target.visibility === 'private';
+      const isPrivateTarget = target.visibility === 'private' || listRows.some(list => list.slug === target.listSlug && list.ai_hidden);
       for (const [k, v] of Object.entries(op.patch)) {
         if (v === undefined) continue;
         if (k === 'billing') {
@@ -3672,8 +3741,8 @@ export class FolioEngine {
         entityType: r.entity_type,
         entityId: r.entity_id,
         op: r.op,
-        before: r.before_json ? (JSON.parse(r.before_json) as Record<string, unknown>) : null,
-        after: JSON.parse(r.after_json) as Record<string, unknown>,
+        before: r.before_json ? (({ billingState: _b, ...rest }) => rest)(JSON.parse(r.before_json) as Record<string, unknown>) : null,
+        after: (({ billingState: _a, ...rest }) => rest)(JSON.parse(r.after_json) as Record<string, unknown>),
         reason: r.reason,
         revertsRunId: r.reverts_run_id,
         createdAt: r.created_at,
@@ -3784,7 +3853,7 @@ export class FolioEngine {
         }
         if ((after.autoGeneratedRecurrence && row.version > 1) ||
             (row.authored_by === 'human' && (row.version > 1 || evt.actor_id !== row.created_by_actor_id)) ||
-            (!isOwner && row.remind_at && row.remind_origin === 'human' && row.version > 1)) {
+            (!isOwner && row.remind_origin === 'human' && row.version > 1)) {
           if (typeof after.sourceCaptureId === 'string') skippedSourceCaptures.add(after.sourceCaptureId);
           skippedConflicts.push({ entityId: evt.entity_id, reason: 'Human subsequently edited this item; preserved safely.' });
           continue;
@@ -3826,8 +3895,29 @@ export class FolioEngine {
 
         // Verify ALL recorded fields still match `after` before restoring `before`
         let conflictField: string | null = null;
-        if (after.billingChanged) conflictField = 'billing';
-        else if (after.schedule !== undefined && JSON.stringify(hydrated.schedule) !== JSON.stringify(after.schedule)) conflictField = 'schedule';
+        let restoreBilling: { payload: string; encrypted: number } | null | undefined;
+        if (after.billingChanged) {
+          if (after.billingState !== undefined && before.billingState !== undefined) {
+            const curBill = await this.db.get<{ payload: string; encrypted: number }>(
+              'SELECT payload, encrypted FROM item_billing WHERE item_id=?1',
+              [row.id]
+            );
+            const expectedBill = after.billingState as { payload: string; encrypted: number } | null;
+            const curPayload = curBill ? curBill.payload : null;
+            const expPayload = expectedBill ? expectedBill.payload : null;
+            if (curPayload !== expPayload) {
+              conflictField = 'billing';
+            } else {
+              restoreBilling = before.billingState as { payload: string; encrypted: number } | null;
+            }
+          } else {
+            conflictField = 'billing';
+          }
+        }
+        if (conflictField) {
+          // already conflicted on billing
+        } else if (after.schedule !== undefined && JSON.stringify(hydrated.schedule) !== JSON.stringify(after.schedule)) conflictField = 'schedule';
+        else if (after.kind !== undefined && hydrated.kind !== after.kind) conflictField = 'kind';
         else if (after.horizon !== undefined && hydrated.horizon !== after.horizon) conflictField = 'horizon';
         else if (after.status !== undefined && hydrated.status !== after.status) conflictField = 'status';
         else if (after.listSlug !== undefined && hydrated.listSlug !== after.listSlug) conflictField = 'listSlug';
@@ -3835,6 +3925,8 @@ export class FolioEngine {
         else if (after.bodyMd !== undefined && hydrated.bodyMd !== after.bodyMd) conflictField = 'bodyMd';
         else if (after.aiSummary !== undefined && hydrated.aiSummary !== after.aiSummary) conflictField = 'aiSummary';
         else if (after.firstStep !== undefined && hydrated.firstStep !== after.firstStep) conflictField = 'firstStep';
+        else if (after.waitingOn !== undefined && hydrated.waitingOn !== after.waitingOn) conflictField = 'waitingOn';
+        else if (after.rolloverCount !== undefined && hydrated.rolloverCount !== after.rolloverCount) conflictField = 'rolloverCount';
         else if (after.tags !== undefined && JSON.stringify(hydrated.tags) !== JSON.stringify(after.tags)) {
           conflictField = 'tags';
         } else if (after.aiTags !== undefined && JSON.stringify(hydrated.aiTags) !== JSON.stringify(after.aiTags)) {
@@ -3847,7 +3939,7 @@ export class FolioEngine {
           conflictField = 'wontDoReason';
         }
 
-        for (const key of ['remindAt', 'remindOrigin', 'recurrenceRule', 'recurrenceSeriesId', 'recurrenceSeq'] as const) {
+        for (const key of ['movedAt', 'snoozedUntil', 'remindAt', 'remindOrigin', 'remindTier', 'recurrenceRule', 'recurrenceSeriesId', 'recurrenceSeq'] as const) {
           if (after[key] !== undefined && after[key] !== hydrated[key]) conflictField = key;
         }
         if (conflictField) {
@@ -3865,16 +3957,25 @@ export class FolioEngine {
         const restoredTitle =
           typeof before.title === 'string' && before.title !== '[private]' ? before.title : null;
 
+        const restoredTier = (before.remindTier as FolioItem['remindTier'] | undefined) ?? row.remind_tier;
         const restoredReminder = before.remindAt !== undefined ? before.remindAt as string | null : row.remind_at;
-        const restored = await this.db.run(
-          `UPDATE items
-           SET title = COALESCE(?1, title),
+        const restoredKind = (before.kind as string | undefined) ?? row.kind;
+        const restoredWaitingOn = before.waitingOn !== undefined && before.waitingOn !== '[private]'
+          ? (before.waitingOn as string | null) : row.waiting_on;
+        const restoredRollover = typeof before.rolloverCount === 'number' ? before.rolloverCount : row.rollover_count;
+        const rollbackStmts: SqlStatement[] = [
+          {
+            sql: `UPDATE items
+           SET kind = ?28,
+               title = COALESCE(?1, title),
                status = COALESCE(?2, status),
                horizon = COALESCE(?3, horizon),
                list_slug = COALESCE(?4, list_slug),
                body_md = COALESCE(?5, body_md),
                ai_summary = ?6,
                first_step = ?7,
+               waiting_on = ?29,
+               rollover_count = ?30,
                tags_json = COALESCE(?8, tags_json),
                ai_tags_json = COALESCE(?9, ai_tags_json),
                energy_level = ?10,
@@ -3885,41 +3986,65 @@ export class FolioEngine {
                version = version + 1,
                etag = ?15,
                updated_at = ?16, remind_at = ?18, remind_origin = ?19, recurrence_rule = ?20,
-               recurrence_series_id = ?21, recurrence_seq = ?22, schedule_json = ?24
+               recurrence_series_id = ?21, recurrence_seq = ?22, schedule_json = ?24, remind_tier = ?25,
+               moved_at = ?26, snoozed_until = ?27
            WHERE id = ?17 AND version = ?23 AND (?21 IS NULL OR ?2 IS NULL OR ?2 IN ('done','wont_do','archived')
              OR NOT EXISTS (SELECT 1 FROM items WHERE recurrence_series_id=?21 AND id<>?17 AND status NOT IN ('done','wont_do','archived')))`,
-          [
-            restoredTitle,
-            (before.status as string | undefined) ?? null,
-            (before.horizon as string | undefined) ?? null,
-            (before.listSlug as string | undefined) ?? null,
-            typeof before.bodyMd === 'string' && before.bodyMd !== '[private]' ? before.bodyMd : null,
-            before.aiSummary !== undefined ? (before.aiSummary as string | null) : row.ai_summary,
-            before.firstStep !== undefined ? (before.firstStep as string | null) : row.first_step,
-            Array.isArray(before.tags) ? JSON.stringify(before.tags) : null,
-            Array.isArray(before.aiTags) ? JSON.stringify(before.aiTags) : null,
-            before.energyLevel !== undefined ? (before.energyLevel as string | null) : row.energy_level,
-            before.effortMin !== undefined ? (before.effortMin as number | null) : row.effort_min,
-            before.hardDeadlineAt !== undefined ? (before.hardDeadlineAt as string | null) : row.hard_deadline_at,
-            before.wontDoReason !== undefined ? (before.wontDoReason as string | null) : row.wont_do_reason,
-            restoredCompletedAt,
-            makeEtag(row.id, row.version + 1),
-            now,
-            row.id,
-            restoredReminder,
-            (before.remindOrigin as string | undefined) ?? row.remind_origin,
-            before.recurrenceRule !== undefined ? before.recurrenceRule as string | null : row.recurrence_rule,
-            before.recurrenceSeriesId !== undefined ? before.recurrenceSeriesId as string | null : row.recurrence_series_id,
-            before.recurrenceSeq !== undefined ? before.recurrenceSeq as number | null : row.recurrence_seq,
-            row.version,
-            before.schedule === undefined ? row.schedule_json : before.schedule ? JSON.stringify(before.schedule) : null,
-          ]
-        );
-        if (!restored.changes) {
-          skippedConflicts.push({ entityId: row.id, reason: 'Item changed during rollback.' });
-          continue;
+            params: [
+              restoredTitle,
+              (before.status as string | undefined) ?? null,
+              (before.horizon as string | undefined) ?? null,
+              (before.listSlug as string | undefined) ?? null,
+              typeof before.bodyMd === 'string' && before.bodyMd !== '[private]' ? before.bodyMd : null,
+              before.aiSummary !== undefined && before.aiSummary !== '[private]' ? (before.aiSummary as string | null) : row.ai_summary,
+              before.firstStep !== undefined && before.firstStep !== '[private]' ? (before.firstStep as string | null) : row.first_step,
+              Array.isArray(before.tags) ? JSON.stringify(before.tags) : null,
+              Array.isArray(before.aiTags) ? JSON.stringify(before.aiTags) : null,
+              before.energyLevel !== undefined ? (before.energyLevel as string | null) : row.energy_level,
+              before.effortMin !== undefined ? (before.effortMin as number | null) : row.effort_min,
+              before.hardDeadlineAt !== undefined ? (before.hardDeadlineAt as string | null) : row.hard_deadline_at,
+              before.wontDoReason !== undefined ? (before.wontDoReason as string | null) : row.wont_do_reason,
+              restoredCompletedAt,
+              makeEtag(row.id, row.version + 1),
+              now,
+              row.id,
+              restoredReminder,
+              (before.remindOrigin as string | undefined) ?? row.remind_origin,
+              before.recurrenceRule !== undefined ? before.recurrenceRule as string | null : row.recurrence_rule,
+              before.recurrenceSeriesId !== undefined ? before.recurrenceSeriesId as string | null : row.recurrence_series_id,
+              before.recurrenceSeq !== undefined ? before.recurrenceSeq as number | null : row.recurrence_seq,
+              row.version,
+              before.schedule === undefined ? row.schedule_json : before.schedule ? JSON.stringify(before.schedule) : null, restoredTier,
+              (before.movedAt as string | undefined) ?? row.moved_at,
+              before.snoozedUntil === undefined ? row.snoozed_until : before.snoozedUntil as string | null,
+              restoredKind,
+              restoredWaitingOn,
+              restoredRollover,
+            ],
+          },
+          requireOneChange,
+        ];
+        if (restoreBilling !== undefined) {
+          rollbackStmts.push(
+            restoreBilling
+              ? {
+                  sql: `INSERT INTO item_billing(item_id, payload, encrypted, updated_at) VALUES(?1,?2,?3,?4)
+                        ON CONFLICT(item_id) DO UPDATE SET payload=excluded.payload, encrypted=excluded.encrypted, updated_at=excluded.updated_at`,
+                  params: [row.id, restoreBilling.payload, restoreBilling.encrypted, now],
+                }
+              : { sql: 'DELETE FROM item_billing WHERE item_id=?1', params: [row.id] }
+          );
         }
-        await this.reminderChanged(hydrated, restoredReminder, restoredStatus);
+        try {
+          await this.guardedBatch(rollbackStmts);
+        } catch (err) {
+          if (err instanceof FolioError && err.httpStatus === 409) {
+            skippedConflicts.push({ entityId: row.id, reason: 'Item changed during rollback.' });
+            continue;
+          }
+          throw err;
+        }
+        await this.reminderChanged(hydrated, restoredReminder, restoredStatus, restoredTier);
 
         if (targetHorizon !== prevHorizon && this.archive.backendName !== 'none') {
           await this.archive.delete(`mirror/items/${prevHorizon}/${row.id}.md`).catch(() => {});
@@ -4161,19 +4286,21 @@ export class FolioEngine {
   async upcomingReminders(principal: AuthPrincipal, limit = 64) {
     this.assertDeviceOwner(principal);
     const rows = await this.db.all<Pick<ItemRow, 'id' | 'title' | 'visibility' | 'list_slug' | 'etag' |
-      'remind_at' | 'remind_origin' | 'recurrence_rule' | 'encrypted'> & {
+      'remind_at' | 'remind_origin' | 'remind_tier' | 'first_step' | 'recurrence_rule' | 'encrypted'> & {
         ios: number; state: string | null; last_error: string | null;
       }>(
-      `SELECT i.id,i.title,i.visibility,i.list_slug,i.etag,i.remind_at,i.remind_origin,i.recurrence_rule,
+      `SELECT i.id,i.title,i.visibility,i.list_slug,i.etag,i.remind_at,i.remind_origin,i.remind_tier,i.recurrence_rule,
+        CASE WHEN i.visibility='standard' AND i.encrypted=0 AND l.ai_hidden=0 THEN i.first_step END AS first_step,
         i.encrypted,d.state,d.last_error,
         EXISTS(SELECT 1 FROM device_reminder_acks a WHERE a.item_id=i.id AND a.remind_at=i.remind_at) AS ios
-       FROM items i LEFT JOIN reminder_deliveries d ON d.item_id=i.id AND d.remind_at=i.remind_at AND d.channel='telegram'
+       FROM items i LEFT JOIN lists l ON l.slug=i.list_slug LEFT JOIN reminder_deliveries d ON d.item_id=i.id AND d.remind_at=i.remind_at AND d.channel='telegram'
        WHERE i.remind_at IS NOT NULL AND i.status NOT IN ('done','wont_do','archived')
        ORDER BY CASE WHEN julianday(i.remind_at) >= julianday('now', '-5 minutes') THEN 0 ELSE 1 END, julianday(i.remind_at), i.id LIMIT ?1`, [sanitizeLimit(limit, 64, 64)]);
     return Promise.all(rows.map(async row => ({
       id: row.id, title: await this.maybeDecrypt(row.title, `item:${row.id}:title`, row.encrypted === 1),
+      firstStep: row.first_step,
       visibility: row.visibility, listSlug: row.list_slug, etag: row.etag, remindAt: row.remind_at,
-      remindOrigin: row.remind_origin, recurrenceRule: row.recurrence_rule,
+      remindTier: row.remind_tier, remindOrigin: row.remind_origin, recurrenceRule: row.recurrence_rule,
       deliverySummary: { iosScheduled: Boolean(row.ios), telegramState: row.state, telegramError: row.last_error },
     })));
   }
@@ -4213,12 +4340,57 @@ export class FolioEngine {
        ORDER BY moved_at, id ${preview ? 'LIMIT 10' : ''}`, params);
   }
 
-  async carryover(principal: AuthPrincipal, action: 'keep_today' | 'defer_soon' | 'defer_someday', ids?: string[]) {
+  // The alarm worker has no decryption key. Never select a private title into the briefing.
+  async briefingItems(timezone: string, now: number) {
+    const today = localDate(timezone, now);
+    const tomorrow = shiftDate(today, 1);
+    const afterTomorrow = shiftDate(tomorrow, 1);
+    const rows = await this.db.all<Pick<ItemRow, 'id' | 'etag' | 'hard_deadline_at' | 'remind_at' | 'horizon'> &
+      { title: string | null }>(
+      `SELECT i.id,i.etag,i.hard_deadline_at,i.remind_at,i.horizon,
+        CASE WHEN i.visibility='standard' AND i.encrypted=0 AND l.ai_hidden=0 THEN i.title END AS title
+       FROM items i LEFT JOIN lists l ON l.slug=i.list_slug
+       WHERE ${activeStatus} AND ${visibleSurface} AND (i.moved_at <= i.updated_at OR i.moved_at <= ?1) AND
+         (i.horizon IN ('now','today','evening') OR i.remind_at < ?2 OR i.hard_deadline_at < ?3 OR length(i.hard_deadline_at)>10)
+       ORDER BY i.sort_rank,i.id`, [new Date(now).toISOString(), atLocalTime(afterTomorrow, timezone), afterTomorrow]);
+    return rows.flatMap(row => {
+      const dates = [deadlineDate(timezone, row.hard_deadline_at), instantDate(timezone, row.remind_at)];
+      const group: 'overdue' | 'due' | 'planned' | 'tomorrow' | null = dates.some(date => date && date < today) ? 'overdue' :
+        dates.includes(today) ? 'due' : ['today', 'now', 'evening'].includes(row.horizon) ? 'planned' :
+        dates.includes(tomorrow) ? 'tomorrow' : null;
+      return group ? [{ id: row.id, etag: row.etag, title: row.title, group }] : [];
+    });
+  }
+
+  async carryover(principal: AuthPrincipal, action: 'keep_today' | 'defer_soon' | 'defer_someday' | 'tomorrow', ids?: string[],
+    versions?: ReadonlyMap<string, string>) {
     this.assertDeviceOwner(principal);
-    const startAt = new Date(todayStartMs((await this.getSettings()).timezone)).toISOString();
-    const rows = await this.carryoverRows(principal, startAt, false, ids);
+    const { timezone, dayStartTime } = await this.getSettings();
+    const now = Date.now();
     const items: FolioItem[] = [];
     const runId = prefixedId('run');
+    if (action === 'tomorrow') {
+      const today = localDate(timezone, now);
+      const opening = atLocalTime(today, timezone, dayStartTime);
+      const planStartAt = now < Date.parse(opening) ? opening : atLocalTime(shiftDate(today, 1), timezone);
+      const selected = ids && new Set(ids);
+      const plans: Prepared<UpdateResult>[] = [];
+      for (const row of await this.briefingItems(timezone, now)) {
+        if (row.group === 'tomorrow' || (selected && !selected.has(row.id)) ||
+            (versions && (row.title === null || versions.get(row.id) !== row.etag))) continue;
+        plans.push(await this.prepareUpdate(principal, row.id, {
+          ifMatchEtag: row.etag, runId, horizon: 'today',
+        }, { planStartAt }));
+      }
+      if (plans.length) await this.guardedBatch(plans.flatMap(plan => plan.statements));
+      for (const plan of plans) {
+        const result = await plan.finish();
+        if (result.mode === 'applied') items.push(result.item);
+      }
+      return items;
+    }
+    const startAt = new Date(todayStartMs(timezone, now)).toISOString();
+    const rows = await this.carryoverRows(principal, startAt, false, ids);
     for (const row of rows) {
       const result = await this.updateItem(principal, row.id, {
         ifMatchEtag: row.etag, runId,
@@ -4329,7 +4501,7 @@ export class FolioEngine {
     const byId = new Map(hydrated.map(item => [item.id, item]));
     const itemFor = (row: ItemRow) => byId.get(row.id)!;
     return {
-      ...todaySections(today.map(itemFor), window, timezone),
+      ...todaySections(today.map(itemFor), window, timezone, new Date(now).toISOString()),
       eveningItems: evening.map(itemFor),
       active: active.map(itemFor),
       allItems: full ? [...active, ...recent].map(itemFor) : [],
@@ -4351,7 +4523,7 @@ export class FolioEngine {
       versionRows = await this.snapshotVersionRows();
       const state = this.parseSettings(versionRows);
       window = dateWindow(state.settings.timezone, 1, now);
-      etag = await this.getSnapshotEtag(principal, { ...state, workspaceDate: window.workspaceDate });
+      etag = await this.getSnapshotEtag(principal, { ...state, workspaceDate: window.workspaceDate }, now);
       if (matches(etag)) return { etag, snapshot: null };
     }
     const owner = isOwnerPrincipal(principal);
@@ -4362,7 +4534,7 @@ export class FolioEngine {
       this.listAttachments(principal, { limit: 200 }),
     ]);
     return {
-      etag: etag ?? await this.getSnapshotEtag(principal, context),
+      etag: etag ?? await this.getSnapshotEtag(principal, context, now),
       snapshot: { ...context, allItems, allCaptures, runs, attachments },
     };
   }
@@ -4371,7 +4543,7 @@ export class FolioEngine {
     assertAnyReadScope(principal, ['tasks:read', 'inbox:read']);
     const isOwner = isOwnerPrincipal(principal);
     const state = this.db.all<SettingRow>(versionRows
-      ? "SELECT key, value_json FROM settings WHERE key NOT IN ('workspace_rev','timezone')"
+      ? "SELECT key, value_json FROM settings WHERE key NOT IN ('workspace_rev','timezone','day_start_time')"
       : 'SELECT key, value_json FROM settings')
       .then(rows => {
         const parsed = this.parseSettings(versionRows ? [...versionRows, ...rows] : rows);
@@ -4437,8 +4609,8 @@ export class FolioEngine {
       entityType: r.entity_type,
       entityId: r.entity_id,
       op: r.op,
-      before: r.before_json ? (JSON.parse(r.before_json) as Record<string, unknown>) : null,
-      after: JSON.parse(r.after_json) as Record<string, unknown>,
+      before: r.before_json ? (({ billingState: _b, ...rest }) => rest)(JSON.parse(r.before_json) as Record<string, unknown>) : null,
+      after: (({ billingState: _a, ...rest }) => rest)(JSON.parse(r.after_json) as Record<string, unknown>),
       reason: r.reason,
       revertsRunId: r.reverts_run_id,
       createdAt: r.created_at,

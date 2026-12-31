@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   FolioEngine, OWNER_PRINCIPAL as owner, runMigrations, SCHEMA_VERSION, ItemBillingSchema,
-  RecurrenceRuleSchema, createCapabilityToken, authenticateBearerToken, encryptBackupEnvelope,
+  RecurrenceRuleSchema, createCapabilityToken, updateCapabilityToken, authenticateBearerToken, encryptBackupEnvelope,
   decryptBackupEnvelope, decryptField, randomHex, nextOccurrence, atLocalTime,
 } from '../dist/index.js';
 import { NodeSqliteAdapter } from '../dist/db/node-sqlite.js';
@@ -23,7 +23,7 @@ async function fixture(t, dialect = 'node-sqlite') {
     const result = await createCapabilityToken(db, pepper, { name: 'Scoped', kind: 'agt', scopes, allowedLists });
     return authenticateBearerToken(db, pepper, result.plaintextToken);
   };
-  return { db, engine, encryptionKey, token };
+  return { db, engine, encryptionKey, pepper, token };
 }
 
 test('v2 migration preserves existing rows, repairs incomplete D1 markers and verifies both backup schemas', async t => {
@@ -602,4 +602,284 @@ test('v2: waitUntil offloads R2 capture/item archive mirrors without blocking wr
   await Promise.all(pendingSideEffects);
   const stored = await engine.getCaptureById(owner, capRes.capture.id);
   assert.match(stored.archiveKey, /^captures\/\d{4}\/\d{2}\/cap_/);
+});
+
+test('v2.1 upgrades both v2 markers, retains sent messages and expands the channel constraint atomically', async t => {
+  for (const dialect of ['node-sqlite', 'cloudflare-d1']) {
+    const { db, engine } = await fixture(t, dialect);
+    const legacy = await engine.createItem(owner, { title: 'old', remindAt: '2032-01-02T01:00Z' });
+    const { sql } = await db.get("SELECT sql FROM sqlite_master WHERE name='reminder_deliveries'");
+    await db.exec(`DROP TRIGGER IF EXISTS trg_cancel_telegram_update;
+      DROP TABLE briefing_deliveries;
+      ALTER TABLE items DROP COLUMN remind_tier;
+      DROP TABLE reminder_deliveries;
+      ${sql.replace(/channel IN \([^)]+\)/, "channel IN ('telegram','ios','ios_local')")};
+      DELETE FROM settings WHERE key IN ('briefing_channel','day_start_time');`);
+    await db.run(`INSERT INTO reminder_deliveries(id,item_id,remind_at,channel,state,external_message_id,created_at,updated_at)
+      VALUES('original',?1,?2,'telegram','sent','42','2032','2032')`, [legacy.id, legacy.remindAt]);
+    for (const channel of ['ios', 'ios_local']) {
+      await db.run(`INSERT INTO reminder_deliveries(id,item_id,remind_at,channel,state,attempts,external_message_id,created_at,updated_at)
+        VALUES(?1,?2,?3,?1,'acked',2,?1,'2032','2032')`, [channel, legacy.id, legacy.remindAt]);
+    }
+    const history = await db.all('SELECT * FROM reminder_deliveries ORDER BY id');
+    await runMigrations(db);
+    await runMigrations(db);
+    assert.deepEqual(await db.all('SELECT * FROM reminder_deliveries ORDER BY id'), history);
+    assert.equal((await engine.getItemDetail(owner, legacy.id)).remindTier, 'standard');
+    assert.equal((await db.get("SELECT external_message_id FROM reminder_deliveries WHERE id='original'")).external_message_id, '42');
+    assert.equal((await db.get("SELECT value_json FROM settings WHERE key='day_start_time'")).value_json, '"11:00"');
+    await db.run(`INSERT INTO reminder_deliveries(id,item_id,remind_at,channel,state,created_at,updated_at)
+      VALUES('follow',?1,?2,'telegram_nudge','pending','2032','2032')`, [legacy.id, legacy.remindAt]);
+    await engine.updateItem(owner, legacy.id, { status: 'done' });
+    assert.equal((await db.get("SELECT state FROM reminder_deliveries WHERE id='follow'")).state, 'cancelled');
+    assert.deepEqual(await db.all('SELECT * FROM briefing_deliveries'), []);
+  }
+});
+
+test('v2.1 reminder tiers round-trip through backups, legacy payloads default to standard', async t => {
+  const { engine, encryptionKey } = await fixture(t);
+  await engine.createItem(owner, { title: 'alarm', remindTier: 'alarm' });
+  const { envelope } = await engine.exportEncryptedBackup(owner);
+  const payload = await decryptBackupEnvelope(encryptionKey, envelope);
+  assert.equal(payload.items[0].remindTier, 'alarm');
+  delete payload.items[0].remindTier;
+  for (const schemaVersion of [1, 2]) {
+    const legacy = await encryptBackupEnvelope(encryptionKey, { ...payload, schemaVersion });
+    assert.equal((await decryptBackupEnvelope(encryptionKey, legacy)).items[0].remindTier, 'standard');
+    assert.equal((await engine.verifyEncryptedBackup(legacy)).valid, true);
+  }
+});
+
+test('v2.1 rhythm validates strict local clocks, persists false and resolves next anchors across midnight and DST', async t => {
+  const { engine, db } = await fixture(t);
+  const { snoozeTime } = await import('../dist/index.js');
+  const zone = 'Asia/Singapore';
+  const now = Date.parse('2031-01-01T18:30Z');
+  assert.equal(snoozeTime('next_start', zone, now), '2031-01-02T03:00:00.000Z');
+  assert.equal(snoozeTime('15m', zone, now), '2031-01-01T18:45:00.000Z');
+  assert.equal(snoozeTime('1h', zone, now), '2031-01-01T19:30:00.000Z');
+  assert.equal(snoozeTime('tonight', zone, now), '2031-01-02T12:00:00.000Z');
+  assert.equal(snoozeTime('tomorrow_9am', zone, now), '2031-01-03T01:00:00.000Z');
+  const rhythm = { dayStartTime: '12:45', eveningTime: '23:55', morningBriefingEnabled: false,
+    eveningBriefingEnabled: false, briefingChannel: 'ios' };
+  for (const time of ['1:00', '24:00', '09:60', '11:00:00', ' 09:10']) {
+    for (const key of ['dayStartTime', 'eveningTime']) await assert.rejects(engine.updateSettings(owner, { [key]: time }));
+  }
+  await assert.rejects(engine.updateSettings(owner, { briefingChannel: 'sms' }));
+  await engine.updateSettings(owner, rhythm);
+  const settings = await new FolioEngine({ db }).getSettings();
+  for (const [key, value] of Object.entries(rhythm)) assert.equal(settings[key], value);
+  assert.equal(snoozeTime('next_start', zone, Date.parse('2031-01-02T04:45Z'), settings), '2031-01-03T04:45:00.000Z');
+  assert.equal(snoozeTime('tonight', zone, Date.parse('2031-01-02T15:56Z'), settings), '2031-01-03T15:55:00.000Z');
+  assert.equal(snoozeTime('next_start', 'America/New_York', Date.parse('2031-03-08T19:00Z')), '2031-03-09T15:00:00.000Z');
+});
+
+test('v2.1 an owner tier choice protects an unscheduled agent item across time and tier edits', async t => {
+  const { engine, token } = await fixture(t);
+  const agent = await token(['tasks:create','tasks:read','tasks:organize']);
+  for (const [initial, chosen] of [['standard', 'passive'], ['alarm', 'standard']]) {
+    const item = await engine.createItem(agent, { title: chosen, remindTier: initial });
+    assert.equal(item.remindOrigin, 'agent');
+    const owned = (await engine.updateItem(owner, item.id, { remindTier: chosen })).item;
+    assert.equal(owned.remindOrigin, 'human');
+    for (const patch of [{ remindAt: '2031-01-02T02:00Z' }, { remindTier: 'alarm' }]) {
+      const result = await engine.updateItem(agent, item.id, { ifMatchEtag: owned.etag, ...patch });
+      assert.equal(result.mode, 'proposed');
+      const kept = await engine.getItemDetail(owner, item.id);
+      assert.equal(kept.remindOrigin, 'human');
+      assert.equal(kept.remindAt, null);
+      assert.equal(kept.remindTier, chosen);
+      assert.equal(kept.etag, owned.etag);
+    }
+  }
+});
+
+test('v2.1 a carried item returns immediately on explicit planning or a workspace-local reminder', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-02T13:00Z') });
+  const { engine } = await fixture(t);
+  const item = await engine.createItem(owner, { title: 'return', horizon: 'today' });
+  const reasons = async () => (await engine.getContextSnapshot(owner)).todayReasonsById[item.id];
+  const [carried] = await engine.carryover(owner, 'tomorrow', [item.id]);
+  assert.equal(carried.movedAt, '2031-01-02T16:00:00.000Z');
+  assert.equal(await reasons(), undefined);
+  await engine.updateItem(owner, item.id, { horizon: 'today' });
+  assert.deepEqual(await reasons(), ['planned']);
+  await engine.carryover(owner, 'tomorrow', [item.id]);
+  await engine.updateItem(owner, item.id, { remindAt: '2031-01-02T16:01Z' });
+  assert.equal(await reasons(), undefined);
+  await engine.updateItem(owner, item.id, { remindAt: '2031-01-02T15:59Z' });
+  assert.deepEqual(await reasons(), ['planned', 'reminder_today']);
+});
+
+test('v2.1 rollback restores the carried plan time, nullable snooze and tier and detects newer moves', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-02T13:00Z') });
+  const { engine, db } = await fixture(t);
+  const item = await engine.createItem(owner, { title: 'undo', horizon: 'now', remindTier: 'alarm' });
+  const carry = async () => {
+    await engine.carryover(owner, 'tomorrow', [item.id]);
+    return (await db.get("SELECT run_id FROM audit_events WHERE entity_id=?1 ORDER BY seq DESC LIMIT 1", [item.id])).run_id;
+  };
+  const run = await carry();
+  assert.equal((await engine.getContextSnapshot(owner)).todayReasonsById[item.id], undefined);
+  assert.equal((await engine.rollbackRun(owner, run)).revertedCount, 1);
+  const restored = await engine.getItemDetail(owner, item.id);
+  assert.equal(restored.movedAt, item.movedAt);
+  assert.equal(restored.horizon, 'now');
+  assert.deepEqual((await engine.getContextSnapshot(owner)).todayReasonsById[item.id], ['planned']);
+  const edit = await engine.updateItem(owner, item.id, { snoozedUntil: '2031-01-03T00:00Z', remindTier: 'passive' });
+  assert.equal((await engine.rollbackRun(owner, edit.runId)).revertedCount, 1);
+  const original = await engine.getItemDetail(owner, item.id);
+  assert.equal(original.snoozedUntil, null);
+  assert.equal(original.remindTier, 'alarm');
+  const previous = await carry();
+  await engine.updateItem(owner, item.id, { horizon: 'today' });
+  assert.equal((await engine.rollbackRun(owner, previous)).skippedConflicts.length, 1);
+});
+
+test('v2.1 protected tier upgrades and downgrades require review and human takeover survives later agent edits', async t => {
+  const { engine, token } = await fixture(t);
+  const agent = await token(['tasks:create','tasks:read','tasks:organize','runs:rollback']);
+  const remindAt = '2031-01-01T00:00Z';
+  const item = await engine.createItem(agent, { title: 'agent', remindAt });
+  const change = (row, remindTier) => engine.updateItem(agent, row.id, { ifMatchEtag: row.etag, remindTier });
+  const direct = await change(item, 'alarm');
+  assert.equal(direct.mode, 'applied');
+  const owned = (await engine.updateItem(owner, item.id, { remindTier: 'passive' })).item;
+  assert.equal(owned.remindOrigin, 'human');
+  const upgrade = await change(owned, 'alarm');
+  assert.equal(upgrade.mode, 'proposed');
+  assert.match(upgrade.proposal.serverDiffSummary, /静默.*闹钟/);
+  assert.equal((await engine.getItemDetail(owner, item.id)).remindTier, 'passive');
+  const approved = (await engine.approveProposal(owner, upgrade.proposal.id)).appliedItems[0];
+  assert.equal(approved.remindTier, 'alarm');
+  const downgrade = await change(approved, 'passive');
+  assert.equal(downgrade.mode, 'proposed');
+  assert.match(downgrade.proposal.serverDiffSummary, /闹钟.*静默/);
+  const recurring = await engine.createItem(owner, { title: 'protected', recurrenceRule: 'daily' });
+  assert.match((await change(recurring, 'alarm')).proposal.serverDiffSummary, /常规.*闹钟/);
+  const secret = await engine.createItem(owner, { title: 'private-name', visibility: 'private' });
+  const proposal = await engine.createProposal(owner, { operations: [{ op: 'update_item', itemId: secret.id,
+    ifMatchEtag: secret.etag, patch: { remindTier: 'alarm' } }] });
+  assert.doesNotMatch(proposal.serverDiffSummary, /private-name|闹钟|常规/);
+  const limited = await token(['tasks:read','tasks:complete']);
+  await assert.rejects(engine.updateItem(limited, item.id, { status: 'done', remindTier: 'passive' }), { httpStatus: 403 });
+});
+
+test('v2.1 next occurrences and explicit renewals inherit the effective tier', async t => {
+  const { engine } = await fixture(t);
+  const item = await engine.createItem(owner, { title: 'repeat', remindAt: '2031-01-02T00:00Z', recurrenceRule: 'daily' });
+  const done = await engine.updateItem(owner, item.id, { status: 'done', remindTier: 'alarm' });
+  assert.equal((await engine.getItemDetail(owner, done.nextOccurrenceItemId)).remindTier, 'alarm');
+  const bill = await engine.createItem(owner, { title: 'renew', hardDeadlineAt: '2031-02-01', remindTier: 'passive' });
+  const { nextItem } = await engine.renewItem(owner, bill.id, { ifMatchEtag: bill.etag, preset: '1m' });
+  assert.equal(nextItem.remindTier, 'passive');
+});
+
+test('v2.1 direct_full steward token edits human fields directly with reversible runId while keeping hard boundaries', async t => {
+  const { db, engine, pepper } = await fixture(t);
+  const created = await createCapabilityToken(db, pepper, {
+    name: 'Steward',
+    kind: 'agt',
+    writeMode: 'direct_full',
+    scopes: ['tasks:read', 'tasks:organize', 'tasks:complete', 'runs:rollback'],
+  });
+  assert.equal(created.record.writeMode, 'direct_full');
+  const steward = await authenticateBearerToken(db, pepper, created.plaintextToken);
+  assert.equal(steward.writeMode, 'direct_full');
+
+  const humanItem = await engine.createItem(owner, {
+    title: '原标题',
+    bodyMd: '原正文',
+    hardDeadlineAt: '2031-03-01',
+    remindAt: '2031-02-28T03:00:00.000Z',
+    remindTier: 'standard',
+    recurrenceRule: 'monthly:1',
+  });
+  const edited = await engine.updateItem(steward, humanItem.id, {
+    ifMatchEtag: humanItem.etag,
+    title: '润色后的标题',
+    bodyMd: '润色后的正文',
+    hardDeadlineAt: '2031-03-05',
+    remindAt: '2031-03-04T03:00:00.000Z',
+    remindTier: 'alarm',
+    recurrenceRule: 'monthly:5',
+  });
+  assert.equal(edited.mode, 'applied');
+  assert.equal(edited.item.title, '润色后的标题');
+  assert.equal(edited.item.remindTier, 'alarm');
+  assert.equal(edited.item.authoredBy, 'human');
+  assert.equal(edited.item.remindOrigin, 'human');
+
+  // Fully reversible by Owner
+  const rolled = await engine.rollbackRun(owner, edited.runId);
+  assert.equal(rolled.revertedCount, 1);
+  const restored = await engine.getItemDetail(owner, humanItem.id);
+  assert.equal(restored.title, '原标题');
+  assert.equal(restored.bodyMd, '原正文');
+  assert.equal(restored.remindTier, 'standard');
+
+  // Hard boundaries remain enforced (private items are invisible: 404; moving public -> private: 403)
+  const secret = await engine.createItem(owner, { title: '私密内容', visibility: 'private' });
+  await assert.rejects(engine.updateItem(steward, secret.id, { ifMatchEtag: secret.etag, title: '越权' }), { httpStatus: 404 });
+  await assert.rejects(engine.updateItem(steward, restored.id, { ifMatchEtag: restored.etag, visibility: 'private' }), { httpStatus: 403 });
+  await assert.rejects(engine.updateItem(steward, restored.id, { ifMatchEtag: restored.etag, billing: { amount: '10', currency: 'USD', paymentAlias: 'Card', settle: 'auto', mode: 'notify' } }), { httpStatus: 403 });
+  await assert.rejects(engine.updateSettings(steward, { dayStartTime: '10:00' }), { httpStatus: 403 });
+  await assert.rejects(createCapabilityToken(db, pepper, { name: 'Bad', kind: 'agt', writeMode: 'direct_full', scopes: ['tokens:admin'] }), { httpStatus: 400 });
+
+  // Non-agt tokens cannot carry direct_full
+  const pat = await createCapabilityToken(db, pepper, { name: 'Phone', kind: 'pat', writeMode: 'direct_full', scopes: ['tasks:read'] });
+  assert.equal(pat.record.writeMode, 'direct_safe');
+
+  // Downgrading token to direct_safe restores proposal protection immediately
+  const updatedTok = await updateCapabilityToken(db, created.record.id, { writeMode: 'direct_safe' });
+  assert.equal(updatedTok.writeMode, 'direct_safe');
+  const downgraded = await authenticateBearerToken(db, pepper, created.plaintextToken);
+  assert.equal(downgraded.writeMode, 'direct_safe');
+  const gated = await engine.updateItem(downgraded, restored.id, { ifMatchEtag: restored.etag, remindTier: 'alarm' });
+  assert.equal(gated.mode, 'proposed');
+
+  // W-2 & W-3 & W-7: direct_full billing/kind/aiSummary/waitingOn/rolloverCount edits are 100% reversible & un-defer works
+  const fullBillTok = await createCapabilityToken(db, pepper, {
+    name: 'StewardBill',
+    kind: 'agt',
+    writeMode: 'direct_full',
+    scopes: ['tasks:read', 'tasks:organize', 'billing:read', 'billing:write', 'runs:rollback'],
+  });
+  const stewardBill = await authenticateBearerToken(db, pepper, fullBillTok.plaintextToken);
+  const billed = await engine.createItem(owner, {
+    title: 'VPS',
+    kind: 'task',
+    aiSummary: '原摘要',
+    waitingOn: 'A',
+    billing: { amount: '10', currency: 'USD', paymentAlias: 'Card1', settle: 'auto', mode: 'notify' },
+  });
+  const changedBill = await engine.updateItem(stewardBill, billed.id, {
+    ifMatchEtag: billed.etag,
+    title: 'VPS 新',
+    kind: 'project',
+    aiSummary: '新摘要',
+    waitingOn: 'B',
+    rolloverCount: 3,
+    billing: { amount: '99', currency: 'USD', paymentAlias: 'Card2', settle: 'manual', mode: 'notify' },
+  });
+  assert.equal(changedBill.mode, 'applied');
+  assert.equal(changedBill.item.billing.amount, '99');
+  const rbBill = await engine.rollbackRun(owner, changedBill.runId);
+  assert.equal(rbBill.revertedCount, 1);
+  const afterRb = await engine.getItemDetail(owner, billed.id);
+  assert.equal(afterRb.title, 'VPS');
+  assert.equal(afterRb.kind, 'task');
+  assert.equal(afterRb.aiSummary, '原摘要');
+  assert.equal(afterRb.waitingOn, 'A');
+  assert.equal(afterRb.rolloverCount, 0);
+  assert.equal(afterRb.billing.amount, '10');
+  assert.equal(afterRb.billing.paymentAlias, 'Card1');
+
+  // Carried item pulled back to today by direct_full reappears in Today immediately
+  const carried = await engine.createItem(owner, { title: '顺延项', horizon: 'today' });
+  await engine.carryover(owner, 'tomorrow', [carried.id]);
+  assert.equal((await engine.getContextSnapshot(owner)).todayReasonsById[carried.id], undefined);
+  const pulled = await engine.getItemDetail(owner, carried.id);
+  await engine.updateItem(stewardBill, carried.id, { ifMatchEtag: pulled.etag, horizon: 'today' });
+  assert.deepEqual((await engine.getContextSnapshot(owner)).todayReasonsById[carried.id], ['planned']);
 });

@@ -11,14 +11,14 @@ export function dateWindow(zone: string, days: number, now = Date.now()) {
 
 type Window = ReturnType<typeof dateWindow>;
 
-export function todaySections(items: FolioItem[], window: Window, zone: string) {
+export function todaySections(items: FolioItem[], window: Window, zone: string, now: string) {
   const { workspaceDate, startAt, nextDayAt } = window;
   const todayReasonsById: Record<string, TodayReason[]> = {};
   const todayItems: FolioItem[] = [];
   const dueTodayItems: FolioItem[] = [];
   const times = new Map<string, string>();
   for (const item of items) {
-    if (item.schedule?.surfaceMode === 'forecast_only') continue;
+    if (item.schedule?.surfaceMode === 'forecast_only' || (item.movedAt > item.updatedAt && item.movedAt > now)) continue;
     const reasons: TodayReason[] = [];
     const planned = item.horizon === 'today' || item.horizon === 'now';
     const due = deadlineDate(zone, item.hardDeadlineAt);
@@ -92,7 +92,7 @@ function* occurrences(item: FolioItem, window: Window, zone: string) {
 }
 
 export function agenda(items: FolioItem[], window: Window, zone: string, now: string) {
-  const today = todaySections(items, window, zone);
+  const today = todaySections(items, window, zone, now);
   const overdueItems = items.filter(i => {
     const reminder = validInstant(i.remindAt);
     const due = deadlineDate(zone, i.hardDeadlineAt);

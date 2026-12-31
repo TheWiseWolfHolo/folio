@@ -39,13 +39,17 @@ export function todayStartMs(timezone: string, now = Date.now()): number {
   return instant(Math.floor(local(now) / DAY) * DAY);
 }
 
-export function snoozeTime(preset: '1h' | 'tonight' | 'tomorrow_9am', timezone: string, now = Date.now()): string {
-  if (preset === '1h') return new Date(now + 3_600_000).toISOString();
-  const { local, instant } = calendar(timezone);
-  const today = Math.floor(local(now) / DAY) * DAY;
-  let target = today + (preset === 'tonight' ? 20 : 33) * 3_600_000;
-  if (instant(target) <= now) target += DAY;
-  return new Date(instant(target)).toISOString();
+export const SNOOZE_PRESETS = ['15m', '1h', 'tonight', 'next_start', 'tomorrow_9am'] as const;
+export type SnoozePreset = (typeof SNOOZE_PRESETS)[number];
+
+export function snoozeTime(preset: SnoozePreset, timezone: string, now = Date.now(),
+  rhythm?: { dayStartTime?: string; eveningTime?: string }): string {
+  if (preset === '15m' || preset === '1h') return new Date(now + (preset === '15m' ? 15 : 60) * 60_000).toISOString();
+  const today = localDate(timezone, now);
+  if (preset === 'tomorrow_9am') return atLocalTime(shiftDate(today, 1), timezone, '09:00');
+  const clock = preset === 'tonight' ? rhythm?.eveningTime ?? '20:00' : rhythm?.dayStartTime ?? '11:00';
+  const target = atLocalTime(today, timezone, clock);
+  return Date.parse(target) > now ? target : atLocalTime(shiftDate(today, 1), timezone, clock);
 }
 
 const datePart = (wall: number) => new Date(wall).toISOString().slice(0, 10);

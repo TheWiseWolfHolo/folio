@@ -40,7 +40,7 @@ export type Scope = (typeof ALL_SCOPES)[number];
 export type TokenScope = Scope;
 export type AgentScope = (typeof AGENT_SCOPES)[number];
 
-export const WRITE_MODES = ['direct_safe', 'propose_only', 'read_only'] as const;
+export const WRITE_MODES = ['direct_full', 'direct_safe', 'propose_only', 'read_only'] as const;
 export type WriteMode = (typeof WRITE_MODES)[number];
 
 export const CAPTURE_KINDS = ['text', 'voice', 'link', 'image', 'file', 'clip'] as const;
@@ -331,6 +331,12 @@ export interface AgentAnnotation {
   createdAt: string;
 }
 
+export const REMIND_TIERS = ['passive', 'standard', 'alarm'] as const;
+export type RemindTier = (typeof REMIND_TIERS)[number];
+
+export const BRIEFING_CHANNELS = ['telegram', 'ios', 'both', 'off'] as const;
+export type BriefingChannel = (typeof BRIEFING_CHANNELS)[number];
+
 export interface FolioItem {
   id: string;
   kind: ItemKind;
@@ -345,6 +351,7 @@ export interface FolioItem {
   schedule: ItemSchedule | null;
   billing?: ItemBilling;
   remindAt: string | null;
+  remindTier: RemindTier;
   remindOrigin: 'human' | 'agent';
   recurrenceRule: string | null;
   recurrenceSeriesId: string | null;
@@ -470,7 +477,23 @@ export interface AuthPrincipal {
   minuteWriteLimit: number;
 }
 
+export const RHYTHM_KEYS = {
+  dayStartTime: 'day_start_time', eveningTime: 'evening_time',
+  morningBriefingEnabled: 'morning_briefing_enabled', eveningBriefingEnabled: 'evening_briefing_enabled',
+  briefingChannel: 'briefing_channel',
+} as const;
+
+export const RHYTHM_DEFAULTS = {
+  dayStartTime: '11:00', eveningTime: '21:00', morningBriefingEnabled: true,
+  eveningBriefingEnabled: true, briefingChannel: 'both',
+} as const;
+
 export interface WorkspaceSettings {
+  dayStartTime: string;
+  eveningTime: string;
+  morningBriefingEnabled: boolean;
+  eveningBriefingEnabled: boolean;
+  briefingChannel: BriefingChannel;
   timezone: string;
   agentWritesEnabled: boolean;
   todayCapacityLimit: number;
@@ -614,6 +637,7 @@ export const CreateItemInputSchema = z.object({
   schedule: ItemScheduleSchema.nullable().optional(),
   billing: ItemBillingSchema.nullable().optional(),
   remindAt: ReminderTimeSchema.nullable().optional(),
+  remindTier: z.enum(REMIND_TIERS).optional(),
   recurrenceRule: RecurrenceRuleSchema.nullable().optional(),
   waitingOn: z.string().max(200).nullable().optional(),
   energyLevel: z.enum(ENERGY_LEVELS).nullable().optional(),
@@ -718,6 +742,7 @@ export const UpdateItemInputSchema = z.object({
   schedule: ItemScheduleSchema.nullable().optional(),
   billing: ItemBillingSchema.nullable().optional(),
   remindAt: ReminderTimeSchema.nullable().optional(),
+  remindTier: z.enum(REMIND_TIERS).optional(),
   recurrenceRule: RecurrenceRuleSchema.nullable().optional(),
   snoozedUntil: ReminderTimeSchema.nullable().optional(),
   waitingOn: z.string().max(200).nullable().optional(),
@@ -762,7 +787,13 @@ export const CreateProposalInputSchema = z.object({
     .max(50),
 });
 
+const clockTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 export const UpdateSettingsInputSchema = z.object({
+  dayStartTime: clockTime.optional(),
+  eveningTime: clockTime.optional(),
+  morningBriefingEnabled: z.boolean().optional(),
+  eveningBriefingEnabled: z.boolean().optional(),
+  briefingChannel: z.enum(BRIEFING_CHANNELS).optional(),
   timezone: z.string().min(1).max(100).refine(timeZone => {
     if (/^[+-]/.test(timeZone)) return false;
     try {

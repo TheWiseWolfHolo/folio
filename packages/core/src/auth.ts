@@ -44,7 +44,8 @@ interface TokenRow {
   prefix: string;
   token_hash: string;
   scopes_json: string;
-  write_mode: WriteMode;
+  write_mode: 'direct_safe' | 'propose_only' | 'read_only';
+  direct_full: number;
   allowed_lists_json: string;
   daily_write_limit: number;
   minute_write_limit: number;
@@ -58,6 +59,15 @@ interface TokenRow {
   created_at: string;
 }
 
+function effectiveTokenWriteMode(r: Pick<TokenRow, 'kind' | 'write_mode' | 'direct_full'>): WriteMode {
+  return r.kind === 'agt' && r.write_mode === 'direct_safe' && r.direct_full === 1 ? 'direct_full' : r.write_mode;
+}
+
+function encodeTokenWriteMode(kind: TokenKind, mode: WriteMode): { dbMode: 'direct_safe' | 'propose_only' | 'read_only'; directFull: 0 | 1 } {
+  if (kind === 'agt' && mode === 'direct_full') return { dbMode: 'direct_safe', directFull: 1 };
+  return { dbMode: mode === 'direct_full' ? 'direct_safe' : mode, directFull: 0 };
+}
+
 function rowToTokenRecord(r: TokenRow): CapabilityTokenRecord {
   const todayStr = new Date().toISOString().slice(0, 10);
   return {
@@ -68,7 +78,7 @@ function rowToTokenRecord(r: TokenRow): CapabilityTokenRecord {
     keyId: r.key_id,
     prefix: r.prefix,
     scopes: JSON.parse(r.scopes_json) as Scope[],
-    writeMode: r.write_mode,
+    writeMode: effectiveTokenWriteMode(r),
     allowedLists: JSON.parse(r.allowed_lists_json) as string[],
     dailyWriteLimit: r.daily_write_limit,
     minuteWriteLimit: r.minute_write_limit,
@@ -118,7 +128,10 @@ export async function createCapabilityToken(
     // Blind capture-only token: strictly capture:append, zero read access
     effectiveScopes = ['capture:append'];
     effectiveWriteMode = 'direct_safe';
+  } else if (input.kind === 'pat' && effectiveWriteMode === 'direct_full') {
+    effectiveWriteMode = 'direct_safe';
   }
+  const encodedMode = encodeTokenWriteMode(input.kind, effectiveWriteMode);
 
   const now = new Date();
   const nowIso = now.toISOString();
@@ -148,9 +161,9 @@ export async function createCapabilityToken(
     {
       sql: `INSERT INTO tokens (
               id, actor_id, name, kind, key_id, prefix, token_hash, scopes_json,
-              write_mode, allowed_lists_json, daily_write_limit, minute_write_limit,
+              write_mode, direct_full, allowed_lists_json, daily_write_limit, minute_write_limit,
               expires_at, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
       params: [
         tokenId,
         actorId,
@@ -160,7 +173,8 @@ export async function createCapabilityToken(
         generated.prefix,
         tokenHash,
         JSON.stringify(effectiveScopes),
-        effectiveWriteMode,
+        encodedMode.dbMode,
+        encodedMode.directFull,
         JSON.stringify(input.allowedLists),
         input.dailyWriteLimit,
         input.minuteWriteLimit,
@@ -209,7 +223,12 @@ export async function updateCapabilityToken(
       exitCode: 3,
     });
   }
-  if (principal && !isOwnerPrincipal(principal) && (existing.kind === 'pat' || input.scopes?.some(s => !principal.scopes.has(s)))) {
+  if (principal && !isOwnerPrincipal(principal) && (
+    existing.kind === 'pat' ||
+    input.writeMode === 'direct_full' ||
+    (principal.writeMode === 'propose_only' && input.writeMode && input.writeMode !== 'propose_only' && input.writeMode !== 'read_only') ||
+    input.scopes?.some(s => !principal.scopes.has(s))
+  )) {
     throw new FolioError({
       message: 'Cannot grant privileges broader than the issuing principal.',
       type: 'privilege_escalation_blocked',
@@ -228,7 +247,7 @@ export async function updateCapabilityToken(
 
   const currentScopes = JSON.parse(existing.scopes_json) as Scope[];
   let effectiveScopes: Scope[] = input.scopes ? [...new Set(input.scopes)] : currentScopes;
-  let effectiveWriteMode: WriteMode = input.writeMode ?? existing.write_mode;
+  let effectiveWriteMode: WriteMode = input.writeMode ?? effectiveTokenWriteMode(existing);
 
   if (existing.kind !== 'pat') {
     const forbidden = effectiveScopes.filter((s) => HUMAN_ONLY_SET.has(s));
@@ -256,7 +275,10 @@ export async function updateCapabilityToken(
   } else if (existing.kind === 'cap') {
     effectiveScopes = ['capture:append'];
     effectiveWriteMode = 'direct_safe';
+  } else if (existing.kind === 'pat' && effectiveWriteMode === 'direct_full') {
+    effectiveWriteMode = 'direct_safe';
   }
+  const encodedMode = encodeTokenWriteMode(existing.kind, effectiveWriteMode);
 
   const nextName = input.name ?? existing.name;
   const nextAllowedLists = input.allowedLists ?? (JSON.parse(existing.allowed_lists_json) as string[]);
@@ -272,13 +294,14 @@ export async function updateCapabilityToken(
   await db.batch([
     {
       sql: `UPDATE tokens
-            SET name = ?1, scopes_json = ?2, write_mode = ?3, allowed_lists_json = ?4,
-                daily_write_limit = ?5, minute_write_limit = ?6, expires_at = ?7
-            WHERE id = ?8`,
+            SET name = ?1, scopes_json = ?2, write_mode = ?3, direct_full = ?4, allowed_lists_json = ?5,
+                daily_write_limit = ?6, minute_write_limit = ?7, expires_at = ?8
+            WHERE id = ?9`,
       params: [
         nextName,
         JSON.stringify(effectiveScopes),
-        effectiveWriteMode,
+        encodedMode.dbMode,
+        encodedMode.directFull,
         JSON.stringify(nextAllowedLists),
         nextDaily,
         nextMinute,
@@ -388,7 +411,7 @@ export async function authenticateBearerToken(
     tokenKind: row.kind,
     tokenPrefix: row.prefix,
     scopes,
-    writeMode: row.write_mode,
+    writeMode: effectiveTokenWriteMode(row),
     allowedLists,
     dailyWriteLimit: row.daily_write_limit,
     minuteWriteLimit: row.minute_write_limit,
