@@ -58,19 +58,16 @@ export function InboxView({
   };
 
   const runBatchAction = async (kind: 'today' | 'park') => {
-    const targets = rawCaptures.filter((c) => selectedCaptureIds.has(c.id));
+    const targets = rawCaptures.filter((c) => selectedCaptureIds.has(c.id) && !c.id.startsWith('opt_cap_'));
     if (targets.length === 0) return;
     setBatchBusy(true);
     try {
-      let done = 0;
-      for (const cap of targets) {
-        if (kind === 'today') await onQuickTriage(cap, 'today', 'task');
-        else await onParkCapture(cap);
-        done += 1;
-      }
+      await Promise.all(
+        targets.map((cap) => (kind === 'today' ? onQuickTriage(cap, 'today', 'task') : onParkCapture(cap)))
+      );
       setSelectedCaptureIds(new Set());
       setBatchMode(false);
-      onNotify(kind === 'today' ? `已将 ${done} 条加入今日` : `已归档 ${done} 条记录`);
+      onNotify(kind === 'today' ? `已将 ${targets.length} 条加入今日` : `已归档 ${targets.length} 条记录`);
     } catch (err) {
       onError(err);
     } finally {
@@ -165,7 +162,9 @@ export function InboxView({
                       {isSelected ? <CheckSquare size={14} strokeWidth={1.9} /> : <Square size={14} strokeWidth={1.75} />}
                     </button>
                   )}
-                  <span className="cite-chip mono">#{String(cap.receiptNo).padStart(3, '0')}</span>
+                  <span className="cite-chip mono">
+                    {cap.id.startsWith('opt_cap_') ? '保存中' : `#${String(cap.receiptNo).padStart(3, '0')}`}
+                  </span>
                   <span>{CAPTURE_KIND_LABELS[cap.kind]}</span>
                   {cap.sourceChannel === 'telegram' && <span className="state-chip">Telegram</span>}
                   <span className="mono">{formatLocalDateTime(cap.capturedAt)}</span>
@@ -176,7 +175,9 @@ export function InboxView({
                     </span>
                   )}
                 </div>
-                <span className="state-chip">{TRIAGE_STATE_LABELS[cap.triageState]}</span>
+                <span className="state-chip">
+                  {cap.id.startsWith('opt_cap_') ? '同步中…' : TRIAGE_STATE_LABELS[cap.triageState]}
+                </span>
               </div>
 
               <div className="capture-text">{cap.rawText}</div>
@@ -195,7 +196,7 @@ export function InboxView({
                 </div>
               )}
 
-              {cap.triageState === 'raw' && !batchMode && (
+              {cap.triageState === 'raw' && !batchMode && !cap.id.startsWith('opt_cap_') && (
                 <div className="capture-actions">
                   <button
                     type="button"

@@ -18,12 +18,24 @@ import {
 import { api, ApiError, enqueueOfflineCapture, flushOfflineOutbox, readOfflineOutbox } from './lib/api';
 import { dateInZone, deadlineDay, tryDateInZone, weekdayOf } from './lib/dates';
 import {
+  appendOptimisticStep,
   applyOptimisticCarryover,
   applyOptimisticItemPatch,
   applyOptimisticStepToggle,
+  isOptimisticId,
+  makeOptimisticCapture,
+  makeOptimisticItem,
+  nextOptimisticReceiptNo,
   patchFolioItem,
   reconcileRenewedItems,
   reconcileSnapshotItem,
+  removeCaptureFromSnapshot,
+  removeItemFromSnapshot,
+  removeOptimisticStep,
+  replaceCaptureInSnapshot,
+  replaceOptimisticItem,
+  setCaptureTriageStateInSnapshot,
+  upsertCaptureInSnapshot,
 } from './lib/optimistic';
 import { displayListName, formatDay, formatRemindBadge, formatUserError, HORIZON_LABELS } from './lib/format';
 import { CLOSED_STATUSES, useCollapsedKeys, WorkspaceContext } from './lib/workspace';
@@ -171,16 +183,31 @@ export function App() {
       sub?: string,
       actionLabel?: string,
       onAction?: () => void,
-      tone: 'sage' | 'signal' | 'danger' = 'sage'
-    ) => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      tone: 'sage' | 'signal' | 'danger' = 'sage',
+      replaceId?: string
+    ): string => {
+      const id = replaceId ?? `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      if (replaceId) {
+        const prevTimer = toastTimersRef.current.get(replaceId);
+        if (prevTimer) {
+          clearTimeout(prevTimer);
+          toastTimersRef.current.delete(replaceId);
+        }
+      }
       const ttl = actionLabel || tone === 'danger' ? 4500 : 2600;
-      setReceipts((prev) => [{ id, label, sub, tone, actionLabel, onAction }, ...prev].slice(0, 2));
+      const ticket: ReceiptToast = { id, label, sub, tone, actionLabel, onAction };
+      setReceipts((prev) => {
+        if (replaceId && prev.some((r) => r.id === replaceId)) {
+          return prev.map((r) => (r.id === replaceId ? ticket : r));
+        }
+        return [ticket, ...prev.filter((r) => r.id !== id)].slice(0, 2);
+      });
       const t = setTimeout(() => {
         toastTimersRef.current.delete(id);
         setReceipts((prev) => prev.filter((r) => r.id !== id));
       }, ttl);
       toastTimersRef.current.set(id, t);
+      return id;
     },
     []
   );
@@ -800,6 +827,7 @@ export function App() {
 
   const handleUpdateItem = useCallback(
     async (itemId: string, patch: Record<string, unknown>, etag: string): Promise<FolioItem | null> => {
+      if (isOptimisticId(itemId)) return null;
       const prevItem = itemsById.get(itemId) ?? null;
       const nowIso = new Date().toISOString();
       mutationEpochRef.current += 1;
@@ -1048,6 +1076,7 @@ export function App() {
 
   const selectItemSafely = useCallback(
     async (nextId: string | null) => {
+      if (isOptimisticId(nextId)) return;
       const seq = ++selectionSeqRef.current;
       if (nextId === selectedItemId) return;
       if (selectedItemId && sideFolioFlushRef.current) {
@@ -1189,12 +1218,219 @@ export function App() {
 
   async function handleCapture(payload: CaptureSubmitPayload): Promise<boolean> {
     const idempotencyKey = `web-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const sourceChannel = payload.kind === 'voice' ? 'web_voice' : 'web_drop';
+    const hasAttachments = Boolean(payload.pendingAttachments && payload.pendingAttachments.length > 0);
+    const titleSource = payload.cleanText || payload.rawText;
+    const itemTitle = titleSource.split('\n')[0]!.slice(0, 140);
+    const itemBody = payload.rawText.includes('\n') ? payload.rawText : '';
+    const itemListSlug = payload.visibility === 'private' ? 'private' : 'inbox';
+
+    // Fast path (text / voice without binary uploads): 0ms optimistic capture + background sync.
+    if (!hasAttachments) {
+      const nowIso = new Date().toISOString();
+      const tempCapId = `opt_cap_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const tempItemId = payload.directTaskHorizon
+        ? `opt_itm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+        : null;
+
+      mutationEpochRef.current += 1;
+      inFlightMutationsRef.current += 1;
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+        }
+      };
+
+      setSnapshot((curr) => {
+        if (!curr) return curr;
+        const optCapture = makeOptimisticCapture({
+          id: tempCapId,
+          receiptNo: nextOptimisticReceiptNo(curr),
+          rawText: payload.rawText,
+          kind: payload.kind,
+          sourceChannel,
+          visibility: payload.visibility,
+          triageState: payload.directTaskHorizon ? 'triaged' : 'raw',
+          nowIso,
+        });
+        let next = upsertCaptureInSnapshot(curr, optCapture);
+        if (tempItemId && payload.directTaskHorizon) {
+          const optItem = makeOptimisticItem({
+            id: tempItemId,
+            title: itemTitle,
+            bodyMd: itemBody,
+            kind: 'task',
+            horizon: payload.directTaskHorizon,
+            listSlug: itemListSlug,
+            visibility: payload.visibility,
+            effortMin: payload.effortMin ?? null,
+            remindAt: payload.remindAt ?? null,
+            tags: payload.tags ?? [],
+            sourceCaptureId: tempCapId,
+            sourceQuote: payload.rawText.slice(0, 240),
+            nowIso,
+          });
+          next = reconcileSnapshotItem(next, optItem, null, workspaceDate, zone);
+        }
+        return next;
+      });
+
+      const initialReceiptLabel = payload.directTaskHorizon
+        ? payload.directTaskHorizon === 'now'
+          ? '已设为现在做'
+          : `已加入${HORIZON_LABELS[payload.directTaskHorizon]}`
+        : '已存入收件箱';
+      const receiptId = pushReceipt(
+        initialReceiptLabel,
+        !payload.directTaskHorizon && payload.visibility === 'private' ? '已加密，对 Agent 不可见' : undefined
+      );
+
+      setComposerSheetOpen(false);
+
+      void (async () => {
+        let capRes;
+        try {
+          capRes = await api.appendCapture({
+            rawText: payload.rawText,
+            kind: payload.kind,
+            sourceChannel,
+            visibility: payload.visibility,
+            idempotencyKey,
+          });
+        } catch (err) {
+          release();
+          setSnapshot((curr) => {
+            if (!curr) return curr;
+            let rolled = removeCaptureFromSnapshot(curr, tempCapId);
+            if (tempItemId) rolled = removeItemFromSnapshot(rolled, tempItemId);
+            return rolled;
+          });
+          if (err instanceof ApiError && err.status < 500) {
+            dismissReceipt(receiptId);
+            handleApiError(err);
+            return;
+          }
+          const saved = enqueueOfflineCapture({
+            idempotencyKey,
+            rawText: payload.rawText,
+            kind: payload.kind,
+            sourceChannel: 'pwa_offline',
+            visibility: payload.visibility,
+            capturedAt: nowIso,
+          });
+          setOutboxCount(readOfflineOutbox().length);
+          if (saved) {
+            pushReceipt('已离线暂存', '联网后自动补传', undefined, undefined, 'signal', receiptId);
+          } else {
+            pushReceipt('暂存失败，请保留内容重试', undefined, undefined, undefined, 'danger', receiptId);
+          }
+          return;
+        }
+
+        const receiptNo = String(capRes.capture.receiptNo).padStart(3, '0');
+        setSnapshot((curr) =>
+          curr
+            ? replaceCaptureInSnapshot(
+                curr,
+                tempCapId,
+                payload.directTaskHorizon ? { ...capRes.capture, triageState: 'triaged' } : capRes.capture
+              )
+            : curr
+        );
+
+        if (payload.directTaskHorizon && tempItemId) {
+          try {
+            const triaged = await api.triageCapture(capRes.capture.id, {
+              markState: 'triaged',
+              items: [
+                {
+                  kind: 'task',
+                  title: itemTitle,
+                  bodyMd: itemBody,
+                  horizon: payload.directTaskHorizon,
+                  listSlug: itemListSlug,
+                  visibility: payload.visibility,
+                  effortMin: payload.effortMin ?? null,
+                  ...(payload.remindAt ? { remindAt: payload.remindAt } : {}),
+                  tags: payload.tags ?? [],
+                  sourceQuote: payload.rawText.slice(0, 240),
+                },
+              ],
+            });
+            setSnapshot((curr) => {
+              if (!curr) return curr;
+              let next = setCaptureTriageStateInSnapshot(curr, capRes.capture.id, 'triaged');
+              const created = triaged.createdItems[0];
+              if (created) {
+                next = replaceOptimisticItem(next, tempItemId, created, workspaceDate, zone);
+              } else {
+                next = removeItemFromSnapshot(next, tempItemId);
+              }
+              return next;
+            });
+            const receiptLabel =
+              payload.directTaskHorizon === 'now'
+                ? `已设为现在做 #${receiptNo}`
+                : `已加入${HORIZON_LABELS[payload.directTaskHorizon]} #${receiptNo}`;
+            pushReceipt(
+              receiptLabel,
+              undefined,
+              '撤销',
+              () => {
+                void api.rollbackRun(triaged.runId).then(() => refreshSnapshot({ force: true })).catch(handleApiError);
+              },
+              'sage',
+              receiptId
+            );
+          } catch {
+            setSnapshot((curr) => {
+              if (!curr) return curr;
+              let next = setCaptureTriageStateInSnapshot(curr, capRes.capture.id, 'raw');
+              next = removeItemFromSnapshot(next, tempItemId);
+              return next;
+            });
+            pushReceipt(
+              `已存入收件箱 #${receiptNo}`,
+              '转为待办失败，可在收件箱重试',
+              '查看',
+              () => {
+                setHighlightCaptureId(capRes.capture.id);
+                setTab('inbox');
+              },
+              'signal',
+              receiptId
+            );
+          }
+        } else {
+          pushReceipt(
+            `已存入收件箱 #${receiptNo}`,
+            payload.visibility === 'private' ? '已加密，对 Agent 不可见' : undefined,
+            '查看',
+            () => {
+              setHighlightCaptureId(capRes.capture.id);
+              setTab('inbox');
+            },
+            'sage',
+            receiptId
+          );
+        }
+
+        release();
+        scheduleBackgroundSync(260);
+      })();
+
+      return true;
+    }
+
+    // Attachment path: persist capture, upload attachments in parallel, reconcile immediately without blocking refresh.
     let capRes;
     try {
       capRes = await api.appendCapture({
         rawText: payload.rawText,
         kind: payload.kind,
-        sourceChannel: payload.kind === 'voice' ? 'web_voice' : 'web_drop',
+        sourceChannel,
         visibility: payload.visibility,
         idempotencyKey,
       });
@@ -1222,8 +1458,7 @@ export function App() {
     }
 
     const receiptNo = String(capRes.capture.receiptNo).padStart(3, '0');
-    const titleSource = payload.cleanText || payload.rawText;
-    let createdItemId: string | undefined;
+    let createdItem: FolioItem | undefined;
 
     if (payload.directTaskHorizon) {
       try {
@@ -1232,10 +1467,10 @@ export function App() {
           items: [
             {
               kind: 'task',
-              title: titleSource.split('\n')[0]!.slice(0, 140),
-              bodyMd: payload.rawText.includes('\n') ? payload.rawText : '',
+              title: itemTitle,
+              bodyMd: itemBody,
               horizon: payload.directTaskHorizon,
-              listSlug: payload.visibility === 'private' ? 'private' : 'inbox',
+              listSlug: itemListSlug,
               visibility: payload.visibility,
               effortMin: payload.effortMin ?? null,
               ...(payload.remindAt ? { remindAt: payload.remindAt } : {}),
@@ -1244,7 +1479,7 @@ export function App() {
             },
           ],
         });
-        createdItemId = triaged.createdItems[0]?.id;
+        createdItem = triaged.createdItems[0];
         const receiptLabel =
           payload.directTaskHorizon === 'now'
             ? `已设为现在做 #${receiptNo}`
@@ -1276,31 +1511,43 @@ export function App() {
       );
     }
 
+    setSnapshot((curr) => {
+      if (!curr) return curr;
+      let next = upsertCaptureInSnapshot(
+        curr,
+        createdItem ? { ...capRes.capture, triageState: 'triaged' } : capRes.capture
+      );
+      if (createdItem) next = reconcileSnapshotItem(next, createdItem, null, workspaceDate, zone);
+      return next;
+    });
+
     if (payload.pendingAttachments && payload.pendingAttachments.length > 0) {
-      for (const att of payload.pendingAttachments) {
-        try {
-          await api.uploadAttachment({
-            file: att.blob,
-            filename: att.filename,
-            captureId: capRes.capture.id,
-            itemId: createdItemId,
-            visibility: payload.visibility,
-            durationMs: att.durationMs,
-            transcript: att.kind === 'audio' ? payload.rawText : undefined,
-          });
-        } catch (err) {
-          handleApiError(err);
-        }
-      }
+      await Promise.all(
+        payload.pendingAttachments.map(async (att) => {
+          try {
+            await api.uploadAttachment({
+              file: att.blob,
+              filename: att.filename,
+              captureId: capRes.capture.id,
+              itemId: createdItem?.id,
+              visibility: payload.visibility,
+              durationMs: att.durationMs,
+              transcript: att.kind === 'audio' ? payload.rawText : undefined,
+            });
+          } catch (err) {
+            handleApiError(err);
+          }
+        })
+      );
     }
 
     setComposerSheetOpen(false);
-    await refreshSnapshot();
+    scheduleBackgroundSync(180);
     return true;
   }
 
   async function handleCalmComplete(item: FolioItem) {
-    if (completingIds[item.id]) return;
+    if (isOptimisticId(item.id) || completingIds[item.id]) return;
     const nextStatus = item.status === 'done' ? 'open' : 'done';
     const nowIso = new Date().toISOString();
     setCompletingIds((prev) => ({ ...prev, [item.id]: true }));
@@ -2266,27 +2513,74 @@ export function App() {
               attachments={allAttachments}
               highlightCaptureId={highlightCaptureId}
               onQuickTriage={async (cap, horizon, kind) => {
+                if (isOptimisticId(cap.id)) return;
+                const nowIso = new Date().toISOString();
+                const tempItemId = `opt_itm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+                const listSlug =
+                  cap.visibility === 'private'
+                    ? 'private'
+                    : kind === 'reference'
+                      ? 'reading'
+                      : kind === 'idea'
+                        ? 'concepts'
+                        : 'inbox';
+                const title = cap.rawText.split('\n')[0]!.slice(0, 140);
+                mutationEpochRef.current += 1;
+                inFlightMutationsRef.current += 1;
+                let released = false;
+                const release = () => {
+                  if (!released) {
+                    released = true;
+                    inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+                  }
+                };
+                setSnapshot((curr) => {
+                  if (!curr) return curr;
+                  let next = setCaptureTriageStateInSnapshot(curr, cap.id, 'triaged');
+                  const optItem = makeOptimisticItem({
+                    id: tempItemId,
+                    title,
+                    bodyMd: cap.rawText,
+                    kind,
+                    horizon,
+                    listSlug,
+                    visibility: cap.visibility,
+                    sourceCaptureId: cap.id,
+                    sourceQuote: cap.rawText.slice(0, 240),
+                    nowIso,
+                  });
+                  next = reconcileSnapshotItem(next, optItem, null, workspaceDate, zone);
+                  return next;
+                });
+                const receiptId = pushReceipt(
+                  `已将 #${String(cap.receiptNo).padStart(3, '0')} 移至${HORIZON_LABELS[horizon]}`
+                );
                 try {
                   const res = await api.triageCapture(cap.id, {
                     markState: 'triaged',
                     items: [
                       {
                         kind,
-                        title: cap.rawText.split('\n')[0]!.slice(0, 140),
+                        title,
                         bodyMd: cap.rawText,
                         horizon,
-                        listSlug:
-                          cap.visibility === 'private'
-                            ? 'private'
-                            : kind === 'reference'
-                              ? 'reading'
-                              : kind === 'idea'
-                                ? 'concepts'
-                                : 'inbox',
+                        listSlug,
                         visibility: cap.visibility,
                         sourceQuote: cap.rawText.slice(0, 240),
                       },
                     ],
+                  });
+                  release();
+                  setSnapshot((curr) => {
+                    if (!curr) return curr;
+                    let next = setCaptureTriageStateInSnapshot(curr, cap.id, 'triaged');
+                    const created = res.createdItems?.[0];
+                    if (created) {
+                      next = replaceOptimisticItem(next, tempItemId, created, workspaceDate, zone);
+                    } else {
+                      next = removeItemFromSnapshot(next, tempItemId);
+                    }
+                    return next;
                   });
                   pushReceipt(
                     `已将 #${String(cap.receiptNo).padStart(3, '0')} 移至${HORIZON_LABELS[horizon]}`,
@@ -2294,40 +2588,59 @@ export function App() {
                     '撤销',
                     () => {
                       void api.rollbackRun(res.runId).then(() => refreshSnapshot({ force: true })).catch(handleApiError);
-                    }
+                    },
+                    'sage',
+                    receiptId
                   );
-                  setSnapshot((curr) => {
-                    if (!curr) return curr;
-                    let next: WorkspaceSnapshot = {
-                      ...curr,
-                      rawCaptures: (curr.rawCaptures ?? []).filter((c) => c.id !== cap.id),
-                    };
-                    for (const created of res.createdItems ?? []) {
-                      next = reconcileSnapshotItem(next, created, null, workspaceDate, zone);
-                    }
-                    return next;
-                  });
                   scheduleBackgroundSync(240);
                 } catch (err) {
+                  release();
+                  dismissReceipt(receiptId);
+                  setSnapshot((curr) => {
+                    if (!curr) return curr;
+                    let rolled = setCaptureTriageStateInSnapshot(curr, cap.id, cap.triageState);
+                    rolled = removeItemFromSnapshot(rolled, tempItemId);
+                    return rolled;
+                  });
                   handleApiError(err);
                 }
               }}
               onParkCapture={async (cap) => {
+                if (isOptimisticId(cap.id)) return;
+                mutationEpochRef.current += 1;
+                inFlightMutationsRef.current += 1;
+                let released = false;
+                const release = () => {
+                  if (!released) {
+                    released = true;
+                    inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+                  }
+                };
+                setSnapshot((curr) => (curr ? setCaptureTriageStateInSnapshot(curr, cap.id, 'parked') : curr));
+                const receiptId = pushReceipt(`#${String(cap.receiptNo).padStart(3, '0')} 已归档`);
                 try {
                   const res = await api.triageCapture(cap.id, { markState: 'parked', items: [] });
-                  pushReceipt(`#${String(cap.receiptNo).padStart(3, '0')} 已归档`, undefined, '撤销', () => {
-                    void api.rollbackRun(res.runId).then(() => refreshSnapshot({ force: true })).catch(handleApiError);
-                  });
-                  setSnapshot((curr) =>
-                    curr ? { ...curr, rawCaptures: (curr.rawCaptures ?? []).filter((c) => c.id !== cap.id) } : curr
+                  release();
+                  pushReceipt(
+                    `#${String(cap.receiptNo).padStart(3, '0')} 已归档`,
+                    undefined,
+                    '撤销',
+                    () => {
+                      void api.rollbackRun(res.runId).then(() => refreshSnapshot({ force: true })).catch(handleApiError);
+                    },
+                    'sage',
+                    receiptId
                   );
                   scheduleBackgroundSync(240);
                 } catch (err) {
+                  release();
+                  dismissReceipt(receiptId);
+                  setSnapshot((curr) => (curr ? setCaptureTriageStateInSnapshot(curr, cap.id, cap.triageState) : curr));
                   handleApiError(err);
                 }
               }}
               onChanged={async () => {
-                await refreshSnapshot({ force: true });
+                void refreshSnapshot({ force: true });
               }}
               onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
               onError={handleApiError}
@@ -2363,7 +2676,7 @@ export function App() {
                 }
               }}
               onChanged={async () => {
-                await refreshSnapshot();
+                void refreshSnapshot({ force: true });
               }}
               onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
               onError={handleApiError}
@@ -2424,21 +2737,32 @@ export function App() {
               onRollbackRun={async (runId) => {
                 try {
                   const res = await api.rollbackRun(runId);
+                  setSnapshot((prev) =>
+                    prev
+                      ? { ...prev, runs: (prev.runs ?? []).map((r) => (r.runId === runId ? { ...r, reverted: true } : r)) }
+                      : prev
+                  );
                   pushReceipt(
                     '已撤销该批次',
                     `恢复 ${res.revertedCount} 项${res.skippedConflicts.length > 0 ? `，保留 ${res.skippedConflicts.length} 项手动编辑` : ''}`
                   );
-                  await refreshSnapshot();
+                  void refreshSnapshot({ force: true });
                 } catch (err) {
                   handleApiError(err);
                 }
               }}
               onToggleKillSwitch={async (enabled) => {
+                setSnapshot((prev) =>
+                  prev ? { ...prev, settings: { ...prev.settings, agentWritesEnabled: enabled } } : prev
+                );
                 try {
                   await api.updateSettings({ agentWritesEnabled: enabled });
                   pushReceipt(enabled ? '已恢复 Agent 写入' : '已暂停 Agent 写入');
-                  await refreshSnapshot();
+                  scheduleBackgroundSync(240);
                 } catch (err) {
+                  setSnapshot((prev) =>
+                    prev ? { ...prev, settings: { ...prev.settings, agentWritesEnabled: !enabled } } : prev
+                  );
                   handleApiError(err);
                 }
               }}
@@ -2451,20 +2775,33 @@ export function App() {
               settings={snapshot.settings}
               lists={snapshot.lists}
               onToggleKillSwitch={async (enabled) => {
+                setSnapshot((prev) =>
+                  prev ? { ...prev, settings: { ...prev.settings, agentWritesEnabled: enabled } } : prev
+                );
                 try {
                   await api.updateSettings({ agentWritesEnabled: enabled });
                   pushReceipt(enabled ? '已恢复 Agent 写入' : '已暂停 Agent 写入');
-                  await refreshSnapshot();
+                  scheduleBackgroundSync(240);
                 } catch (err) {
+                  setSnapshot((prev) =>
+                    prev ? { ...prev, settings: { ...prev.settings, agentWritesEnabled: !enabled } } : prev
+                  );
                   handleApiError(err);
                 }
               }}
               onUpdateCapacity={async (limit) => {
+                const prevLimit = snapshot.settings.todayCapacityLimit;
+                setSnapshot((prev) =>
+                  prev ? { ...prev, settings: { ...prev.settings, todayCapacityLimit: limit } } : prev
+                );
                 try {
                   await api.updateSettings({ todayCapacityLimit: limit });
                   pushReceipt(`今日上限已设为 ${limit} 项`);
-                  await refreshSnapshot();
+                  scheduleBackgroundSync(240);
                 } catch (err) {
+                  setSnapshot((prev) =>
+                    prev ? { ...prev, settings: { ...prev.settings, todayCapacityLimit: prevLimit } } : prev
+                  );
                   handleApiError(err);
                 }
               }}
@@ -2578,7 +2915,7 @@ export function App() {
           pushStatus={pushStatus}
           flushRef={sideFolioFlushRef}
           onAttachmentsChanged={async () => {
-            await refreshSnapshot();
+            void refreshSnapshot({ force: true });
           }}
           onNotify={(label, sub, tone) => pushReceipt(label, sub, undefined, undefined, tone)}
           onError={handleApiError}
@@ -2591,14 +2928,46 @@ export function App() {
           onRenew={() => void openRenew(selectedItem.id)}
           paymentAliases={paymentAliases}
           onAddStep={async (id, title, isStarter) => {
+            const tempStepId = `opt_stp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            const optStep = {
+              id: tempStepId,
+              itemId: id,
+              title,
+              isDone: false,
+              isStarter: Boolean(isStarter),
+              effortMin: null,
+              acceptanceState: 'accepted' as const,
+              authoredBy: 'human' as const,
+            };
+            mutationEpochRef.current += 1;
+            inFlightMutationsRef.current += 1;
+            let released = false;
+            const release = () => {
+              if (!released) {
+                released = true;
+                inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+              }
+            };
+            setSnapshot((curr) => (curr ? appendOptimisticStep(curr, id, optStep) : curr));
+            setDetachedItem((prev) =>
+              prev && prev.id === id ? { ...prev, steps: [...(prev.steps ?? []), optStep] } : prev
+            );
             try {
               const res = await api.addStep(id, title, isStarter);
+              release();
               if (res.item) {
                 setDetachedItem((prev) => (prev?.id === id ? res.item : prev));
                 setSnapshot((curr) => (curr ? reconcileSnapshotItem(curr, res.item, null, workspaceDate, zone) : curr));
               }
               scheduleBackgroundSync(240);
             } catch (err) {
+              release();
+              setSnapshot((curr) => (curr ? removeOptimisticStep(curr, id, tempStepId) : curr));
+              setDetachedItem((prev) =>
+                prev && prev.id === id
+                  ? { ...prev, steps: (prev.steps ?? []).filter((s) => s.id !== tempStepId) }
+                  : prev
+              );
               handleApiError(err);
             }
           }}

@@ -203,6 +203,7 @@ async function buildWorkerRuntime(env: CloudflareWorkerEnv, ctx?: ExecutionConte
     archive,
     encryptionKey: env.FOLIO_ENCRYPTION_KEY ?? null,
     nodeId: 'cfw0',
+    waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,
     onSyncEvent: (ev) => {
       const p = realtime?.publish({ type: 'sync', ...ev, ts: new Date().toISOString() });
       if (p && ctx?.waitUntil) {

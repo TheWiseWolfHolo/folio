@@ -567,3 +567,39 @@ test('v2: human-readable proposal summary and atomic multi-item approval', async
   assert.doesNotMatch(privProp.serverDiffSummary, /998877|665544/);
   assert.match(privProp.serverDiffSummary, /私密条目/);
 });
+
+test('v2: waitUntil offloads R2 capture/item archive mirrors without blocking writes', async t => {
+  const { db, encryptionKey } = await fixture(t);
+  let putStarted = false;
+  let releasePut;
+  const putGate = new Promise((resolve) => { releasePut = resolve; });
+  const pendingSideEffects = [];
+  const slowArchive = {
+    backendName: 'r2',
+    async put() { putStarted = true; await putGate; },
+    async putImmutable() { putStarted = true; await putGate; },
+    async get() { return null; },
+    async head() { return null; },
+    async delete() {},
+    async list() { return []; },
+  };
+  const engine = new FolioEngine({
+    db,
+    archive: slowArchive,
+    encryptionKey,
+    waitUntil: (p) => pendingSideEffects.push(Promise.resolve(p)),
+  });
+
+  // appendCapture must resolve immediately while slow R2 putImmutable is still blocked!
+  const capRes = await engine.appendCapture(owner, { rawText: '秒存测试', sourceChannel: 'web_drop' });
+  assert.equal(capRes.deduplicated, false);
+  assert.equal(capRes.capture.receiptNo, 1);
+  assert.equal(putStarted, true);
+  assert.equal(pendingSideEffects.length, 1);
+
+  // Release R2 gate and verify background seal finishes cleanly
+  releasePut();
+  await Promise.all(pendingSideEffects);
+  const stored = await engine.getCaptureById(owner, capRes.capture.id);
+  assert.match(stored.archiveKey, /^captures\/\d{4}\/\d{2}\/cap_/);
+});

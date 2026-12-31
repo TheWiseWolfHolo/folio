@@ -88,6 +88,7 @@ export interface FolioEngineOptions {
   encryptionKey?: string | null;
   nodeId?: string;
   onSyncEvent?: (payload: { rev: number; actor: string; summary: string; entityType: string; entityId: string }) => void;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 export type ReminderChange = {
@@ -446,6 +447,7 @@ export class FolioEngine {
   private readonly encryptionKey: string | null;
   private readonly clock: HlcClock;
   private readonly onSyncEvent?: FolioEngineOptions['onSyncEvent'];
+  private readonly waitUntil?: FolioEngineOptions['waitUntil'];
 
   constructor(opts: FolioEngineOptions) {
     this.db = opts.db;
@@ -453,6 +455,19 @@ export class FolioEngine {
     this.encryptionKey = opts.encryptionKey?.trim() || null;
     this.clock = new HlcClock(opts.nodeId ?? 'hub0');
     this.onSyncEvent = opts.onSyncEvent;
+    this.waitUntil = opts.waitUntil;
+  }
+
+  /**
+   * Offloads non-blocking side effects (like R2 archive/mirror replication) to Cloudflare Worker's
+   * `ctx.waitUntil` in production, while running synchronously when `waitUntil` is absent (tests/CLI).
+   */
+  private runSideEffect(work: () => Promise<void>): Promise<void> {
+    if (this.waitUntil) {
+      this.waitUntil(work().catch(() => {}));
+      return Promise.resolve();
+    }
+    return work();
   }
 
   private async getHiddenListSlugs(): Promise<Set<string>> {
@@ -800,11 +815,13 @@ export class FolioEngine {
       .filter((x) => x !== null)
       .join('\n');
 
-    await this.archive
-      .put(`mirror/items/${item.horizon}/${item.id}.md`, frontmatter, { contentType: 'text/markdown; charset=utf-8' })
-      .catch(() => {
-        // Non-fatal mirror write; DB remains authoritative
-      });
+    await this.runSideEffect(async () => {
+      await this.archive
+        .put(`mirror/items/${item.horizon}/${item.id}.md`, frontmatter, { contentType: 'text/markdown; charset=utf-8' })
+        .catch(() => {
+          // Non-fatal mirror write; DB remains authoritative
+        });
+    });
   }
 
   // ==================== SETTINGS & LISTS ====================
@@ -1586,11 +1603,11 @@ export class FolioEngine {
       ? await this.maybeEncrypt(input.polishedText, `capture:${id}:polished_text`, shouldEncrypt)
       : { value: null as string | null, encrypted: false };
 
-    // Insert FIRST with atomic SQL receipt_no calculation (eliminates MAX(receipt_no) race across R2 network await)
-    let inserted = false;
+    // Insert FIRST with atomic SQL receipt_no calculation + RETURNING (avoids extra SELECT round-trip)
+    let receiptNo: number | null = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        await this.db.run(
+        const insertedRow = await this.db.get<{ receipt_no: number }>(
           `INSERT INTO raw_captures (
             id, receipt_no, kind, raw_text, polished_text, source_channel, source_context,
             source_uri, visibility, encrypted, content_hash, archive_key, triage_state,
@@ -1598,7 +1615,7 @@ export class FolioEngine {
           ) VALUES (
             ?1, COALESCE((SELECT MAX(receipt_no) FROM raw_captures), 0) + 1,
             ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 'raw', ?11, ?12, ?13, ?14
-          )`,
+          ) RETURNING receipt_no`,
           [
             id,
             input.kind,
@@ -1616,8 +1633,15 @@ export class FolioEngine {
             now,
           ]
         );
-        inserted = true;
-        break;
+        if (insertedRow && typeof insertedRow.receipt_no === 'number') {
+          receiptNo = insertedRow.receipt_no;
+          break;
+        }
+        const fallback = await this.db.get<{ receipt_no: number }>(`SELECT receipt_no FROM raw_captures WHERE id = ?1`, [id]);
+        if (fallback) {
+          receiptNo = fallback.receipt_no;
+          break;
+        }
       } catch (err) {
         if (isUniqueConstraintError(err)) {
           // Could be concurrent duplicate idempotency_key OR concurrent receipt_no collision
@@ -1633,88 +1657,114 @@ export class FolioEngine {
         throw err;
       }
     }
-    if (!inserted) {
+    if (receiptNo === null) {
       throw new FolioError({ message: 'Failed to allocate unique capture receipt number.', type: 'conflict', httpStatus: 409, exitCode: 5 });
     }
 
-    const savedBeforeArchive = await this.db.get<RawCaptureRow>(`SELECT * FROM raw_captures WHERE id = ?1`, [id]);
-    const receiptNo = savedBeforeArchive!.receipt_no;
+    // Batch FTS indexing + audit event + workspace_rev bump into ONE atomic D1 round-trip.
+    await this.guardedBatch([
+      ...this.ftsStatements({
+        docId: `capture:${id}`,
+        entityType: 'capture',
+        entityId: id,
+        visibility: input.visibility,
+        listSlug: 'inbox',
+        createdAt: capturedAt,
+        plainTexts: [input.rawText, input.polishedText ?? '', input.sourceContext ?? ''],
+      }),
+      this.prepareAudit({
+        principal,
+        entityType: 'capture',
+        entityId: id,
+        op: 'capture.append',
+        before: null,
+        after: {
+          receiptNo,
+          kind: input.kind,
+          sourceChannel: input.sourceChannel,
+          visibility: input.visibility,
+          contentHash,
+        },
+        summary: `Captured #${String(receiptNo).padStart(3, '0')} (${input.sourceChannel})`,
+      }),
+    ]);
 
-    // Write immutable archive receipt AFTER DB commit, then seal archive_key once (trigger permits NULL -> value)
+    // Write immutable R2 archive receipt & seal archive_key via ctx.waitUntil in Worker production
+    // (runs synchronously in local tests/CLI when waitUntil is not provided).
+    let sealedArchiveKey: string | null = null;
     if (this.archive.backendName !== 'none') {
       const ym = capturedAt.slice(0, 7).replace('-', '/');
       const archiveKey = `captures/${ym}/${id}.json`;
-      const receiptBody =
-        shouldEncrypt && this.encryptionKey
-          ? JSON.stringify(
-              await encryptBackupEnvelope(this.encryptionKey, {
-                id,
-                receiptNo,
-                kind: input.kind,
-                rawText: input.rawText,
-                polishedText: input.polishedText ?? null,
-                sourceChannel: input.sourceChannel,
-                sourceContext: input.sourceContext ?? null,
-                sourceUri: input.sourceUri ?? null,
-                capturedAt,
-                contentHash,
-              })
-            )
-          : JSON.stringify(
-              {
-                id,
-                receiptNo,
-                kind: input.kind,
-                rawText: input.rawText,
-                polishedText: input.polishedText ?? null,
-                sourceChannel: input.sourceChannel,
-                sourceContext: input.sourceContext ?? null,
-                sourceUri: input.sourceUri ?? null,
-                capturedAt,
-                contentHash,
-              },
-              null,
-              2
-            );
-      const okArchive = await this.archive
-        .putImmutable(archiveKey, receiptBody, 'application/json')
-        .then(() => true)
-        .catch(() => false);
-      if (okArchive) {
-        await this.db
-          .run(`UPDATE raw_captures SET archive_key = ?1 WHERE id = ?2 AND archive_key IS NULL`, [archiveKey, id])
-          .catch(() => {});
-      }
+      await this.runSideEffect(async () => {
+        const receiptBody =
+          shouldEncrypt && this.encryptionKey
+            ? JSON.stringify(
+                await encryptBackupEnvelope(this.encryptionKey, {
+                  id,
+                  receiptNo,
+                  kind: input.kind,
+                  rawText: input.rawText,
+                  polishedText: input.polishedText ?? null,
+                  sourceChannel: input.sourceChannel,
+                  sourceContext: input.sourceContext ?? null,
+                  sourceUri: input.sourceUri ?? null,
+                  capturedAt,
+                  contentHash,
+                })
+              )
+            : JSON.stringify(
+                {
+                  id,
+                  receiptNo,
+                  kind: input.kind,
+                  rawText: input.rawText,
+                  polishedText: input.polishedText ?? null,
+                  sourceChannel: input.sourceChannel,
+                  sourceContext: input.sourceContext ?? null,
+                  sourceUri: input.sourceUri ?? null,
+                  capturedAt,
+                  contentHash,
+                },
+                null,
+                2
+              );
+        const okArchive = await this.archive
+          .putImmutable(archiveKey, receiptBody, 'application/json')
+          .then(() => true)
+          .catch(() => false);
+        if (okArchive) {
+          await this.db
+            .run(`UPDATE raw_captures SET archive_key = ?1 WHERE id = ?2 AND archive_key IS NULL`, [archiveKey, id])
+            .then(() => {
+              sealedArchiveKey = archiveKey;
+            })
+            .catch(() => {});
+        }
+      });
     }
 
-    await this.indexFtsDocument({
-      docId: `capture:${id}`,
-      entityType: 'capture',
-      entityId: id,
-      visibility: input.visibility,
-      listSlug: 'inbox',
-      createdAt: capturedAt,
-      plainTexts: [input.rawText, input.polishedText ?? '', input.sourceContext ?? ''],
-    });
-
-    await this.recordAuditAndBumpRev({
-      principal,
-      entityType: 'capture',
-      entityId: id,
-      op: 'capture.append',
-      before: null,
-      after: {
+    return {
+      capture: {
+        id,
         receiptNo,
         kind: input.kind,
+        rawText: input.rawText,
+        polishedText: input.polishedText ?? null,
         sourceChannel: input.sourceChannel,
+        sourceContext: input.sourceContext ?? null,
+        sourceUri: input.sourceUri ?? null,
         visibility: input.visibility,
+        encrypted: rawEnc.encrypted,
         contentHash,
+        archiveKey: sealedArchiveKey,
+        triageState: 'raw',
+        actorId: principal.actorId,
+        idempotencyKey: scopedIdemKey,
+        capturedAt,
+        createdAt: now,
       },
-      summary: `Captured #${String(receiptNo).padStart(3, '0')} (${input.sourceChannel})`,
-    });
-
-    const saved = await this.db.get<RawCaptureRow>(`SELECT * FROM raw_captures WHERE id = ?1`, [id]);
-    return { capture: await this.hydrateCapture(saved!), deduplicated: false };
+      deduplicated: false,
+    };
   }
 
   async listCaptures(
@@ -1996,27 +2046,28 @@ export class FolioEngine {
 
     if (input.remindAt) await this.onReminderChange?.({ messageIds: [], reason: 'schedule' });
     const item = await this.getItemDetail(principal, id);
-    await this.indexItem(item);
-
-    await this.recordAuditAndBumpRev({
-      principal,
-      runId: input.runId,
-      entityType: 'item',
-      entityId: id,
-      op: 'item.create',
-      before: null,
-      after: {
-        title: effectiveVisibility === 'private' ? '[private]' : input.title,
-        kind: input.kind,
-        horizon: input.horizon,
-        listSlug: input.listSlug,
-        status: input.status,
-        sourceCaptureId: input.sourceCaptureId ?? null,
-        ...(input.billing ? { billingChanged: true } : {}),
-      },
-      reason: input.reason ?? null,
-      summary: `Created ${input.kind}: ${effectiveVisibility === 'private' ? '[private]' : input.title}`,
-    });
+    await this.guardedBatch([
+      ...(await this.itemIndexStatements(item)),
+      this.prepareAudit({
+        principal,
+        runId: input.runId,
+        entityType: 'item',
+        entityId: id,
+        op: 'item.create',
+        before: null,
+        after: {
+          title: effectiveVisibility === 'private' ? '[private]' : input.title,
+          kind: input.kind,
+          horizon: input.horizon,
+          listSlug: input.listSlug,
+          status: input.status,
+          sourceCaptureId: input.sourceCaptureId ?? null,
+          ...(input.billing ? { billingChanged: true } : {}),
+        },
+        reason: input.reason ?? null,
+        summary: `Created ${input.kind}: ${effectiveVisibility === 'private' ? '[private]' : input.title}`,
+      }),
+    ]);
 
     await this.mirrorItemToArchive(item);
     return item;
@@ -3055,9 +3106,15 @@ export class FolioEngine {
         await this.db.batch(stmts);
       }
 
-      // Delete old plaintext mirror if moved into private vault OR moved to another horizon
-      if (this.archive.backendName !== 'none' && (nextVisibility === 'private' || nextHorizon !== current.horizon)) {
-        await this.archive.delete(`mirror/items/${current.horizon}/${current.id}.md`).catch(() => {});
+      // Delete old plaintext mirror synchronously when moving to private vault (zero privacy window);
+      // offload plain horizon-move mirror cleanup to background side-effect.
+      if (this.archive.backendName !== 'none') {
+        const oldMirrorKey = `mirror/items/${current.horizon}/${current.id}.md`;
+        if (nextVisibility === 'private') {
+          await this.archive.delete(oldMirrorKey).catch(() => {});
+        } else if (nextHorizon !== current.horizon) {
+          await this.runSideEffect(() => this.archive.delete(oldMirrorKey).catch(() => {}));
+        }
       }
 
       const updated = await this.getItemDetail(principal, current.id);

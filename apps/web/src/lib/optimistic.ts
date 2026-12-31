@@ -1,5 +1,17 @@
 import { deadlineDay, tryDateInZone } from './dates';
-import type { FolioItem, Horizon, ItemBilling, ItemSchedule, ItemStatus, WorkspaceSnapshot } from './types';
+import type {
+  FolioItem,
+  Horizon,
+  ItemBilling,
+  ItemKind,
+  ItemSchedule,
+  ItemStatus,
+  MicroStep,
+  RawCapture,
+  TriageState,
+  Visibility,
+  WorkspaceSnapshot,
+} from './types';
 import { CLOSED_STATUSES } from './workspace';
 
 function isForecastOnly(item: FolioItem): boolean {
@@ -307,4 +319,218 @@ export function applyOptimisticCarryover(
     }
   }
   return next;
+}
+
+export function isOptimisticId(id: string | null | undefined): boolean {
+  return Boolean(id && (id.startsWith('opt_cap_') || id.startsWith('opt_itm_') || id.startsWith('opt_stp_')));
+}
+
+export function nextOptimisticReceiptNo(snap: WorkspaceSnapshot | null): number {
+  if (!snap) return 1;
+  let maxNo = 0;
+  for (const c of snap.allCaptures ?? []) {
+    if (c.receiptNo > maxNo) maxNo = c.receiptNo;
+  }
+  for (const c of snap.rawCaptures ?? []) {
+    if (c.receiptNo > maxNo) maxNo = c.receiptNo;
+  }
+  return maxNo + 1;
+}
+
+export function makeOptimisticCapture(params: {
+  id: string;
+  receiptNo: number;
+  rawText: string;
+  kind: RawCapture['kind'];
+  sourceChannel: string;
+  visibility: Visibility;
+  triageState: TriageState;
+  nowIso: string;
+}): RawCapture {
+  return {
+    id: params.id,
+    receiptNo: params.receiptNo,
+    kind: params.kind,
+    rawText: params.rawText,
+    polishedText: null,
+    sourceChannel: params.sourceChannel,
+    sourceContext: null,
+    sourceUri: null,
+    visibility: params.visibility,
+    encrypted: params.visibility === 'private',
+    contentHash: '',
+    archiveKey: null,
+    triageState: params.triageState,
+    capturedAt: params.nowIso,
+    createdAt: params.nowIso,
+  };
+}
+
+export function makeOptimisticItem(params: {
+  id: string;
+  title: string;
+  bodyMd: string;
+  kind: ItemKind;
+  horizon: Horizon;
+  listSlug: string;
+  visibility: Visibility;
+  effortMin?: number | null;
+  remindAt?: string | null;
+  tags?: string[];
+  sourceCaptureId?: string | null;
+  sourceQuote?: string | null;
+  nowIso: string;
+}): FolioItem {
+  return {
+    id: params.id,
+    kind: params.kind,
+    title: params.title,
+    bodyMd: params.bodyMd,
+    aiSummary: null,
+    firstStep: null,
+    status: 'open',
+    horizon: params.horizon,
+    listSlug: params.listSlug,
+    hardDeadlineAt: null,
+    schedule: null,
+    remindAt: params.remindAt ?? null,
+    remindOrigin: params.remindAt ? 'human' : undefined,
+    recurrenceRule: null,
+    recurrenceSeriesId: null,
+    recurrenceSeq: null,
+    snoozedUntil: null,
+    waitingOn: null,
+    energyLevel: null,
+    effortMin: params.effortMin ?? null,
+    stance: 'asserted',
+    confidence: null,
+    visibility: params.visibility,
+    encrypted: params.visibility === 'private',
+    tags: params.tags ?? [],
+    aiTags: [],
+    sourceCaptureId: params.sourceCaptureId ?? null,
+    sourceQuote: params.sourceQuote ?? null,
+    authoredBy: 'human',
+    version: 1,
+    etag: `"${params.id}:v1"`,
+    rolloverCount: 0,
+    dwellDays: 0,
+    wontDoReason: null,
+    createdAt: params.nowIso,
+    movedAt: params.nowIso,
+    updatedAt: params.nowIso,
+    completedAt: null,
+    steps: [],
+    annotations: [],
+  };
+}
+
+export function upsertCaptureInSnapshot(snap: WorkspaceSnapshot, capture: RawCapture): WorkspaceSnapshot {
+  const allCaptures = [capture, ...(snap.allCaptures ?? []).filter((c) => c.id !== capture.id)];
+  const rawCaptures =
+    capture.triageState === 'raw'
+      ? [capture, ...(snap.rawCaptures ?? []).filter((c) => c.id !== capture.id)]
+      : (snap.rawCaptures ?? []).filter((c) => c.id !== capture.id);
+  return { ...snap, rawCaptures, allCaptures };
+}
+
+export function replaceCaptureInSnapshot(
+  snap: WorkspaceSnapshot,
+  tempId: string,
+  realCapture: RawCapture
+): WorkspaceSnapshot {
+  const withoutTempAll = (snap.allCaptures ?? []).filter((c) => c.id !== tempId && c.id !== realCapture.id);
+  const allCaptures = [realCapture, ...withoutTempAll];
+  const withoutTempRaw = (snap.rawCaptures ?? []).filter((c) => c.id !== tempId && c.id !== realCapture.id);
+  const rawCaptures = realCapture.triageState === 'raw' ? [realCapture, ...withoutTempRaw] : withoutTempRaw;
+  return { ...snap, rawCaptures, allCaptures };
+}
+
+export function removeCaptureFromSnapshot(snap: WorkspaceSnapshot, captureId: string): WorkspaceSnapshot {
+  return {
+    ...snap,
+    rawCaptures: (snap.rawCaptures ?? []).filter((c) => c.id !== captureId),
+    allCaptures: (snap.allCaptures ?? []).filter((c) => c.id !== captureId),
+  };
+}
+
+export function setCaptureTriageStateInSnapshot(
+  snap: WorkspaceSnapshot,
+  captureId: string,
+  nextState: TriageState
+): WorkspaceSnapshot {
+  const target =
+    (snap.allCaptures ?? []).find((c) => c.id === captureId) ??
+    (snap.rawCaptures ?? []).find((c) => c.id === captureId);
+  if (!target) return snap;
+  const updated: RawCapture = { ...target, triageState: nextState };
+  const allCaptures = (snap.allCaptures ?? []).some((c) => c.id === captureId)
+    ? (snap.allCaptures ?? []).map((c) => (c.id === captureId ? updated : c))
+    : [updated, ...(snap.allCaptures ?? [])];
+  const rawCaptures =
+    nextState === 'raw'
+      ? [updated, ...(snap.rawCaptures ?? []).filter((c) => c.id !== captureId)]
+      : (snap.rawCaptures ?? []).filter((c) => c.id !== captureId);
+  return { ...snap, rawCaptures, allCaptures };
+}
+
+export function removeItemFromSnapshot(snap: WorkspaceSnapshot, itemId: string): WorkspaceSnapshot {
+  const existing =
+    (snap.allItems ?? []).find((x) => x.id === itemId) ??
+    (snap.todayItems ?? []).find((x) => x.id === itemId) ??
+    (snap.eveningItems ?? []).find((x) => x.id === itemId) ??
+    (snap.dueTodayItems ?? []).find((x) => x.id === itemId) ??
+    null;
+  const wasActive = existing ? isActiveOpen(existing) : false;
+  const lists =
+    wasActive && existing
+      ? (snap.lists ?? []).map((l) =>
+          l.slug === existing.listSlug ? { ...l, itemCount: Math.max(0, (l.itemCount ?? 0) - 1) } : l
+        )
+      : snap.lists ?? [];
+  const todayItems = removeById(snap.todayItems ?? [], itemId);
+  return {
+    ...snap,
+    allItems: removeById(snap.allItems ?? [], itemId),
+    todayItems,
+    eveningItems: removeById(snap.eveningItems ?? [], itemId),
+    dueTodayItems: removeById(snap.dueTodayItems ?? [], itemId),
+    lists,
+    resurface: snap.resurface ? { ...snap.resurface, todayCount: todayItems.length } : snap.resurface,
+  };
+}
+
+export function replaceOptimisticItem(
+  snap: WorkspaceSnapshot,
+  tempItemId: string,
+  realItem: FolioItem,
+  workspaceDate: string,
+  zone: string
+): WorkspaceSnapshot {
+  const cleaned = removeItemFromSnapshot(snap, tempItemId);
+  return reconcileSnapshotItem(cleaned, realItem, null, workspaceDate, zone);
+}
+
+export function appendOptimisticStep(snap: WorkspaceSnapshot, itemId: string, step: MicroStep): WorkspaceSnapshot {
+  const addStep = (item: FolioItem): FolioItem =>
+    item.id === itemId ? { ...item, steps: [...(item.steps ?? []), step] } : item;
+  return {
+    ...snap,
+    allItems: (snap.allItems ?? []).map(addStep),
+    todayItems: (snap.todayItems ?? []).map(addStep),
+    eveningItems: (snap.eveningItems ?? []).map(addStep),
+    dueTodayItems: (snap.dueTodayItems ?? []).map(addStep),
+  };
+}
+
+export function removeOptimisticStep(snap: WorkspaceSnapshot, itemId: string, stepId: string): WorkspaceSnapshot {
+  const dropStep = (item: FolioItem): FolioItem =>
+    item.id === itemId ? { ...item, steps: (item.steps ?? []).filter((s) => s.id !== stepId) } : item;
+  return {
+    ...snap,
+    allItems: (snap.allItems ?? []).map(dropStep),
+    todayItems: (snap.todayItems ?? []).map(dropStep),
+    eveningItems: (snap.eveningItems ?? []).map(dropStep),
+    dueTodayItems: (snap.dueTodayItems ?? []).map(dropStep),
+  };
 }
