@@ -22,8 +22,18 @@ use uuid::Uuid;
 
 const MAX_REQUEST_BYTES: usize = 17 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloatCommand {
+    Drag,
+    Collapse(bool),
+    OpenMain,
+    Hide,
+}
+
 pub struct Bridge {
     pub url: url::Url,
+    pub mini_url: url::Url,
+    pub mini_collapsed_url: url::Url,
     _lifetime: watch::Sender<()>,
 }
 struct Context {
@@ -32,19 +42,28 @@ struct Context {
     host: String,
     cookie: String,
     bootstrap: String,
+    mini_bootstrap: String,
+    mini_collapsed_bootstrap: String,
     closed: watch::Receiver<()>,
     invalid: Box<dyn Fn() + Send + Sync>,
+    float_action: Box<dyn Fn(FloatCommand) + Send + Sync>,
 }
 
 pub async fn start(
     session: Session,
     client: Client,
     invalid: impl Fn() + Send + Sync + 'static,
+    float_action: impl Fn(FloatCommand) + Send + Sync + 'static,
 ) -> std::io::Result<Bridge> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let host = listener.local_addr()?.to_string();
     let bootstrap = format!("/start/{}", Uuid::new_v4());
+    let mini_bootstrap = format!("/start-mini/{}", Uuid::new_v4());
+    let mini_collapsed_bootstrap = format!("/start-mini-collapsed/{}", Uuid::new_v4());
     let url = url::Url::parse(&format!("http://{host}{bootstrap}")).unwrap();
+    let mini_url = url::Url::parse(&format!("http://{host}{mini_bootstrap}")).unwrap();
+    let mini_collapsed_url =
+        url::Url::parse(&format!("http://{host}{mini_collapsed_bootstrap}")).unwrap();
     let cookie = format!("folio_{}={}", listener.local_addr()?.port(), Uuid::new_v4());
     let (tx, mut rx) = watch::channel(());
     let ctx = Arc::new(Context {
@@ -53,8 +72,11 @@ pub async fn start(
         host,
         cookie,
         bootstrap,
+        mini_bootstrap,
+        mini_collapsed_bootstrap,
         closed: rx.clone(),
         invalid: Box::new(invalid),
+        float_action: Box::new(float_action),
     });
     let router = Router::new()
         .route("/api/v1/ws", get(socket))
@@ -67,7 +89,12 @@ pub async fn start(
             })
             .await;
     });
-    Ok(Bridge { url, _lifetime: tx })
+    Ok(Bridge {
+        url,
+        mini_url,
+        mini_collapsed_url,
+        _lifetime: tx,
+    })
 }
 
 fn local(headers: &HeaderMap, host: &str) -> bool {
@@ -97,22 +124,63 @@ fn asset(path: &str) -> Option<&'static [u8]> {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"))
 }
 
+#[derive(serde::Deserialize)]
+struct CollapsePayload {
+    collapsed: bool,
+}
+
 async fn route(State(ctx): State<Arc<Context>>, req: Request) -> Response {
     let path = req.uri().path();
-    if path == ctx.bootstrap && local(req.headers(), &ctx.host) && req.method() == "GET" {
-        let mut r = Redirect::to("/").into_response();
-        r.headers_mut().insert(
-            SET_COOKIE,
-            format!("{}; Path=/; HttpOnly; SameSite=Strict", ctx.cookie)
-                .parse()
-                .unwrap(),
-        );
-        r.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return r;
+    if req.method() == "GET" && local(req.headers(), &ctx.host) {
+        let redirect_target = if path == ctx.bootstrap {
+            Some("/")
+        } else if path == ctx.mini_bootstrap {
+            Some("/?mini=1")
+        } else if path == ctx.mini_collapsed_bootstrap {
+            Some("/?mini=1&collapsed=1")
+        } else {
+            None
+        };
+        if let Some(target) = redirect_target {
+            let mut r = Redirect::to(target).into_response();
+            r.headers_mut().insert(
+                SET_COOKIE,
+                format!("{}; Path=/; HttpOnly; SameSite=Strict", ctx.cookie)
+                    .parse()
+                    .unwrap(),
+            );
+            r.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return r;
+        }
     }
     if !ctx.authorized(req.headers()) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if path.starts_with("/_desktop/float/") {
+        if req.method() != "POST" {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        let cmd = match path {
+            "/_desktop/float/drag" => Some(FloatCommand::Drag),
+            "/_desktop/float/open-main" => Some(FloatCommand::OpenMain),
+            "/_desktop/float/hide" => Some(FloatCommand::Hide),
+            "/_desktop/float/collapse" => {
+                let Ok(bytes) = to_bytes(req.into_body(), 4096).await else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let Ok(payload) = serde_json::from_slice::<CollapsePayload>(&bytes) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                Some(FloatCommand::Collapse(payload.collapsed))
+            }
+            _ => None,
+        };
+        let Some(cmd) = cmd else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        (ctx.float_action)(cmd);
+        return StatusCode::NO_CONTENT.into_response();
     }
     if path.starts_with("/api/v1/") {
         return proxy(ctx, req)
@@ -298,6 +366,7 @@ mod tests {
             },
             c.clone(),
             || {},
+            |_| {},
         )
         .await
         .unwrap();
@@ -309,6 +378,74 @@ mod tests {
             .next()
             .unwrap();
         (bridge, c, cookie.to_owned())
+    }
+
+    #[tokio::test]
+    async fn v2_routes_preserve_method_query_and_response_protection() {
+        let remote = Router::new().fallback(|req: Request| async move {
+            assert_eq!(req.headers()[AUTHORIZATION], "Bearer test-only");
+            assert!(!req.headers().contains_key(COOKIE));
+            format!("{} {}", req.method(), req.uri())
+        });
+        let (bridge, client, cookie) = test_bridge(remote).await;
+        for (method, path) in [
+            ("GET", "/api/v1/agenda?days=14"),
+            ("GET", "/api/v1/billing/summary?days=30"),
+            ("POST", "/api/v1/items/item_1/renew"),
+            ("GET", "/api/v1/list-groups"),
+            ("POST", "/api/v1/list-groups"),
+            ("PATCH", "/api/v1/list-groups/group_1"),
+            ("DELETE", "/api/v1/list-groups/group_1?dissolve=true"),
+            ("POST", "/api/v1/lists/reorder"),
+        ] {
+            let response = client
+                .request(method.parse().unwrap(), bridge.url.join(path).unwrap())
+                .header(COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(
+                response.headers()[CONTENT_SECURITY_POLICY],
+                "default-src 'none'; frame-ancestors 'none'; sandbox"
+            );
+            assert_eq!(response.text().await.unwrap(), format!("{method} {path}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn event_stream_forwards_cursor_and_delivers_before_eof() {
+        let remote = Router::new().route(
+            "/api/v1/events",
+            get(|h: HeaderMap| async move {
+                assert_eq!(h["last-event-id"], "42");
+                let stream = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>("data: ready\n\n")
+                })
+                .chain(futures_util::stream::pending());
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            }),
+        );
+        let (bridge, client, cookie) = test_bridge(remote).await;
+        let first = async {
+            let mut response = client
+                .get(bridge.url.join("/api/v1/events").unwrap())
+                .header(COOKIE, cookie)
+                .header("last-event-id", "42")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+            response.chunk().await.unwrap().unwrap()
+        };
+        let chunk = tokio::time::timeout(Duration::from_secs(4), first)
+            .await
+            .unwrap();
+        assert_eq!(chunk, "data: ready\n\n");
     }
 
     #[tokio::test]
@@ -437,6 +574,7 @@ mod tests {
             },
             c.clone(),
             || {},
+            |_| {},
         )
         .await
         .unwrap();
@@ -460,5 +598,134 @@ mod tests {
             .split(';')
             .any(|directive| directive.trim() == "media-src 'self' blob:"));
         assert!(html.text().await.unwrap().contains("<title>Folio</title>"));
+    }
+
+    #[tokio::test]
+    async fn mini_float_bootstrap_and_authenticated_actions() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<FloatCommand>::new()));
+        let sink = events.clone();
+        let c = crate::pairing::client().unwrap();
+        let b = start(
+            Session {
+                origin: "https://example.invalid".into(),
+                pat: "test-only".into(),
+            },
+            c.clone(),
+            || {},
+            move |cmd| sink.lock().unwrap().push(cmd),
+        )
+        .await
+        .unwrap();
+        let r = c.get(b.mini_url.clone()).send().await.unwrap();
+        assert_eq!(r.status(), 303);
+        assert_eq!(r.headers()[LOCATION], "/?mini=1");
+        let r_col = c.get(b.mini_collapsed_url.clone()).send().await.unwrap();
+        assert_eq!(r_col.status(), 303);
+        assert_eq!(r_col.headers()[LOCATION], "/?mini=1&collapsed=1");
+        let cookie = r.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let origin = b.url.origin().ascii_serialization();
+        // Unauthenticated float action is rejected
+        assert_eq!(
+            c.post(b.url.join("/_desktop/float/hide").unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        // Cross-origin Origin and cross-site Sec-Fetch-Site are rejected even with valid cookie
+        assert_eq!(
+            c.post(b.url.join("/_desktop/float/hide").unwrap())
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, "http://evil.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            c.post(b.url.join("/_desktop/float/hide").unwrap())
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, &origin)
+                .header("sec-fetch-site", "cross-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        // Non-POST method on float endpoint is rejected
+        assert_eq!(
+            c.get(b.url.join("/_desktop/float/hide").unwrap())
+                .header(COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            405
+        );
+        // Invalid JSON / missing bool on collapse returns 400 and dispatches no command
+        for bad in ["{not-json", "{}", r#"{"collapsed":"yes"}"#] {
+            assert_eq!(
+                c.post(b.url.join("/_desktop/float/collapse").unwrap())
+                    .header(COOKIE, &cookie)
+                    .header(ORIGIN, &origin)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(bad)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                400
+            );
+        }
+        // Authenticated same-origin collapse, drag & open-main succeed
+        assert_eq!(
+            c.post(b.url.join("/_desktop/float/collapse").unwrap())
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, &origin)
+                .header(CONTENT_TYPE, "application/json")
+                .body(r#"{"collapsed":true}"#)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            c.post(b.url.join("/_desktop/float/drag").unwrap())
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, &origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            c.post(b.url.join("/_desktop/float/open-main").unwrap())
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, &origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                FloatCommand::Collapse(true),
+                FloatCommand::Drag,
+                FloatCommand::OpenMain,
+            ]
+        );
     }
 }

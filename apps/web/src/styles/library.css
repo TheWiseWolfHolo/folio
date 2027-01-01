@@ -1,0 +1,1483 @@
+/* ==========================================================================
+   FOLIO V2: DUE BAND, LIBRARY DIRECTORY, BOUND TIMELINE, BILLING LEDGER, RENEWAL
+   Hairlines and type only. Amber marks a day that has come, never red.
+   ========================================================================== */
+
+.quiet-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 0;
+  padding: 22px 0;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+.ink-check-gap {
+  width: 18px;
+  flex-shrink: 0;
+}
+
+/* --------------------------------------------------------------------------
+   Due band
+   -------------------------------------------------------------------------- */
+
+.due-band {
+  margin-bottom: 26px;
+}
+
+.due-band-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding-bottom: 8px;
+}
+
+.due-band-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tone-amber);
+}
+
+.due-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  margin: 0 -14px;
+  padding: 13px 14px;
+  border-radius: 14px;
+  cursor: pointer;
+  transition: background var(--dur-micro) var(--ease-out), opacity 260ms var(--ease-out);
+}
+
+.due-row::after {
+  content: '';
+  position: absolute;
+  inset: 0 14px auto;
+  height: 1px;
+  background: var(--line);
+}
+
+.due-row:hover {
+  background: var(--row-hover);
+}
+
+.due-row[data-selected='true'] {
+  background: var(--lift-bg);
+  box-shadow: var(--lift-shadow);
+}
+
+.due-row:hover::after,
+.due-row[data-selected='true']::after {
+  opacity: 0;
+}
+
+.due-row[data-completing='true'] {
+  opacity: 0.42;
+}
+
+.due-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.due-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--faint);
+}
+
+.due-reason {
+  color: var(--tone-amber);
+  font-variant-numeric: tabular-nums;
+}
+
+.due-row[data-postponed='true'] .due-reason {
+  color: var(--faint);
+}
+
+.due-later {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.due-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.due-actions .btn-secondary {
+  margin-left: 6px;
+}
+
+.due-cancel {
+  color: var(--faint);
+}
+
+.due-more,
+.charge-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  transition: color var(--dur-micro);
+}
+
+.due-more:hover,
+.charge-line:hover {
+  color: var(--ink);
+}
+
+.charge-line {
+  margin: -18px 0 22px;
+}
+
+.carryover-note {
+  margin: 0;
+  padding: 0 4px 8px;
+}
+
+/* The dial leaves room for the band, so a due bill stays in sight while focusing. */
+.sanctuary-stage:has(+ .due-band) {
+  min-height: calc(100dvh - 330px);
+}
+
+.sanctuary-stage + .due-band {
+  max-width: 560px;
+  margin-inline: auto;
+}
+
+/* --------------------------------------------------------------------------
+   Library layout and directory rail
+   -------------------------------------------------------------------------- */
+
+.editorial-measure-library {
+  width: 100%;
+  max-width: 1080px;
+  margin: 0 auto;
+}
+
+.library {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.library-body {
+  min-width: 0;
+}
+
+.directory {
+  font-size: 13.5px;
+}
+
+.directory-toggle {
+  display: none;
+}
+
+.dir-block {
+  padding-bottom: 14px;
+  border-radius: 8px;
+}
+
+.dir-block:first-child {
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.dir-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+}
+
+.dir-link {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  text-align: left;
+  transition: color var(--dur-micro);
+}
+
+.dir-link > svg {
+  flex-shrink: 0;
+}
+
+.dir-link[data-quiet='true'] {
+  color: var(--faint);
+}
+
+button.dir-link:hover {
+  color: var(--ink);
+}
+
+.dir-row[data-current='true'] .dir-link {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* A bookmark tick on the binding edge marks the open page. */
+.dir-row[data-current='true']::before {
+  content: '';
+  position: absolute;
+  left: -14px;
+  top: 50%;
+  width: 7px;
+  height: 1.5px;
+  background: var(--signal);
+}
+
+.dir-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dir-count {
+  margin-left: auto;
+  padding-left: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--faint);
+}
+
+.dir-group {
+  padding-bottom: 12px;
+}
+
+.dir-group-head .dir-link {
+  gap: 6px;
+  font-weight: 500;
+}
+
+.dir-members {
+  padding-left: 20px;
+}
+
+.dir-hint {
+  margin: 0;
+  padding: 5px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--faint);
+}
+
+.dir-tools {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.dir-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  transition: color var(--dur-micro), background var(--dur-micro);
+}
+
+.dir-tool:hover:not([aria-disabled='true']) {
+  background: var(--canvas-2);
+  color: var(--ink);
+}
+
+.dir-tool[aria-disabled='true'] {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.dir-grip {
+  flex-shrink: 0;
+  margin-right: 5px;
+  color: var(--faint);
+  cursor: grab;
+}
+
+.dir-row[draggable='true'] {
+  cursor: grab;
+}
+
+.dir-row[data-dragging='true'] {
+  opacity: 0.4;
+}
+
+.dir-row[data-drop='before'] {
+  box-shadow: 0 -1.5px 0 var(--ink);
+}
+
+.dir-row[data-drop='after'] {
+  box-shadow: 0 1.5px 0 var(--ink);
+}
+
+.dir-row[data-drop='into'],
+.dir-block[data-drop='into'] {
+  background: var(--accent-soft);
+}
+
+.dir-rename {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0 12px;
+}
+
+.dir-rename-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dir-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.dir-foot-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--muted);
+  transition: color var(--dur-micro);
+}
+
+.dir-foot-btn:hover,
+.dir-foot-btn[aria-pressed='true'] {
+  color: var(--ink);
+}
+
+.dir-foot-arrange {
+  margin-left: auto;
+}
+
+@media (min-width: 960px) {
+  .library {
+    grid-template-columns: 232px minmax(0, 1fr);
+    column-gap: 52px;
+  }
+
+  .directory {
+    position: sticky;
+    top: calc(var(--chrome-h) + 22px);
+    align-self: start;
+    max-height: calc(100dvh - var(--chrome-h) - 104px);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .directory-body {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .directory-scroll {
+    min-height: 0;
+    margin: 0 -14px;
+    padding: 0 14px;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+
+  .library-body {
+    position: relative;
+  }
+
+  /* The binding between directory and page. */
+  .library-body::before {
+    content: '';
+    position: absolute;
+    left: -26px;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--line);
+  }
+}
+
+@media (min-width: 1180px) and (max-width: 1399px) {
+  .editorial-main[data-inspector-open='true'] .library {
+    grid-template-columns: 176px minmax(0, 1fr);
+    column-gap: 40px;
+  }
+
+  .editorial-main[data-inspector-open='true'] .library-body::before {
+    left: -20px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Library body
+   -------------------------------------------------------------------------- */
+
+.list-intro {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.list-intro p {
+  margin: 0;
+  max-width: 60ch;
+  padding-top: 4px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.list-intro .ghost-btn {
+  flex-shrink: 0;
+}
+
+.tag-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin: -8px 0 18px;
+}
+
+.tag-filter-btn {
+  display: inline-flex;
+  align-items: baseline;
+  min-height: 28px;
+  padding: 4px 0;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  color: var(--muted);
+  transition: color var(--dur-micro);
+}
+
+.tag-filter-btn .dir-count {
+  padding-left: 5px;
+}
+
+.tag-filter-btn:hover {
+  color: var(--ink);
+}
+
+.tag-filter-btn[aria-pressed='true'] {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 5px;
+}
+
+.far-block {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.far-block .ledger-list {
+  margin-top: 8px;
+}
+
+.gem-main {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+}
+
+.studio-merge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.studio-merge .meta-input {
+  max-width: 200px;
+}
+
+/* --------------------------------------------------------------------------
+   Bound timeline: dates hang left of the binding, days without anything stay blank
+   -------------------------------------------------------------------------- */
+
+.agenda-routines,
+.agenda-stale {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.agenda-routines .bare-link {
+  display: inline;
+  padding: 0;
+  font-size: inherit;
+}
+
+.gutter {
+  --rail: 62px;
+  position: relative;
+}
+
+.gutter::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--rail) + 12px);
+  top: 6px;
+  bottom: 0;
+  width: 1px;
+  background: var(--line-strong);
+}
+
+.gutter-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--rail) minmax(0, 1fr);
+  column-gap: 38px;
+  align-items: start;
+}
+
+.gutter-date {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding-top: 9px;
+  font-family: var(--font-mono);
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.gutter-day {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.gutter-weekday {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+/* A stitch on the binding for each day that holds something. */
+.gutter-date::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--rail) + 9px);
+  top: 18px;
+  width: 7px;
+  height: 1px;
+  background: var(--muted);
+}
+
+.gutter-row[data-today='true'] .gutter-date::after {
+  left: calc(var(--rail) + 10px);
+  top: 16px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--signal);
+}
+
+.gutter-gap {
+  align-items: center;
+}
+
+.gutter-gap-label {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.gutter-month {
+  margin-top: 4px;
+}
+
+.gutter-month .gutter-date {
+  padding-top: 12px;
+  font-size: 11px;
+}
+
+.gutter-month-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+}
+
+.gutter-month-name {
+  font-family: var(--font-serif);
+  font-size: 20px;
+}
+
+.gutter-month-count {
+  font-size: 12.5px;
+  color: var(--faint);
+}
+
+.gutter-end {
+  padding-top: 20px;
+  font-size: 12.5px;
+  color: var(--faint);
+}
+
+.gutter-end .gutter-date::after {
+  display: none;
+}
+
+.agenda-entry {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+}
+
+.agenda-entry[data-completing='true'] {
+  opacity: 0.42;
+}
+
+.agenda-copy {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.agenda-title {
+  display: block;
+  font-size: 14.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.agenda-copy .row-submeta {
+  margin-top: 2px;
+  font-size: 12.5px;
+}
+
+button.agenda-copy:hover .agenda-title,
+.agenda-preview:hover .agenda-title {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+
+/* A page that has not been printed yet. No box to tick, only an outline. */
+.agenda-preview .agenda-title {
+  color: var(--muted);
+}
+
+.agenda-preview-mark {
+  width: 14px;
+  margin: 10px 2px 0;
+  border-top: 1.5px dashed var(--faint);
+  flex-shrink: 0;
+}
+
+.agenda-jump {
+  flex-shrink: 0;
+  margin-top: 4px;
+  color: var(--faint);
+}
+
+.agenda-today-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.agenda-today-link:hover {
+  color: var(--ink);
+}
+
+/* --------------------------------------------------------------------------
+   Billing ledger
+   -------------------------------------------------------------------------- */
+
+.bill-card {
+  margin-bottom: 40px;
+}
+
+.bill-card-name {
+  margin: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line-strong);
+  font-family: var(--font-serif);
+  font-size: 23px;
+  font-weight: 400;
+  color: var(--ink);
+}
+
+.bill-row,
+.bill-silent-row {
+  display: grid;
+  align-items: center;
+  column-gap: 14px;
+  min-height: 46px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.bill-row {
+  grid-template-columns: 48px minmax(0, 1fr) auto minmax(104px, auto) 62px;
+}
+
+.bill-silent-row {
+  grid-template-columns: minmax(0, 1fr) auto 62px;
+}
+
+.bill-date {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.bill-title {
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 14.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  text-align: left;
+  word-break: break-word;
+}
+
+.bill-title:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+
+.bill-settle,
+.bill-silent-facts {
+  font-size: 12.5px;
+  color: var(--faint);
+}
+
+.bill-amount,
+.ledger-sum {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.ledger-currency {
+  margin-right: 7px;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.ledger-zero {
+  font-size: 12.5px;
+  color: var(--faint);
+}
+
+.bill-action {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.bill-action .ghost-btn {
+  margin-right: -9px;
+  color: var(--ink);
+}
+
+.bill-preview-tag {
+  font-size: 12px;
+  color: var(--faint);
+}
+
+.bill-row[data-preview='true'] :is(.bill-title, .bill-date, .bill-amount) {
+  color: var(--muted);
+}
+
+.bill-foot {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(112px, auto));
+  justify-content: end;
+  gap: 10px 14px;
+  margin: 0;
+  padding-top: 12px;
+}
+
+.bill-foot dt {
+  font-size: 12px;
+  color: var(--faint);
+  text-align: right;
+}
+
+.bill-foot dd {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  margin: 2px 0 0;
+}
+
+.bill-foot-sum .ledger-sum,
+.bill-overall .ledger-sum {
+  font-weight: 500;
+}
+
+.bill-overall {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 26px;
+  padding: 14px 0;
+  border-top: 1px solid var(--ink);
+  border-bottom: 1px solid var(--line-strong);
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.bill-overall-sums {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 26px;
+}
+
+.billing-none {
+  margin: 0 0 24px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.bill-unsettled {
+  margin: -20px 0 36px;
+}
+
+.bill-silent > summary {
+  padding: 12px 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.bill-silent > summary .section-note {
+  margin-left: 6px;
+  font-weight: 400;
+}
+
+.bill-silent-facts {
+  grid-row: 2;
+}
+
+.bill-silent-row > :is(.bill-amount, .bill-action) {
+  grid-row: 1 / span 2;
+}
+
+.bill-silent-row > .bill-amount {
+  grid-column: 2;
+}
+
+.bill-silent-row > .bill-action {
+  grid-column: 3;
+}
+
+/* --------------------------------------------------------------------------
+   Renewal sheet: turning a calendar page
+   -------------------------------------------------------------------------- */
+
+.renew-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 58;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.renew-sheet {
+  width: min(440px, 100%);
+  animation: modal-lift 260ms var(--ease-spring);
+}
+
+.renew-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  max-height: calc(100dvh - 40px);
+  padding: 20px 24px 24px;
+  overflow-y: auto;
+}
+
+.renew-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.renew-copy {
+  min-width: 0;
+}
+
+.renew-title {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.renew-sub {
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.leaf-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr);
+  align-items: end;
+  gap: 12px;
+}
+
+.leaf-caption {
+  margin-bottom: 6px;
+  font-size: 12px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.leaf-page {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 132px;
+  border-radius: 4px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), 0 -3px 0 -1px var(--line-strong);
+  color: var(--ink);
+}
+
+.leaf:first-child .leaf-page {
+  background: transparent;
+  color: var(--muted);
+}
+
+.leaf:last-child .leaf-page {
+  transform-origin: top;
+  animation: leaf-turn 320ms var(--ease-out);
+}
+
+@keyframes leaf-turn {
+  from { transform: perspective(520px) rotateX(-62deg); }
+  to { transform: perspective(520px) rotateX(0); }
+}
+
+.leaf-month,
+.leaf-weekday {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.leaf-day {
+  font-family: var(--font-serif);
+  font-size: 60px;
+  line-height: 1.05;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+.leaf-end {
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.leaf-arrow {
+  align-self: center;
+  height: 1px;
+  margin-top: 20px;
+  background: var(--line-strong);
+}
+
+.renew-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.renew-option {
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  font-size: 13px;
+  color: var(--ink-2);
+  transition: border-color var(--dur-micro), color var(--dur-micro);
+}
+
+.renew-option:hover {
+  color: var(--ink);
+}
+
+.renew-option[aria-checked='true'] {
+  border-color: var(--ink);
+  box-shadow: inset 0 0 0 0.5px var(--ink);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.renew-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.renew-confirm {
+  width: 100%;
+  height: 42px;
+}
+
+/* --------------------------------------------------------------------------
+   Drawer: billing form and calendar rules
+   -------------------------------------------------------------------------- */
+
+.billing-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  color: var(--ink-2);
+  text-align: left;
+}
+
+.billing-toggle > span:first-child {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.billing-toggle-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.billing-toggle > svg {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform var(--dur-micro) var(--ease-out);
+}
+
+.billing-toggle[aria-expanded='true'] > svg {
+  transform: rotate(180deg);
+}
+
+.billing-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 14px;
+}
+
+.billing-money {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 76px;
+  gap: 10px 16px;
+}
+
+.billing-money > .prop-quick-chips {
+  grid-column: 1 / -1;
+}
+
+.billing-form .meta-input[aria-invalid='true'] {
+  border-bottom-color: var(--tone-amber);
+}
+
+.billing-problem {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--tone-amber);
+}
+
+.billing-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.billing-form-actions .ghost-btn {
+  margin-left: -9px;
+}
+
+.rec-word {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.rec-num {
+  width: 44px;
+  text-align: center;
+}
+
+.rec-interval {
+  width: 58px;
+}
+
+/* --------------------------------------------------------------------------
+   Command palette results
+   -------------------------------------------------------------------------- */
+
+.cmd-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cmd-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.cmd-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-label[data-closed='true'] {
+  color: var(--muted);
+}
+
+.cmd-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  font-size: 12px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.cmd-filter {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cmd-filter[aria-pressed='true'] {
+  border-color: var(--ink);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.cmd-notice {
+  padding: 9px 20px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* --------------------------------------------------------------------------
+   Narrow screens
+   -------------------------------------------------------------------------- */
+
+@media (max-width: 959px) {
+  .directory {
+    margin-bottom: 20px;
+    border-bottom: 1px solid var(--line-strong);
+  }
+
+  .directory-toggle {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 48px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    font-size: 15px;
+    color: var(--ink);
+    text-align: left;
+  }
+
+  .directory-toggle-label {
+    flex-shrink: 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .directory-toggle > svg {
+    margin-left: auto;
+    flex-shrink: 0;
+    transition: transform var(--dur-micro) var(--ease-out);
+  }
+
+  .directory-toggle[aria-expanded='true'] > svg {
+    transform: rotate(180deg);
+  }
+
+  .directory-body {
+    display: none;
+    padding: 4px 0 12px;
+  }
+
+  .directory[data-open='true'] .directory-body {
+    display: block;
+  }
+
+  .directory {
+    font-size: 15px;
+  }
+
+  .dir-row,
+  .dir-link,
+  .dir-foot-btn {
+    min-height: 44px;
+  }
+
+  .dir-tool {
+    width: 40px;
+    height: 44px;
+  }
+
+  .dir-row[data-current='true']::before {
+    left: -12px;
+  }
+
+  .tag-filter-btn,
+  .due-more,
+  .charge-line,
+  .agenda-today-link,
+  .far-block .section-toggle-btn {
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .due-row {
+    flex-wrap: wrap;
+    margin: 0 -8px;
+    padding: 13px 8px 5px;
+  }
+
+  .due-row::after {
+    inset: 0 8px auto;
+  }
+
+  .due-copy {
+    flex-basis: calc(100% - 60px);
+  }
+
+  .due-actions {
+    width: 100%;
+    padding-left: 22px;
+  }
+
+  .due-actions .btn-secondary {
+    margin-left: auto;
+  }
+
+  .due-actions :is(.ghost-btn, .btn-secondary),
+  .agenda-entry > .ghost-btn,
+  .bill-action .ghost-btn,
+  .renew-option {
+    height: 44px;
+  }
+
+  .due-actions .btn-secondary {
+    height: 36px;
+    padding: 0 15px;
+  }
+
+  /* iOS zooms into anything smaller than 16px. */
+  :is(.directory, .group-studio, .billing-form, .renew-sheet, .rec-detail-row) .meta-input {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .gutter {
+    --rail: 50px;
+  }
+
+  .gutter-row {
+    column-gap: 30px;
+  }
+
+  .bill-row {
+    grid-template-columns: 48px minmax(0, 1fr) auto;
+    grid-template-areas:
+      'date title amount'
+      '. settle action';
+    row-gap: 0;
+    padding: 10px 0 2px;
+    align-items: baseline;
+  }
+
+  .bill-row > .bill-date { grid-area: date; }
+  .bill-row > .bill-title { grid-area: title; }
+  .bill-row > .bill-amount { grid-area: amount; }
+  .bill-row > .bill-settle { grid-area: settle; }
+
+  .bill-row > .bill-action {
+    grid-area: action;
+    align-items: center;
+    min-height: 34px;
+  }
+
+  .bill-foot {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    justify-content: stretch;
+    gap: 10px;
+  }
+
+  .tag-filter {
+    flex-wrap: nowrap;
+    margin: -10px -16px 10px;
+    padding: 0 16px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tag-filter-btn {
+    flex-shrink: 0;
+  }
+
+  .library .room-toolbar .bare-mode-switcher {
+    gap: 11px;
+  }
+
+  .bill-silent-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .bill-silent-row > .bill-amount {
+    grid-row: 1;
+  }
+
+  .bill-silent-row > .bill-action {
+    grid-area: 2 / 2;
+    align-items: center;
+  }
+
+  .renew-overlay {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .renew-sheet {
+    width: 100%;
+    animation: sheet-up 300ms var(--ease-drawer);
+  }
+
+  .liquid-surface.renew-sheet {
+    --glass-r: 26px;
+    border-radius: var(--glass-r) var(--glass-r) 0 0;
+  }
+
+  .renew-body {
+    max-height: 90dvh;
+    padding-bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .renew-confirm {
+    height: 48px;
+  }
+
+  .cmd-panel .kbd-cap {
+    display: none;
+  }
+
+  .studio-merge,
+  .group-studio-foot > .btn-ink {
+    width: 100%;
+  }
+
+  .group-studio-foot > .btn-ink {
+    height: 44px;
+  }
+}

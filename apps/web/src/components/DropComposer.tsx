@@ -703,7 +703,15 @@ export function DropComposer({
               >
                 <CornerDownLeft size={12.5} strokeWidth={2} />
                 <span>
-                  {effectiveTarget === 'inbox' ? '保存' : effectiveTarget === 'evening' ? '加入今晚' : '加入今日'}
+                  {busy
+                    ? pendingAttachments.length > 0
+                      ? '上传中…'
+                      : '保存中…'
+                    : effectiveTarget === 'inbox'
+                      ? '保存'
+                      : effectiveTarget === 'evening'
+                        ? '加入今晚'
+                        : '加入今日'}
                 </span>
               </button>
             </div>

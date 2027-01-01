@@ -288,3 +288,104 @@ test('MCP: scoped attachment metadata, untrusted filenames and reminder triage/o
   const proposed = await call('organize_tasks', { itemId, ifMatchEtag: owner.item.etag, remindAt: null });
   assert.equal(proposed.mode, 'proposed');
 });
+
+test('MCP v2: scoped agenda, billing, groups, protected proposals and atomic organization', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T00:00Z') });
+  const db = new NodeSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  await runMigrations(db);
+  const engine = new FolioEngine({ db, encryptionKey: randomHex(32) });
+  const pepper = randomHex(32);
+  async function connect(scopes, allowedLists = []) {
+    const { plaintextToken } = await createCapabilityToken(db, pepper, { name: 'Agent', kind: 'agt', scopes, allowedLists });
+    const principal = await authenticateBearerToken(db, pepper, plaintextToken, { surface: 'mcp' });
+    const server = createFolioMcpServer(engine, principal);
+    const client = new Client({ name: 'v2', version: '2' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    t.after(async () => { await client.close(); await server.close(); });
+    return async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  }
+  const scopes = ['tasks:read', 'tasks:organize', 'tasks:create', 'capture:read', 'lists:manage', 'billing:read', 'billing:write'];
+  const call = await connect(scopes);
+  const scoped = await connect(scopes, ['ai']);
+  const manage = args => call('manage_lists', args);
+  const { group } = await manage({ action: 'create_group', name: 'Work' });
+  const groupId = group.id;
+  assert.equal((await manage({ action: 'rename_group', groupId, name: 'Project' })).group.name, 'Project');
+  assert.equal((await manage({ action: 'set_list_group', slug: 'ai', groupId })).list.groupId, groupId);
+  assert.ok((await manage({ action: 'reorder_lists', orderedSlugs: ['ai', 'focus'] })).ok);
+  assert.equal((await scoped('manage_lists', { action: 'dissolve_group', groupId })).ok, false);
+  assert.ok((await manage({ action: 'dissolve_group', groupId })).ok);
+  const billing = { amount: '5.51', currency: 'USD', paymentAlias: 'GreenCard', settle: 'auto', mode: 'notify' };
+  const { capture } = await engine.appendCapture(OWNER_PRINCIPAL, { rawText: 'subscriptions' });
+  const triaged = await call('triage_capture', { captureId: capture.id, items: [{
+    title: 'Visible', listSlug: 'ai', billing, recurrenceRule: 'every_months:3:1', hardDeadlineAt: '2031-01-01',
+    schedule: { basis: 'deadline', anchorDate: '2031-01-01', timeZone: 'UTC', reminderLocalTime: null, leadDays: null },
+  }] });
+  assert.ok(triaged.ok);
+  const first = triaged.createdItems[0];
+  const second = await engine.createItem(OWNER_PRINCIPAL, { title: 'Outside', billing, hardDeadlineAt: '2031-01-03' });
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'Hidden', billing, listSlug: 'private', hardDeadlineAt: '2031-01-04' });
+  const agenda = await scoped('query_agenda', { days: 120 });
+  assert.ok(agenda.upcoming.some(e => e.projected && e.date === '2031-04-01'));
+  const summary = await scoped('get_billing_summary');
+  assert.deepEqual(summary.overallTotals, { USD: '5.51' });
+  assert.doesNotMatch(JSON.stringify([agenda, summary]), /Hidden|Outside/);
+  const proposal = await call('organize_tasks', { itemId: second.id, ifMatchEtag: second.etag,
+    billing: { ...billing, amount: '65.43' }, recurrenceRule: 'yearly:02-29' });
+  assert.equal(proposal.mode, 'proposed');
+  assert.doesNotMatch(proposal.serverDiffSummary, /65\.43|GreenCard/);
+  const updates = [first, second].map(i => ({ itemId: i.id, ifMatchEtag: i.etag, horizon: 'soon' }));
+  const failed = await call('organize_tasks', { updates: [updates[0], { ...updates[1], ifMatchEtag: 'stale' }] });
+  assert.equal(failed.ok, false);
+  assert.equal('appliedBeforeError' in failed, false);
+  assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, first.id)).etag, first.etag);
+  await db.run(`CREATE TRIGGER reject_second BEFORE UPDATE ON items WHEN OLD.title='Outside'
+    BEGIN SELECT RAISE(ABORT,'forced rollback'); END`);
+  assert.equal((await call('organize_tasks', { updates })).ok, false);
+  assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, first.id)).etag, first.etag);
+  await db.run('DROP TRIGGER reject_second');
+  assert.equal((await call('organize_tasks', { updates })).count, 2);
+});
+
+test('MCP v2.1 tier schemas, direct triage, protected proposals and workspace rhythm', async t => {
+  const db = new NodeSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  await runMigrations(db);
+  const engine = new FolioEngine({ db });
+  const pepper = randomHex(32);
+  const { plaintextToken } = await createCapabilityToken(db, pepper, { name: 'Agent', kind: 'agt',
+    scopes: ['tasks:read','tasks:organize','tasks:create','capture:read','proposals:create'] });
+  const principal = await authenticateBearerToken(db, pepper, plaintextToken, { surface: 'mcp' });
+  const server = createFolioMcpServer(engine, principal);
+  const client = new Client({ name: 'test', version: '2.1' });
+  const [a,b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  t.after(async () => { await client.close(); await server.close(); });
+  const call = async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  const { tools } = await client.listTools();
+  const fields = name => tools.find(tool => tool.name === name).inputSchema.properties;
+  for (const schema of [fields('triage_capture').items.items.properties, fields('organize_tasks'),
+    fields('organize_tasks').updates.items.properties, fields('propose_changes').operations.items.properties.patch.properties]) {
+    assert.deepEqual(schema.remindTier.enum, ['passive','standard','alarm']);
+  }
+  const rhythm = { dayStartTime: '10:10', eveningTime: '20:20', morningBriefingEnabled: false,
+    eveningBriefingEnabled: true, briefingChannel: 'telegram' };
+  await engine.updateSettings(OWNER_PRINCIPAL, rhythm);
+  const { capture } = await engine.appendCapture(OWNER_PRINCIPAL, { rawText: 'alarm' });
+  const result = await call('triage_capture', { captureId: capture.id,
+    items: [{ title: 'alarm', remindAt: '2031-02-02T00:00Z', remindTier: 'alarm' }] });
+  const [created] = result.createdItems;
+  assert.equal(created.remindTier, 'alarm');
+  const snap = await call('get_context_snapshot');
+  for (const [key, value] of Object.entries(rhythm)) assert.equal(snap[key], value);
+  assert.equal(snap.todayItems[0].remindTier, 'alarm');
+  const batch = await call('organize_tasks', { updates: [{ itemId: created.id, ifMatchEtag: created.etag, remindTier: 'passive' }] });
+  assert.equal(batch.results[0].remindTier, 'passive');
+  const { item } = await engine.updateItem(OWNER_PRINCIPAL, created.id, { remindTier: 'standard' });
+  const target = { itemId: item.id, ifMatchEtag: item.etag };
+  assert.equal((await call('organize_tasks', { ...target, remindTier: 'alarm' })).mode, 'proposed');
+  const proposal = await call('propose_changes', { operations: [{ ...target, op: 'update_item', patch: { remindTier: 'passive' } }] });
+  assert.match(proposal.proposal.serverDiffSummary, /常规.*静默/);
+});

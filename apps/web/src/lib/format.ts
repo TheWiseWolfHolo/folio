@@ -1,5 +1,6 @@
 import { ApiError } from './api';
-import type { CaptureKind, EnergyLevel, Horizon, ItemKind, ItemStatus, ListBucket, ListKind, TriageState, WriteMode } from './types';
+import { dateInZone, daysBetween } from './dates';
+import type { BriefingChannel, CaptureKind, EnergyLevel, Horizon, ItemBilling, ItemKind, ItemSchedule, ItemStatus, ListBucket, ListKind, RemindTier, TriageState, WriteMode } from './types';
 
 export const LIST_KIND_LABELS: Record<ListKind, string> = {
   system: '系统',
@@ -42,9 +43,23 @@ export const TRIAGE_STATE_LABELS: Record<TriageState, string> = {
 };
 
 export const WRITE_MODE_LABELS: Record<WriteMode, string> = {
+  direct_full: '全权直写',
   direct_safe: '直接整理',
   propose_only: '需确认',
   read_only: '只读',
+};
+
+export const REMIND_TIER_LABELS: Record<RemindTier, string> = {
+  passive: '静默',
+  standard: '提醒',
+  alarm: '闹钟',
+};
+
+export const BRIEFING_CHANNEL_LABELS: Record<BriefingChannel, string> = {
+  both: '两端',
+  telegram: 'Telegram',
+  ios: 'iPhone',
+  off: '关闭',
 };
 
 export const STATUS_LABELS: Record<ItemStatus, string> = {
@@ -95,6 +110,8 @@ const API_ERROR_LABELS: Record<string, string> = {
   human_only_action: '此操作仅限本人执行',
   private_vault_restricted: '私密内容受限，无法访问',
   proposal_not_pending: '该修改建议已处理',
+  insufficient_scope: '当前登录没有这项权限',
+  invalid_snooze: '只能推迟到将来的时间',
   forbidden_rollback: '无权撤销该批次',
   etag_required: '内容版本缺失，请刷新后重试',
   conflict: '操作冲突，请重试',
@@ -112,6 +129,8 @@ export function formatUserError(err: unknown): string {
       if (err.message.startsWith('scopes:')) return '请至少保留一项有效权限';
       if (err.message.startsWith('name:')) return '名称不能为空且不超过 80 字';
     }
+    // Series conflicts come with a specific Chinese reason, e.g. a next occurrence that was already edited.
+    if (err.type === 'conflict' && CJK_RE.test(err.message)) return err.message;
     const mapped = API_ERROR_LABELS[err.type];
     if (mapped) return mapped;
     if (err.status === 401) return '登录已失效，请重新验证';
@@ -194,22 +213,45 @@ export function formatRelativeTime(iso: string): string {
   return formatLocalDateTime(iso);
 }
 
-export function isLocalToday(iso: string | null | undefined): boolean {
-  if (!iso) return false;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return false;
-  const now = new Date();
-  return (
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  );
+/** `1月31日`, with the year whenever it differs from the reference day. */
+export function formatDay(date: string, today: string): string {
+  const label = `${Number(date.slice(5, 7))}月${Number(date.slice(8, 10))}日`;
+  return date.slice(0, 4) === today.slice(0, 4) ? label : `${Number(date.slice(0, 4))}年${label}`;
 }
 
-export function formatAuditFieldValue(field: string, value: unknown): string {
+const CURRENCY_SIGNS: Record<string, string> = {
+  USD: '$',
+  CNY: '¥',
+  EUR: '€',
+  GBP: '£',
+  HKD: 'HK$',
+  TWD: 'NT$',
+  JPY: 'JP¥',
+};
+
+/** Keeps the stored decimal string untouched. */
+export function formatMoney(amount: string, currency: string): string {
+  const sign = CURRENCY_SIGNS[currency];
+  return sign ? `${sign}${amount}` : `${currency} ${amount}`;
+}
+
+export function formatAuditFieldValue(field: string, value: unknown, listMap?: Map<string, ListBucket>): string {
   if (value === null || value === undefined || value === '') return '空';
   if (value === '[private]') return '私密内容';
   if (typeof value === 'boolean') return value ? '是' : '否';
+  if (field === 'billing' && typeof value === 'object') {
+    const b = value as Partial<ItemBilling>;
+    if (b.amount && b.currency) return `${formatMoney(b.amount, b.currency)}${b.paymentAlias ? ` · ${b.paymentAlias}` : ''}`;
+  }
+  if (field === 'schedule' && typeof value === 'object') {
+    const s = value as Partial<ItemSchedule>;
+    if (s.surfaceMode === 'forecast_only') return '仅入账页（不主动提醒）';
+    const basis = s.basis === 'reminder' ? '按提醒日' : '按截止日';
+    const anchor = s.anchorDate ? ` ${s.anchorDate}` : '';
+    const lead = s.leadDays && s.leadDays > 0 ? `提前 ${s.leadDays} 天` : '当天';
+    const time = s.reminderLocalTime ? ` ${s.reminderLocalTime} 提醒` : '不设提醒';
+    return `${basis}${anchor} · ${lead}${time}`;
+  }
   if (Array.isArray(value)) {
     if (value.length === 0) return '空';
     return value
@@ -227,7 +269,7 @@ export function formatAuditFieldValue(field: string, value: unknown): string {
   if (field === 'kind') return KIND_LABELS[str as ItemKind] ?? CAPTURE_KIND_LABELS[str as CaptureKind] ?? LIST_KIND_LABELS[str as ListKind] ?? str;
   if (field === 'energyLevel') return ENERGY_LABELS[str as EnergyLevel] ?? str;
   if (field === 'visibility') return VISIBILITY_LABELS[str] ?? str;
-  if (field === 'listSlug') return displayListName(str);
+  if (field === 'listSlug') return displayListName(str, listMap);
   if (field === 'acceptanceState') return ACCEPTANCE_LABELS[str] ?? str;
   if (field === 'effortMin') return `${str} 分钟`;
   if (
@@ -240,6 +282,7 @@ export function formatAuditFieldValue(field: string, value: unknown): string {
   }
   if (field === 'hardDeadlineAt' && str.length >= 10) return str.slice(0, 10);
   if (field === 'remindAt') return formatLocalDateTime(str);
+  if (field === 'remindTier') return REMIND_TIER_LABELS[str as RemindTier] ?? str;
   if (field === 'recurrenceRule') return formatRecurrenceRule(str) ?? str;
   return str;
 }
@@ -271,6 +314,16 @@ export function formatRecurrenceRule(rule: string | null | undefined, compact = 
     const d = Number(rule.slice(8));
     return Number.isFinite(d) ? (compact ? `每月${d}日` : `每月 ${d} 日`) : '每月';
   }
+  if (rule.startsWith('every_months:')) {
+    const [, n, d] = rule.split(':');
+    const span = n === '3' ? '每季' : n === '6' ? '每半年' : `每 ${n} 月`;
+    return compact ? `${span.replace(/ /g, '')}${d}日` : `${span} ${d} 日`;
+  }
+  if (rule.startsWith('yearly:')) {
+    const m = Number(rule.slice(7, 9));
+    const d = Number(rule.slice(10));
+    return compact ? `每年${m}月${d}日` : `每年 ${m} 月 ${d} 日`;
+  }
   if (rule.startsWith('after_done:')) {
     const n = Number(rule.slice(11));
     return Number.isFinite(n) ? (compact ? `隔${n}天` : `完成后隔 ${n} 天`) : '完成后重复';
@@ -278,18 +331,37 @@ export function formatRecurrenceRule(rule: string | null | undefined, compact = 
   return rule;
 }
 
-export function formatRemindBadge(iso: string | null | undefined): string | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  const now = new Date();
-  const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  const sameDay = (a: Date, b: Date) =>
-    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-  if (sameDay(d, now)) return `今天 ${hhmm}`;
-  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-  if (sameDay(d, tomorrow)) return `明天 ${hhmm}`;
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+const clockFormatters = new Map<string, Intl.DateTimeFormat>();
+
+export function formatClock(iso: string, zone = ''): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  let fmt = clockFormatters.get(zone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      ...(zone ? { timeZone: zone } : {}),
+    });
+    clockFormatters.set(zone, fmt);
+  }
+  const out = fmt.format(new Date(ms));
+  return out.startsWith('24:') ? `00:${out.slice(3)}` : out;
+}
+
+export function formatRemindBadge(iso: string | null | undefined, zone = '', workspaceToday = ''): string | null {
+  if (!iso || !Number.isFinite(Date.parse(iso))) return null;
+  const today = /^\d{4}-\d{2}-\d{2}$/.test(workspaceToday) ? workspaceToday : dateInZone(new Date().toISOString(), zone);
+  const day = dateInZone(iso, zone);
+  const distance = daysBetween(today, day);
+  const label =
+    distance === 0 ? '今天' : distance === 1 ? '明天' : distance === -1 ? '昨天' : formatDay(day, today);
+  return `${label} ${formatClock(iso, zone)}`;
+}
+
+export function isPastInstant(iso: string | null | undefined): boolean {
+  return Boolean(iso) && Date.parse(iso!) <= Date.now();
 }
 
 export function formatAuditReason(reason: string | null | undefined): string | null {

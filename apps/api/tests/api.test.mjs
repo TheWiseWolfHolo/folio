@@ -670,14 +670,15 @@ test('snapshot shares settings, lists, active items and children, validates scop
   assert.equal(snap.todayItems[0].steps[0].title, 'one');
   assert.equal(snap.todayItems[0].id, item.id);
   assert.equal(snap.eveningItems.length, 50);
-  assert.equal(snap.allItems.length, 200);
-  assert.ok(!snap.allItems.some(i => i.id === item.id));
-  assert.equal(snap.resurface.todayCount, 0);
+  assert.equal(snap.allItems.length, 206);
+  assert.ok(snap.allItems.some(i => i.id === item.id));
+  assert.equal(snap.resurface.todayCount, 1);
   const reads = () => [...first.mock.calls, ...all.mock.calls].map(call => call.arguments[0]);
   for (const table of ['settings', 'lists', 'steps', 'annotations']) {
     assert.equal(reads().filter(sql => sql.includes('FROM ' + table)).length, 1, table);
   }
-  assert.equal(reads().filter(sql => sql.includes('FROM items WHERE status IN') && !sql.includes('horizon =')).length, 1);
+  assert.equal(reads().filter(sql => sql.includes("FROM items WHERE status IN ('inbox','open','active','blocked')") && !sql.includes('horizon =')).length, 1);
+  assert.equal(reads().filter(sql => sql.includes("FROM items WHERE status IN ('done','wont_do','archived')")).length, 1);
   all.mock.resetCalls();
   first.mock.resetCalls();
   const hit = await get('"other", W/' + etag);
@@ -911,6 +912,7 @@ test('reminder routes require owner, bypass snapshot limit, replace per-device a
 });
 
 test('delivery: iOS grace, redaction, atomic claims, closure and no duplicate sends', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T00:00Z') });
   const { db, engine, bot, calls } = await reminderFixture(t, { FOLIO_PUBLIC_URL: 'https://folio.example.com' });
   const now = Date.now();
   const remindAt = new Date(now).toISOString();
@@ -956,6 +958,7 @@ test('delivery: iOS grace, redaction, atomic claims, closure and no duplicate se
 });
 
 test('delivery: unknown is terminal, HTTP 4xx is final, HTTP 5xx backs off twice and cancellation clears retries', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T00:00Z') });
   const { db, engine, bot, fetchMock } = await reminderFixture(t);
   const now = Date.now();
   let attempts = 0;
@@ -1045,6 +1048,7 @@ test('Telegram webhook: secret, chat allowlist, deduplication, blind text/media 
 });
 
 test('Telegram reminder buttons only apply to a sent message for the current schedule', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T00:00Z') });
   const { engine, bot, calls, webhook } = await reminderFixture(t);
   let seq = 100;
   for (const action of ['s1h', 'done', 'stmr']) {
@@ -1068,9 +1072,8 @@ test('Telegram reminder buttons only apply to a sent message for the current sch
   }
 });
 
-test('Worker: DO alarm re-arms, waitUntil reschedules writes and daily cron also exports encrypted backup', async t => {
-  const { db, engine, telegram, calls } = await reminderFixture(t);
-  const d1 = {
+function asD1(db) {
+  return {
     prepare(sql) {
       return {
         sql, params: [],
@@ -1082,6 +1085,12 @@ test('Worker: DO alarm re-arms, waitUntil reschedules writes and daily cron also
     },
     async batch(stmts) { return (await db.batch(stmts)).map(meta => ({ meta })); },
   };
+}
+
+test('Worker: DO alarm re-arms, waitUntil reschedules writes and daily cron also exports encrypted backup', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T00:00Z') });
+  const { db, engine, telegram, calls } = await reminderFixture(t);
+  const d1 = asD1(db);
   const writes = new Map();
   const scheduled = [];
   const pending = [];
@@ -1141,6 +1150,7 @@ test('Worker: DO alarm re-arms, waitUntil reschedules writes and daily cron also
 });
 
 test('audit regressions: HTTP 429 retry_after, 24h stale floor, 0-byte attachment returns 200, scheduled survives DO failure', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T00:00Z') });
   const { db, engine, bot, fetchMock, webhook, calls, telegram } = await reminderFixture(t);
   const now = Date.now();
   // W3: ancient reminder (>24h ago) is ignored so deploy never blasts historical backlog
@@ -1180,18 +1190,7 @@ test('audit regressions: HTTP 429 retry_after, 24h stale floor, 0-byte attachmen
   assert.equal(emptyDocRes.status, 200);
 
   // W1: scheduled() still finishes encrypted backup even if DO reschedule rejects
-  const d1 = {
-    prepare(sql) {
-      return {
-        sql, params: [],
-        bind(...args) { this.params = args; return this; },
-        async all() { return { results: await db.all(sql, this.params) }; },
-        async first() { return db.get(sql, this.params); },
-        async run() { return { meta: await db.run(sql, this.params) }; },
-      };
-    },
-    async batch(stmts) { return (await db.batch(stmts)).map(meta => ({ meta })); },
-  };
+  const d1 = asD1(db);
   const writes = new Map();
   const brokenEnv = {
     ...telegram, DB: d1, FOLIO_ENCRYPTION_KEY: randomHex(32), FOLIO_TOKEN_PEPPER: randomHex(32),
@@ -1235,4 +1234,539 @@ test('audit regressions: HTTP 429 retry_after, 24h stale floor, 0-byte attachmen
   });
   assert.equal(freshRes.status, 200);
   assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, target.id)).remindAt, freshTime);
+});
+
+test('B1/B2/B5: snooze and preset renewal preserve monthly charges through later completions', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T03:00Z') });
+  const { request, app, pat } = await reminderFixture(t);
+  for (const mode of ['legacy', 'reminder', 'snooze']) {
+    const schedule = { basis: 'reminder', anchorDate: '2031-01-01', timeZone: 'Asia/Shanghai',
+      leadDays: 3, reminderLocalTime: '11:00' };
+    let { item } = await (await request('items', { title: mode, recurrenceRule: 'monthly:1',
+      hardDeadlineAt: '2031-01-04', remindAt: '2031-01-01T03:00:00Z',
+      ...(mode === 'reminder' ? { schedule } : {}) })).json();
+    const patch = data => app.request('https://todo.test/api/v1/items/' + item.id, {
+      method: 'PATCH', headers: { Authorization: 'Bearer ' + pat, 'content-type': 'application/json' },
+      body: JSON.stringify({ ifMatchEtag: item.etag, ...data }),
+    });
+    assert.equal((await patch({ snoozedUntil: 'tomorrow' })).status, 400);
+    if (mode === 'snooze') {
+      item = (await (await request('reminders/' + item.id + '/snooze', { preset: 'tomorrow_9am' })).json()).item;
+      assert.equal(item.remindAt, '2031-01-02T01:00:00.000Z');
+      assert.deepEqual(item.schedule, schedule);
+    }
+    for (const month of ['02', '03', '04']) {
+      const res = await request('items/' + item.id + '/renew', {
+        ifMatchEtag: item.etag, ...(month === '02' ? { preset: '1m' } : {}),
+      });
+      assert.equal(res.status, 200);
+      item = (await res.json()).nextItem;
+      assert.equal(item.hardDeadlineAt, '2031-' + month + '-04');
+      assert.equal(item.remindAt, '2031-' + month + '-01T03:00:00.000Z');
+    }
+  }
+});
+
+test('v2 API: legacy full Device PAT gets billing and renewal, scoped agents cannot renew or read billing', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T00:00Z') });
+  const { request, app, db, tokenPepper, agent, engine } = await reminderFixture(t);
+  const { plaintextToken: device } = await createCapabilityToken(db, tokenPepper, {
+    name: 'Legacy', kind: 'pat', scopes: ALL_SCOPES.filter(s => !s.startsWith('billing:') && s !== 'lists:manage'),
+  });
+  const billing = { amount: '12.30', currency: 'USD', paymentAlias: 'Alias', settle: 'auto', mode: 'notify' };
+  const res = await request('items', { title: 'subscription', tags: ['go'], bodyMd: 'memo', listSlug: 'ai',
+    schedule: { basis: 'deadline', anchorDate: '2031-01-31', timeZone: 'Asia/Shanghai', leadDays: 2, reminderLocalTime: '09:00' },
+    recurrenceRule: 'monthly:31', hardDeadlineAt: '2031-01-31', remindAt: '2031-01-29T01:00:00Z', billing }, device);
+  assert.equal(res.status, 201);
+  const { item } = await res.json();
+  assert.deepEqual(item.billing, billing);
+  assert.equal((await request('billing/summary', undefined, agent)).status, 403);
+  assert.equal((await request('billing/summary?days=0', undefined, device)).status, 400);
+  assert.equal((await request('agenda?days=366')).status, 400);
+  const summary = await (await request('billing/summary?days=90', undefined, device)).json();
+  assert.equal(summary.overallTotals.USD, '36.90');
+  const agenda = await (await request('agenda?days=90', undefined, agent)).json();
+  assert.equal(agenda.upcoming.filter(e => e.projected).length, 2);
+  assert.doesNotMatch(JSON.stringify(agenda), /Alias|12\.30/);
+  const path = 'items/' + item.id + '/renew';
+  const body = { ifMatchEtag: item.etag, preset: '3m' };
+  assert.equal((await request(path, body, agent)).status, 403);
+  assert.equal((await request(path, { ...body, ifMatchEtag: 'old' }, device)).status, 412);
+  const renewed = await (await request(path, body, device)).json();
+  assert.equal(renewed.completedItem.status, 'done');
+  const next = renewed.nextItem;
+  assert.equal(next.hardDeadlineAt, '2031-04-30');
+  assert.equal(next.remindAt, '2031-04-28T01:00:00.000Z');
+  assert.deepEqual(next.billing, billing);
+  for (const field of ['title', 'bodyMd', 'listSlug', 'tags']) assert.deepEqual(next[field], item[field]);
+  const query = 'activeOnly=true&hasRecurrence=true&hasBilling=true&dueFrom=2031-04-01&dueTo=2031-05-01';
+  for (const prefix of ['items?', 'search?q=subscription&']) {
+    const result = await (await request(prefix + query, undefined, device)).json();
+    assert.deepEqual(result.items.map(i => i.id), [next.id]);
+  }
+  const edited = await engine.updateItem(OWNER_PRINCIPAL, next.id, { title: 'edited' });
+  const reopen = await app.request('https://todo.test/api/v1/items/' + item.id, {
+    method: 'PATCH', headers: { Authorization: 'Bearer ' + device, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'open', ifMatchEtag: renewed.completedItem.etag }),
+  });
+  assert.equal(reopen.status, 409);
+  const stop = await (await request('items/' + next.id + '/renew', { ifMatchEtag: edited.item.etag, stopRenewing: true }, device)).json();
+  assert.equal(stop.completedItem.recurrenceRule, null);
+  assert.equal(stop.nextItem, null);
+  assert.equal((await db.get("SELECT count(*) AS n FROM items WHERE status='open'")).n, 0);
+});
+
+test('v2 API: group CRUD, list versions, system protection, atomic reorder and dissolve preserve tasks', async t => {
+  const { app, db, pat, engine } = await reminderFixture(t);
+  const call = (path, method = 'GET', data) => app.request('https://todo.test/api/v1/' + path, {
+    method, headers: { Authorization: 'Bearer ' + pat, 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  });
+  const group = (await (await call('list-groups', 'POST', { name: 'A' })).json()).group;
+  assert.match(group.id, /^grp_/);
+  const path = 'list-groups/' + group.id;
+  const updated = await (await call(path, 'PATCH', { name: 'B', ifMatchVersion: 1 })).json();
+  assert.equal(updated.group.version, 2);
+  assert.equal((await call(path, 'PATCH', { name: 'C', ifMatchVersion: 1 })).status, 412);
+  const list = (await (await call('lists/ai', 'PATCH', { groupId: group.id, ifMatchVersion: 1 })).json()).list;
+  assert.equal(list.version, 2);
+  assert.equal(list.groupId, group.id);
+  assert.equal((await call('lists/ai', 'PATCH', { groupId: null, ifMatchVersion: 1 })).status, 412);
+  for (const slug of ['inbox', 'private']) {
+    assert.equal((await call('lists/' + slug, 'PATCH', { name: 'X' })).status, 409);
+    assert.equal((await call('lists/' + slug, 'PATCH', { groupId: group.id })).status, 409);
+  }
+  const task = await engine.createItem(OWNER_PRINCIPAL, { title: 'kept', listSlug: 'ai' });
+  const before = await db.all('SELECT * FROM lists');
+  const order = { orderedGroupIds: [group.id], orderedSlugs: ['deploy', 'ai'], moves: [{ slug: 'deploy', groupId: group.id }] };
+  const invalid = { ...order, moves: [...order.moves, { slug: 'missing', groupId: group.id }] };
+  assert.equal((await call('lists/reorder', 'POST', invalid)).status, 409);
+  assert.deepEqual(await db.all('SELECT * FROM lists'), before);
+  const reordered = await (await call('lists/reorder', 'POST', order)).json();
+  assert.ok(reordered.lists.findIndex(l => l.slug === 'deploy') < reordered.lists.findIndex(l => l.slug === 'ai'));
+  assert.equal((await (await call('snapshot')).json()).listGroups[0].version, 3);
+  assert.equal((await call(path, 'DELETE')).status, 409);
+  assert.equal((await call(path + '?dissolve=true', 'DELETE')).status, 200);
+  assert.deepEqual((await (await call('list-groups')).json()).groups, []);
+  assert.equal(await db.get('SELECT 1 FROM lists WHERE group_id IS NOT NULL'), null);
+  assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, task.id)).listSlug, 'ai');
+  const audits = await db.all("SELECT op FROM audit_events WHERE entity_type='list' AND op LIKE 'group.%' ORDER BY seq");
+  assert.deepEqual(audits.map(a => a.op), ['group.create', 'group.update', 'group.reorder', 'group.delete']);
+});
+
+const briefingDay = '2031-01-02';
+const morning = Date.parse(briefingDay + 'T03:00Z');
+const evening = Date.parse(briefingDay + 'T13:00Z');
+const minute = 60_000;
+const day = 1440 * minute;
+const telegramButton = (webhook, update_id, message_id, data) => webhook({
+  update_id, callback_query: { id: String(update_id), data, from: { id: 1234 },
+    message: { message_id, chat: { type: 'private', id: 1234 } } },
+});
+
+test('v2.1 settings reschedule, device fields redact first steps, snoozes use workspace rhythm', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2031-01-01T18:30Z') });
+  const { request, engine, db, wakeups, calls, agent } = await reminderFixture(t);
+  const rhythm = { dayStartTime: '11:45', eveningTime: '22:40', morningBriefingEnabled: false,
+    eveningBriefingEnabled: false, briefingChannel: 'off' };
+  for (const [key,value] of Object.entries({ ...rhythm, timezone: 'Asia/Singapore' })) {
+    const before = wakeups.length;
+    assert.equal((await request('settings', { [key]: value })).status, 200);
+    assert.equal(wakeups.length, before + 1);
+  }
+  assert.equal((await request('settings', { dayStartTime: '24:00' })).status, 400);
+  assert.equal(wakeups.length, 6);
+  assert.deepEqual((await (await request('push/status')).json()).rhythm, rhythm);
+  const create = (listSlug, firstStep) => engine.createItem(OWNER_PRINCIPAL, { listSlug, title: listSlug,
+    firstStep, remindAt: '2031-01-01T18:30Z', remindTier: 'alarm' });
+  const item = await create('ai', 'visible');
+  await create('private', 'secret');
+  await create('focus', 'secret');
+  await db.run("UPDATE lists SET ai_hidden=1 WHERE slug='focus'");
+  const { items } = await (await request('reminders/upcoming')).json();
+  assert.equal(items.length, 3);
+  for (const row of items) {
+    assert.equal(row.remindTier, 'alarm');
+    assert.equal(row.firstStep, row.id === item.id ? 'visible' : null);
+  }
+  for (const [preset, time] of Object.entries({ next_start: '02T03:45', tonight: '02T14:40', tomorrow_9am: '03T01:00' })) {
+    const result = await (await request('reminders/' + item.id + '/snooze', { preset })).json();
+    assert.equal(result.item.remindAt, '2031-01-' + time + ':00.000Z');
+  }
+  assert.equal((await request('reminders/' + item.id + '/snooze', { preset: '15m' })).status, 200);
+  assert.equal((await request('reminders/' + item.id + '/snooze', { preset: '15m', remindAt: item.remindAt })).status, 400);
+  assert.equal((await request('push/briefing/test', { kind: 'morning' }, agent)).status, 403);
+  assert.equal((await request('push/briefing/test', { kind: 'noon' })).status, 400);
+  assert.equal((await request('push/briefing/test', { kind: 'morning' })).status, 200);
+  assert.match(calls.at(-1).body.text, /^\[测试\]/);
+  assert.doesNotMatch(calls.at(-1).body.text, /secret|focus|private/);
+  assert.deepEqual((await (await request('push/status')).json()).recentBriefings, []);
+});
+
+test('v2.1 silent tasks never wake Telegram, alarm waits for ACK grace and nudges exactly once, then both messages close', async t => {
+  const now = morning - 90 * minute;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const { engine, db, bot, calls, webhook } = await reminderFixture(t);
+  await engine.updateSettings(OWNER_PRINCIPAL, { briefingChannel: 'ios', dayStartTime: '11:20' });
+  const remindAt = new Date(now).toISOString();
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'silent', remindAt, remindTier: 'passive' });
+  assert.equal(await nextWakeup(db, now, bot), null);
+  const item = await engine.createItem(OWNER_PRINCIPAL, { title: 'loud', remindAt, remindTier: 'alarm' });
+  await engine.replaceReminderAcks(OWNER_PRINCIPAL, 'phone', [{ itemId: item.id, remindAt }]);
+  const deliver = ms => deliverDue(engine, bot, now + ms);
+  assert.equal(await nextWakeup(db, now, bot), now + 15 * minute);
+  await deliver(15 * minute - 1);
+  assert.equal(calls.length, 0);
+  await Promise.all([deliver(15 * minute), deliver(15 * minute)]);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].body.text, /^🔔 强提醒\nloud/);
+  const keyboard = calls[0].body.reply_markup.inline_keyboard;
+  assert.deepEqual(keyboard.map(line => line.map(b => b.text)), [['完成','15 分钟','1 小时'],['下次开盘 11:20']]);
+  assert.equal(await nextWakeup(db, now + 15 * minute, bot), now + 30 * minute);
+  await deliver(30 * minute - 1);
+  assert.equal(calls.length, 1);
+  await Promise.all([deliver(30 * minute), deliver(30 * minute)]);
+  await deliver(80 * minute);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].body.text, /^⏰ 跟进提醒.*\nloud/);
+  assert.deepEqual(calls[1].body.reply_markup.inline_keyboard, keyboard);
+  assert.equal(await nextWakeup(db, now + 80 * minute, bot), null);
+  await telegramButton(webhook, 1, 2, 'rem:done:' + item.id);
+  assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, item.id)).status, 'done');
+  assert.deepEqual(calls.filter(c => c.method === 'editMessageText').map(c => c.body.message_id), [1, 2]);
+  await telegramButton(webhook, 2, 1, 'rem:done:' + item.id);
+  assert.equal(calls.at(-1).body.text, '操作已失效');
+});
+
+test('v2.1 alarm and nudge redact private and hidden lists, edited or snoozed schedules suppress old nudges', async t => {
+  const now = morning - 60 * minute;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const { engine, db, bot, calls, webhook } = await reminderFixture(t, { FOLIO_PUBLIC_URL: 'https://folio.example.com' });
+  const create = (listSlug, title) => engine.createItem(OWNER_PRINCIPAL, { title, listSlug, remindTier: 'alarm',
+    remindAt: new Date(now).toISOString() });
+  await create('private','secret');
+  await create('focus','secret hidden');
+  await db.run("UPDATE lists SET ai_hidden=1 WHERE slug='focus'");
+  const downgrade = await create('inbox','downgrade');
+  const closed = await create('inbox','closed');
+  const first = await create('inbox','first');
+  const second = await create('inbox','second');
+  await deliverDue(engine, bot, now);
+  assert.equal(calls.length, 6);
+  await engine.updateItem(OWNER_PRINCIPAL, downgrade.id, { remindTier: 'standard' });
+  await engine.updateItem(OWNER_PRINCIPAL, closed.id, { status: 'archived' });
+  for (const [index, item, action, target] of [[1,first,'s15m',now + 15 * minute],[2,second,'snext',morning]]) {
+    const messageId = calls.findIndex(c => c.body.text.includes('\n' + item.title + '\n')) + 1;
+    await telegramButton(webhook, index, messageId, 'rem:' + action + ':' + item.id);
+    assert.equal(Date.parse((await engine.getItemDetail(OWNER_PRINCIPAL, item.id)).remindAt), target);
+  }
+  await deliverDue(engine, bot, now + 15 * minute);
+  const sent = calls.filter(c => c.method === 'sendMessage').map(c => c.body);
+  const hidden = sent.filter(c => c.text.includes('私密'));
+  assert.equal(hidden.filter(c => c.text === '🔔 有一项私密强提醒到了时间').length, 2);
+  assert.equal(hidden.filter(c => c.text.startsWith('⏰')).length, 2);
+  for (const body of hidden) assert.equal(body.reply_markup.inline_keyboard[0][0].text, '打开 Folio');
+  assert.doesNotMatch(JSON.stringify(hidden), /secret|callback_data/);
+  assert.equal(sent.filter(c => c.text.startsWith('⏰')).length, 2);
+  assert.equal(sent.filter(c => c.text.includes('\nfirst\n')).length, 2);
+});
+
+for (const [name, patch, tier, delay] of [
+  ['private', { visibility: 'private' }, 'alarm', 5],
+  ['hidden list', { listSlug: 'focus' }, 'alarm', 5],
+  ['passive', { remindTier: 'passive' }, 'alarm', 5],
+  ['private after standard', { visibility: 'private' }, 'standard', 5],
+  ['passive after nudge', { remindTier: 'passive' }, 'alarm', 20],
+]) {
+  test('v2.1 clears Telegram messages and cancels follow-ups on change to ' + name, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: morning });
+    const { engine, db, bot, calls } = await reminderFixture(t);
+    await engine.updateSettings(OWNER_PRINCIPAL, { briefingChannel: 'off' });
+    await db.run("UPDATE lists SET ai_hidden=1 WHERE slug='focus'");
+    const item = await engine.createItem(OWNER_PRINCIPAL, { title: 'visible first', remindTier: tier,
+      remindAt: new Date(morning).toISOString() });
+    await deliverDue(engine, bot);
+    assert.match(calls[0].body.text, /visible first/);
+    if (delay > 15) await deliverDue(engine, bot, morning + 15 * minute);
+    t.mock.timers.setTime(morning + delay * minute);
+    const result = await engine.updateItem(OWNER_PRINCIPAL, item.id, patch);
+    const ids = delay > 15 ? [1, 2] : [1];
+    assert.deepEqual(result.cancelledTelegramMessageIds, ids.map(String));
+    const edits = calls.filter(c => c.method === 'editMessageText');
+    assert.deepEqual(edits.map(c => c.body.message_id), ids);
+    for (const { body } of edits) {
+      assert.equal(body.text, '已取消');
+      assert.deepEqual(body.reply_markup.inline_keyboard, []);
+    }
+    if (tier === 'alarm' && delay < 15) {
+      const nudge = await db.get("SELECT state FROM reminder_deliveries WHERE channel='telegram_nudge'");
+      assert.equal(nudge.state, 'cancelled');
+    }
+    assert.equal(await nextWakeup(db, Date.now(), bot), null);
+    await deliverDue(engine, bot, morning + Math.max(delay, 15) * minute);
+    assert.equal(calls.filter(c => c.method === 'sendMessage').length, ids.length);
+  });
+}
+
+test('v2.1 privacy change during Telegram send cancels the lease and scrubs the arriving message', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: morning });
+  const { engine, db, bot, calls, fetchMock } = await reminderFixture(t);
+  await engine.updateSettings(OWNER_PRINCIPAL, { briefingChannel: 'off' });
+  const item = await engine.createItem(OWNER_PRINCIPAL, { title: 'in transit', remindTier: 'alarm',
+    remindAt: new Date(morning).toISOString() });
+  fetchMock.mock.mockImplementationOnce(async () => {
+    await engine.updateItem(OWNER_PRINCIPAL, item.id, { visibility: 'private' });
+    return Response.json({ ok: true, result: { message_id: 22 } });
+  });
+  await deliverDue(engine, bot);
+  assert.deepEqual(calls.map(c => [c.method, c.body.message_id, c.body.text]), [['editMessageText', 22, '已取消']]);
+  assert.deepEqual(await db.all('SELECT channel,state,lease_until FROM reminder_deliveries'),
+    [{ channel: 'telegram', state: 'cancelled', lease_until: null }]);
+  assert.equal(await nextWakeup(db, morning, bot), null);
+});
+
+test('v2.1 late worker never sends an alarm follow-up past the one-hour limit', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: morning });
+  const { engine, db, bot, calls } = await reminderFixture(t);
+  await engine.updateSettings(OWNER_PRINCIPAL, { briefingChannel: 'off' });
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'expired', remindTier: 'alarm', remindAt: new Date(morning).toISOString() });
+  await deliverDue(engine, bot);
+  const expiry = morning + 60 * minute;
+  assert.equal(await nextWakeup(db, expiry, bot), morning + 15 * minute);
+  assert.equal(await nextWakeup(db, expiry + 1, bot), null);
+  await deliverDue(engine, bot, expiry + 1);
+  assert.equal(calls.length, 1);
+});
+
+test('v2.1 only primary alarms can nudge and downgrades permanently cancel the pending slot', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: morning });
+  const { engine, db, bot, calls } = await reminderFixture(t);
+  await engine.updateSettings(OWNER_PRINCIPAL, { briefingChannel: 'off' });
+  const create = remindTier => engine.createItem(OWNER_PRINCIPAL, { title: remindTier, remindTier,
+    remindAt: new Date(morning).toISOString() });
+  const early = await create('standard');
+  const late = await create('standard');
+  const alarm = await create('alarm');
+  await deliverDue(engine, bot);
+  t.mock.timers.tick(5 * minute);
+  await engine.updateItem(OWNER_PRINCIPAL, early.id, { remindTier: 'alarm' });
+  await engine.updateItem(OWNER_PRINCIPAL, alarm.id, { remindTier: 'standard' });
+  await engine.updateItem(OWNER_PRINCIPAL, alarm.id, { remindTier: 'alarm' });
+  assert.equal(await nextWakeup(db, Date.now(), bot), null);
+  await deliverDue(engine, bot, morning + 15 * minute);
+  t.mock.timers.setTime(morning + 180 * minute);
+  await engine.updateItem(OWNER_PRINCIPAL, late.id, { remindTier: 'alarm' });
+  assert.equal(await nextWakeup(db, Date.now(), bot), null);
+  await deliverDue(engine, bot);
+  assert.equal(calls.length, 3);
+});
+
+test('v2.1 a 02:00 carryover wakes at 14:00 on the same local day', async t => {
+  const start = Date.parse('2031-01-01T18:00Z');
+  const opening = Date.parse('2031-01-02T06:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const { engine, bot, calls, webhook } = await reminderFixture(t);
+  await engine.updateSettings(OWNER_PRINCIPAL, { dayStartTime: '14:00', eveningTime: '02:00' });
+  const item = await engine.createItem(OWNER_PRINCIPAL, { title: 'night shift', horizon: 'today' });
+  await deliverDue(engine, bot);
+  await telegramButton(webhook, 21, 1, 'brf:carry:' + briefingDay);
+  assert.equal((await engine.getItemDetail(OWNER_PRINCIPAL, item.id)).movedAt, new Date(opening).toISOString());
+  const before = await engine.getWorkspaceSnapshot(OWNER_PRINCIPAL);
+  assert.equal(before.snapshot.todayReasonsById[item.id], undefined);
+  t.mock.timers.setTime(opening);
+  const after = await engine.getWorkspaceSnapshot(OWNER_PRINCIPAL, tag => tag === before.etag);
+  assert.deepEqual(after.snapshot.todayReasonsById[item.id], ['planned']);
+  await deliverDue(engine, bot);
+  assert.match(calls.at(-1).body.text, /今日开盘 · 2031-01-02[\s\S]*night shift/);
+  const [next] = await engine.carryover(OWNER_PRINCIPAL, 'tomorrow', [item.id]);
+  assert.equal(next.movedAt, '2031-01-02T16:00:00.000Z');
+});
+
+test('v2.1 delayed evening briefing retries across midnight under the original slot and sends once', async t => {
+  const late = Date.parse('2031-01-02T16:05Z');
+  t.mock.timers.enable({ apis: ['Date'], now: late - 20 * minute });
+  const { engine, db, bot, calls, fetchMock, webhook } = await reminderFixture(t);
+  await engine.updateSettings(OWNER_PRINCIPAL, { eveningTime: '23:50' });
+  const item = await engine.createItem(OWNER_PRINCIPAL, { title: 'late plan', horizon: 'today' });
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'preview only', horizon: 'soon', hardDeadlineAt: '2031-01-03' });
+  t.mock.timers.setTime(late);
+  assert.equal(await nextWakeup(db, late, bot), late);
+  fetchMock.mock.mockImplementationOnce(async () => new Response('', { status: 503 }));
+  await deliverDue(engine, bot);
+  assert.equal(await nextWakeup(db, late, bot), late + minute);
+  t.mock.timers.tick(minute);
+  await Promise.all([deliverDue(engine, bot), deliverDue(engine, bot)]);
+  await deliverDue(engine, bot);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].body.text, /晚间简报 · 2031-01-02[\s\S]*late plan[\s\S]*明日预告[\s\S]*preview only/);
+  const action = calls[0].body.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal(action, 'brf:carry:' + briefingDay);
+  assert.deepEqual(await db.all('SELECT workspace_date,kind,state,attempts FROM briefing_deliveries'),
+    [{ workspace_date: briefingDay, kind: 'evening', state: 'sent', attempts: 2 }]);
+  assert.equal(await nextWakeup(db, Date.now(), bot), morning + day);
+  await telegramButton(webhook, 22, 1, action);
+  assert.equal(Date.parse((await engine.getItemDetail(OWNER_PRINCIPAL, item.id)).movedAt), morning + day);
+});
+
+test('v2.1 briefing windows include 30 minutes, skip empty slots once, respect switches and roll to tomorrow', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: morning });
+  const { db, bot, engine, calls, request } = await reminderFixture(t);
+  const wake = now => nextWakeup(db, now, bot);
+  assert.equal(await nextWakeup(db, morning, new TelegramBot({})), null);
+  assert.equal(await wake(morning - 1), morning);
+  assert.equal(await wake(morning + 30 * minute), morning + 30 * minute);
+  assert.equal(await wake(morning + 30 * minute + 1), evening);
+  assert.equal(await wake(evening + 31 * minute), morning + day);
+  await deliverDue(engine, bot, morning + 30 * minute);
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'after skip' });
+  await deliverDue(engine, bot, morning + 30 * minute);
+  assert.equal(calls.length, 0);
+  assert.equal(await wake(morning), evening);
+  await deliverDue(engine, bot, evening + 31 * minute);
+  const { recentBriefings } = await (await request('push/status')).json();
+  assert.equal(recentBriefings.length, 1);
+  assert.equal(recentBriefings[0].state, 'skipped');
+  assert.equal(recentBriefings[0].attempts, 0);
+  await engine.updateSettings(OWNER_PRINCIPAL, { morningBriefingEnabled: false });
+  assert.equal(await wake(evening + 31 * minute), evening + day);
+  await engine.updateSettings(OWNER_PRINCIPAL, { eveningBriefingEnabled: false });
+  assert.equal(await wake(morning), null);
+  await engine.updateSettings(OWNER_PRINCIPAL, { briefingChannel: 'off', eveningBriefingEnabled: true });
+  assert.equal(await wake(morning), null);
+  await deliverDue(engine, bot, evening);
+  assert.equal(calls.length, 0);
+  await engine.updateSettings(OWNER_PRINCIPAL, { briefingChannel: 'telegram', morningBriefingEnabled: true });
+  await deliverDue(engine, bot, morning + day);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].body.text, /2031-01-03/);
+  assert.equal(await wake(morning + day), evening + day);
+});
+
+test('v2.1 concurrent daily briefings mask secrets, preview tomorrow and bind carryover to original public items and message', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: morning });
+  const { db, engine, bot, calls, webhook, request } = await reminderFixture(t, { FOLIO_PUBLIC_URL: 'https://folio.example.com' });
+  const create = (title, fields = {}) => engine.createItem(OWNER_PRINCIPAL, { title, ...fields });
+  const item = await create('planned work');
+  const edited = await create('edited later');
+  const hidden = await create('secret hidden', { listSlug: 'focus' });
+  const secret = await create('secret private', { listSlug: 'private' });
+  await db.run("UPDATE lists SET ai_hidden=1 WHERE slug='focus'");
+  const due = await create('due today', { horizon: 'soon', hardDeadlineAt: briefingDay });
+  await create('overdue work', { horizon: 'soon', hardDeadlineAt: '2031-01-01' });
+  await create('preview', { horizon: 'soon', remindAt: '2031-01-02T19:00Z', remindTier: 'passive' });
+  await create('done task', { status: 'done' });
+  const alarmEngine = new FolioEngine({ db });
+  const fire = async now => Promise.all([deliverDue(alarmEngine, bot, now), deliverDue(alarmEngine, bot, now)]);
+  await fire(morning);
+  await fire(morning + minute);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].body.text, /今日开盘.*2031-01-02/);
+  assert.match(calls[0].body.text, /overdue work.*due today.*planned work/s);
+  assert.doesNotMatch(calls[0].body.text, /preview/);
+  t.mock.timers.setTime(evening);
+  await fire(evening);
+  assert.equal(calls.length, 2);
+  const message = calls[1].body;
+  assert.match(message.text, /晚间简报.*今日剩余.*明日预告.*preview/s);
+  for (const { body } of calls) {
+    assert.match(body.text, /另有 2 项私密事项，打开 Folio 查看/);
+    assert.doesNotMatch(JSON.stringify(body), /secret|focus|done task/);
+    assert.equal(body.reply_markup.inline_keyboard[0].at(-1).text, '打开 Folio');
+  }
+  const action = message.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal(action, 'brf:carry:' + briefingDay);
+  const newer = await create('added after');
+  await engine.updateItem(OWNER_PRINCIPAL, edited.id, { title: 'changed' });
+  await telegramButton(webhook, 11, 1, action);
+  assert.equal(calls.at(-1).body.text, '操作已失效');
+  await telegramButton(webhook, 12, 2, action);
+  assert.equal(calls.at(-2).method, 'editMessageText');
+  assert.match(calls.at(-2).body.text, /3 项顺延到明天/);
+  const read = row => engine.getItemDetail(OWNER_PRINCIPAL, row.id);
+  assert.equal((await read(item)).movedAt, '2031-01-02T16:00:00.000Z');
+  assert.equal((await read(due)).hardDeadlineAt, briefingDay);
+  for (const row of [secret, hidden, newer, edited]) assert.equal((await read(row)).movedAt, row.movedAt);
+  assert.equal((await engine.getContextSnapshot(OWNER_PRINCIPAL)).todayReasonsById[item.id], undefined);
+  await telegramButton(webhook, 13, 2, action);
+  assert.equal(calls.at(-1).body.text, '操作已失效');
+  const { recentBriefings } = await (await request('push/status')).json();
+  assert.deepEqual(recentBriefings.map(row => [row.kind, row.state]), [['evening','sent'],['morning','sent']]);
+  t.mock.timers.setTime(morning + day);
+  assert.deepEqual((await engine.getContextSnapshot(OWNER_PRINCIPAL)).todayReasonsById[item.id], ['planned']);
+});
+
+test('v2.1 empty evening test bypasses skip and official slot, failed sends back off and unknown outcomes stay terminal', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: morning });
+  const { db, bot, engine, calls, request, fetchMock } = await reminderFixture(t);
+  assert.equal((await request('push/briefing/test', { kind: 'evening' })).status, 200);
+  assert.match(calls.at(-1).body.text, /^\[测试\] 晚间简报/);
+  await deliverDue(engine, bot, evening);
+  assert.equal(calls.length, 1);
+  assert.equal((await db.get("SELECT state FROM briefing_deliveries WHERE kind='evening'")).state, 'skipped');
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'next' });
+  let attempts = 0;
+  fetchMock.mock.mockImplementation(async () => {
+    attempts++;
+    if (attempts === 1) return new Response('secret body', { status: 503 });
+    throw new Error('ambiguous outcome');
+  });
+  const next = morning + day;
+  await deliverDue(engine, bot, next);
+  assert.equal(await nextWakeup(db, next, bot), next + minute);
+  await deliverDue(engine, bot, next + minute);
+  await deliverDue(engine, bot, next + 5 * minute);
+  assert.equal(attempts, 2);
+  const record = await db.get("SELECT * FROM briefing_deliveries WHERE kind='morning'");
+  assert.equal(record.state, 'unknown');
+  assert.doesNotMatch(JSON.stringify(record), /secret body|ambiguous outcome/);
+});
+
+test('v2.1 Worker PATCH schedules a briefing without timed reminders and the DO rearms or clears immediately', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: morning - 60 * minute });
+  const { db, engine, telegram, calls, pat, tokenPepper } = await reminderFixture(t);
+  const scheduled = [];
+  const env = { ...telegram, DB: asD1(db), FOLIO_TOKEN_PEPPER: tokenPepper,
+    SYNC_HUB: { idFromName: name => name, get: () => ({ fetch: (url, init) => hub.fetch(new Request(url, init)) }) } };
+  const hub = new WorkspaceSyncDO({
+    storage: { async setAlarm(ms) { scheduled.push(ms); }, async deleteAlarm() { scheduled.push(null); } },
+    getWebSockets: () => [],
+  }, env);
+  const patch = async body => {
+    const pending = [];
+    const response = await worker.fetch(new Request('https://todo.test/api/v1/settings', {
+      method: 'PATCH', headers: { Authorization: 'Bearer ' + pat, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    }), env, { waitUntil: promise => pending.push(promise) });
+    assert.equal(response.status, 200);
+    await Promise.all(pending);
+  };
+  await engine.createItem(OWNER_PRINCIPAL, { title: 'only private', visibility: 'private' });
+  await patch({ dayStartTime: '10:30' });
+  assert.equal(scheduled.at(-1), morning - 30 * minute);
+  t.mock.timers.setTime(morning - 30 * minute);
+  await hub.alarm();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].body.text, /另有 1 项私密事项/);
+  assert.doesNotMatch(calls[0].body.text, /only private/);
+  assert.equal(scheduled.at(-1), evening);
+  await patch({ briefingChannel: 'ios' });
+  assert.equal(scheduled.at(-1), null);
+});
+
+test('v2.1 follow-up time starts at actual Telegram response, snooze clears primary and follow-up IDs', async t => {
+  const start = morning - 90 * minute;
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const { db, engine, bot, fetchMock } = await reminderFixture(t);
+  const item = await engine.createItem(OWNER_PRINCIPAL, { title: 'slow delivery', remindAt: new Date(start).toISOString(), remindTier: 'alarm' });
+  let count = 0;
+  fetchMock.mock.mockImplementation(async () => {
+    t.mock.timers.tick(5000);
+    return Response.json({ ok: true, result: { message_id: ++count } });
+  });
+  await deliverDue(engine, bot);
+  const nudgeAt = start + 5000 + 15 * minute;
+  assert.equal(await nextWakeup(db, Date.now(), bot), nudgeAt);
+  t.mock.timers.setTime(nudgeAt);
+  await deliverDue(engine, bot);
+  assert.equal(count, 2);
+  const result = await engine.updateItem(OWNER_PRINCIPAL, item.id, { remindAt: new Date(nudgeAt + day).toISOString() });
+  assert.deepEqual(result.cancelledTelegramMessageIds, ['1','2']);
 });

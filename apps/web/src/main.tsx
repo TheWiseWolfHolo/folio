@@ -12,10 +12,15 @@ import '@fontsource/jetbrains-mono/500.css';
 
 import './styles/tokens.css';
 import './styles/app.css';
+import './styles/library.css';
 import { App } from './App';
+import { MiniFloatView } from './components/MiniFloatView';
+
+const isMiniFloat =
+  typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('mini') === '1';
 
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    {isMiniFloat ? <MiniFloatView /> : <App />}
   </React.StrictMode>
 );

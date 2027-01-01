@@ -52,7 +52,7 @@ struct QuickCaptureIntent: AppIntent {
             throw $text.needsValueError("要记什么？")
         }
         let hints = CaptureHints(text)
-        let horizon = target.horizon ?? hints.horizon
+        let horizon = target.horizon ?? hints.destination
         let capture = QueuedCapture(rawText: text, sourceChannel: "ios_shortcut", isPrivate: isPrivate,
                                     target: horizon, hints: hints)
         let summary = try await HeadlessActions.capture(capture).message(target: horizon)
@@ -83,7 +83,7 @@ struct OpenCaptureIntent: AppIntent {
 }
 
 /// 主屏小组件上的勾选。
-struct ToggleTaskCompleteIntent: AppIntent {
+struct ToggleTaskCompleteIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "完成待办"
     static let isDiscoverable = false
 
@@ -103,6 +103,17 @@ struct ToggleTaskCompleteIntent: AppIntent {
         guard let credential = CredentialMirror.shared.load() else { throw FolioAPIError.notPaired }
         let item = try await HeadlessActions.completeFromWidget(done: done, itemId: itemId, workspace: credential.workspace,
                                                                 using: FolioAPI(credential))
+        #if !FOLIO_WIDGET_EXTENSION
+        if item.status.isClosed {
+            await MainActor.run {
+                guard AppModel.shared.credential == credential else { return }
+                AppModel.shared.reminders.withdraw(item.id, workspace: credential.workspace)
+                let focus = FocusController.shared
+                if focus.session?.workspace == credential.workspace && focus.session?.itemId == item.id { focus.end() }
+            }
+        }
+        #endif
+        guard CredentialMirror.shared.load() == credential else { return .result() }
         if var glance = SharedFiles.glance.load() {
             glance.mark(itemId, done: item.status.isClosed)
             try? SharedFiles.glance.save(glance)
@@ -164,6 +175,50 @@ struct CompleteFocusIntent: LiveActivityIntent {
     }
 }
 
+struct PinTodayIntent: AppIntent {
+    static let title: LocalizedStringResource = "把首项钉上灵动岛"
+    static let supportedModes: IntentModes = .foreground(.immediate)
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        #if !FOLIO_WIDGET_EXTENSION
+        await AppModel.shared.pinToday(cycling: false)
+        await FocusController.shared.finishUpdates()
+        #endif
+        return .result()
+    }
+}
+
+struct CyclePinnedTaskIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "下一条"
+    static let isDiscoverable = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        #if !FOLIO_WIDGET_EXTENSION
+        await AppModel.shared.pinToday(cycling: true)
+        await FocusController.shared.finishUpdates()
+        #endif
+        return .result()
+    }
+}
+
+struct EndFocusActivityIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "收起"
+    static let isDiscoverable = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        #if !FOLIO_WIDGET_EXTENSION
+        if FocusController.shared.session?.isPinnedOnly == true {
+            FocusController.shared.end()
+            await FocusController.shared.finishUpdates()
+        }
+        #endif
+        return .result()
+    }
+}
+
 #if !FOLIO_WIDGET_EXTENSION
 struct FolioShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
@@ -173,6 +228,9 @@ struct FolioShortcuts: AppShortcutsProvider {
         AppShortcut(intent: OpenCaptureIntent(dictate: true),
                     phrases: ["打开\(.applicationName)听写", "\(.applicationName)听我说"],
                     shortTitle: "说一条", systemImageName: "mic")
+        AppShortcut(intent: PinTodayIntent(),
+                    phrases: ["用\(.applicationName)把首项钉上灵动岛"],
+                    shortTitle: "把首项钉上灵动岛", systemImageName: "pin")
         AppShortcut(intent: StartFocusIntent(),
                     phrases: ["用\(.applicationName)开始专注", "\(.applicationName)开始专注"],
                     shortTitle: "开始专注", systemImageName: "timer")

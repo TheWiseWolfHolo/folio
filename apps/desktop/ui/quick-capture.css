@@ -1,41 +1,43 @@
 * { box-sizing: border-box }
 :root {
   color-scheme: light dark;
-  --paper: #efebe3f5; --ink: #1a1815; --muted: #635e55; --line: #16161526;
-  --accent: #d84920; --sage: #2b7055; --reverse: #fbf9f5;
+  --paper: #EFEBE3; --surface: #FBF9F5; --ink: #1A1815; --accent: #DE4B24;
+  --muted: color-mix(in srgb, var(--ink) 70%, var(--paper));
+  --line: color-mix(in srgb, var(--ink) 18%, transparent);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --paper: #12110ff5; --ink: #efebe3; --muted: #bcb5a8; --line: #efebe32e;
-    --accent: #f0643c; --sage: #62ba98; --reverse: #12110f;
+    --paper: #12110F; --surface: #1E1C19; --ink: #F2EFE9; --accent: #F06A42;
   }
 }
 body {
-  margin: 0; height: 100vh; padding: 10px 18px 12px; border-radius: 13px;
+  margin: 0; height: 100vh; padding: 9px 16px 11px; border-radius: 12px;
   border: 1px solid var(--line); background: var(--paper); color: var(--ink);
-  display: grid; grid-template-rows: 26px 1fr 40px;
+  display: grid; grid-template-rows: 25px minmax(0, 1fr) 30px; gap: 8px;
   font: 13px "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
 }
 header, footer { display: flex; align-items: center; gap: 8px; color: var(--muted); user-select: none }
 strong { font: italic 21px Georgia, serif; color: var(--ink); margin-right: 3px }
 strong::after { content: "."; color: var(--accent) }
-output { flex: 1; color: var(--accent); text-align: right }
+output { flex: 1; color: var(--ink); text-align: right }
+output:not(:empty)::before { content: "●"; color: var(--accent); margin-right: 6px }
 textarea {
-  min-height: 0; padding: 8px 0; width: 100%; resize: none; border: none; outline: none;
-  font: 19px/1.45 "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
-  color: var(--ink); background: transparent; caret-color: var(--accent);
+  min-height: 0; padding: 8px 10px; width: 100%; resize: none; border-radius: 6px;
+  font: 18px/1.45 "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+  border: 1px solid var(--line); color: var(--ink); background: var(--surface); caret-color: var(--accent);
 }
+textarea:focus { outline: none; border-color: color-mix(in srgb, var(--ink) 38%, transparent) }
 textarea::placeholder { color: var(--muted) }
-footer { border-top: 1px solid var(--line); padding-top: 10px }
+footer { gap: 6px; white-space: nowrap }
 button {
   border: 1px solid var(--line); font: inherit; color: inherit; background: transparent;
-  cursor: pointer; border-radius: 6px; padding: 4px 9px;
+  cursor: pointer; border-radius: 6px; padding: 4px 8px;
 }
-button:focus-visible { outline: 2px solid var(--accent) }
-button:hover { border-color: currentColor }
-button[aria-pressed=true] { border-color: var(--accent); color: var(--ink) }
-button[data-tag="@私密"] { color: var(--sage) }
-button[data-tag="@私密"][aria-pressed=true] { border-color: var(--sage) }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+button:hover { border-color: currentColor; background: var(--surface) }
+button[aria-pressed=true] { border-color: var(--accent); color: var(--ink); background: var(--surface) }
 #dismiss { font-size: 11px; padding: 2px 6px }
 footer span { font-size: 12px; margin-left: auto; margin-right: 4px }
-#save { color: var(--reverse); background: var(--ink); padding: 5px 15px }
+#save { color: var(--paper); background: var(--ink); padding: 5px 15px; margin-left: auto }
+#save:hover { background: var(--muted) }
+@media (max-width: 500px) { footer span { display: none } }

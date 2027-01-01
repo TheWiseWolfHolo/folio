@@ -18,8 +18,8 @@ import {
 } from 'lucide-react';
 import { encode as encodeQr } from 'uqr';
 import { api } from '../lib/api';
-import { displayListName, formatLocalDate, formatLocalDateTime, WRITE_MODE_LABELS } from '../lib/format';
-import type { CapabilityTokenRecord, ListBucket, PushStatusResponse, WorkspaceSettings, WriteMode } from '../lib/types';
+import { BRIEFING_CHANNEL_LABELS, displayListName, formatLocalDate, formatLocalDateTime, WRITE_MODE_LABELS } from '../lib/format';
+import type { BriefingChannel, CapabilityTokenRecord, ListBucket, PushStatusResponse, WorkspaceSettings, WriteMode } from '../lib/types';
 
 function sanitizePositiveIntInput(raw: string, maxDigits = 5): string {
   const digits = raw.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, maxDigits);
@@ -61,6 +61,14 @@ interface SecurityViewProps {
   lists: ListBucket[];
   onToggleKillSwitch: (enabled: boolean) => Promise<void>;
   onUpdateCapacity: (limit: number) => Promise<void>;
+  onUpdateRhythm: (
+    patch: Partial<
+      Pick<
+        WorkspaceSettings,
+        'dayStartTime' | 'eveningTime' | 'morningBriefingEnabled' | 'eveningBriefingEnabled' | 'briefingChannel'
+      >
+    >
+  ) => Promise<void>;
   onNotify: (label: string, sub?: string, tone?: 'sage' | 'signal' | 'danger') => void;
   onError: (err: unknown) => void;
   notificationsEnabled: boolean;
@@ -84,6 +92,8 @@ const ALL_AGENT_SCOPES = [
   'proposals:create',
   'proposals:read',
   'runs:rollback',
+  'billing:read',
+  'billing:write',
 ];
 
 const ALL_DEVICE_SCOPES = [
@@ -97,7 +107,7 @@ const ALL_DEVICE_SCOPES = [
   'realtime:sync',
 ];
 
-const READ_SCOPES = ['capture:read', 'inbox:read', 'tasks:read', 'vault:read', 'proposals:read'];
+const READ_SCOPES = ['capture:read', 'inbox:read', 'tasks:read', 'vault:read', 'proposals:read', 'billing:read'];
 
 const ROLE_PRESETS: Array<{
   id: string;
@@ -105,7 +115,7 @@ const ROLE_PRESETS: Array<{
   desc: string;
   defaultName: string;
   kind: 'cap' | 'ro' | 'agt' | 'pat';
-  writeMode: 'direct_safe' | 'propose_only' | 'read_only';
+  writeMode: WriteMode;
   scopes: string[];
   daily: number;
   minute?: number;
@@ -114,7 +124,7 @@ const ROLE_PRESETS: Array<{
   {
     id: 'device',
     title: '个人设备',
-    desc: '供本人 iPhone 或桌面客户端直连，含私密清单与实时推送，在 MCP 上自动禁用',
+    desc: '本人 iPhone 或桌面端直连，含私密清单与实时同步，禁用 MCP 访问',
     defaultName: '我的 iPhone',
     kind: 'pat',
     writeMode: 'direct_safe',
@@ -126,7 +136,7 @@ const ROLE_PRESETS: Array<{
   {
     id: 'shortcut',
     title: '快捷指令',
-    desc: '仅写收件箱，不可读取数据',
+    desc: '仅写收件箱，无读取权限',
     defaultName: 'iPhone 快捷指令',
     kind: 'cap',
     writeMode: 'direct_safe',
@@ -135,11 +145,11 @@ const ROLE_PRESETS: Array<{
   },
   {
     id: 'steward',
-    title: '全权管家',
-    desc: '可主动建组、改名、归并、分类整理与批注；私密清单仍完全隔离，所有批次可一键撤销',
-    defaultName: '全权管家',
+    title: '全权直写',
+    desc: '可直接修改原文、截止日、提醒与周期并管理清单账单，按批次留痕随时可撤销；私密清单仍隔离',
+    defaultName: '核心管家',
     kind: 'agt',
-    writeMode: 'direct_safe',
+    writeMode: 'direct_full',
     scopes: ALL_AGENT_SCOPES,
     daily: 1000,
     minute: 60,
@@ -188,12 +198,18 @@ const ROLE_PRESETS: Array<{
 ];
 
 const EXTRA_CAPABILITIES: Array<{ scope: string; label: string }> = [
-  { scope: 'lists:manage', label: '管理分组（新建/改名/归并）' },
-  { scope: 'tasks:organize', label: '调整分组与时间' },
+  { scope: 'lists:manage', label: '管理清单与分组' },
+  { scope: 'tasks:organize', label: '调整清单与时间' },
   { scope: 'tasks:complete', label: '标记完成' },
   { scope: 'tasks:archive', label: '归档条目' },
   { scope: 'runs:rollback', label: '允许自我撤销' },
+  { scope: 'billing:read', label: '查看续费账单' },
+  { scope: 'billing:write', label: '编辑续费账单' },
 ];
+
+/** Plain-language switches a token kind can carry. A read-only client can only ever look at bills. */
+const extraCapabilitiesFor = (kind: string) =>
+  kind === 'agt' ? EXTRA_CAPABILITIES : kind === 'ro' ? EXTRA_CAPABILITIES.filter((c) => c.scope === 'billing:read') : [];
 
 const DEFAULT_AGENT_PRESET = ROLE_PRESETS.find((p) => p.id === 'assistant') ?? ROLE_PRESETS[0]!;
 
@@ -202,6 +218,7 @@ export function SecurityView({
   lists,
   onToggleKillSwitch,
   onUpdateCapacity,
+  onUpdateRhythm,
   onNotify,
   onError,
   notificationsEnabled,
@@ -213,6 +230,9 @@ export function SecurityView({
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'denied'
   );
   const [pushTestBusy, setPushTestBusy] = useState(false);
+  const [briefingTestBusy, setBriefingTestBusy] = useState<'morning' | 'evening' | null>(null);
+  const [dayStartDraft, setDayStartDraft] = useState(settings.dayStartTime ?? '11:00');
+  const [eveningDraft, setEveningDraft] = useState(settings.eveningTime ?? '21:00');
   const [tokens, setTokens] = useState<CapabilityTokenRecord[]>([]);
   const [loadedTokens, setLoadedTokens] = useState(false);
   const [backups, setBackups] = useState<{
@@ -226,7 +246,7 @@ export function SecurityView({
   const [activePreset, setActivePreset] = useState(DEFAULT_AGENT_PRESET.id);
   const [name, setName] = useState('');
   const [kind, setKind] = useState<'cap' | 'ro' | 'agt' | 'pat'>(DEFAULT_AGENT_PRESET.kind);
-  const [writeMode, setWriteMode] = useState<'direct_safe' | 'propose_only' | 'read_only'>(DEFAULT_AGENT_PRESET.writeMode);
+  const [writeMode, setWriteMode] = useState<WriteMode>(DEFAULT_AGENT_PRESET.writeMode);
   const [scopes, setScopes] = useState<string[]>(DEFAULT_AGENT_PRESET.scopes);
   const [dailyLimitInput, setDailyLimitInput] = useState('300');
   const [minuteLimit, setMinuteLimit] = useState(30);
@@ -261,6 +281,14 @@ export function SecurityView({
   useEffect(() => {
     void refresh();
   }, []);
+
+  useEffect(() => {
+    setDayStartDraft(settings.dayStartTime ?? '11:00');
+  }, [settings.dayStartTime]);
+
+  useEffect(() => {
+    setEveningDraft(settings.eveningTime ?? '21:00');
+  }, [settings.eveningTime]);
 
   function applyPreset(p: (typeof ROLE_PRESETS)[number]) {
     setActivePreset(p.id);
@@ -596,9 +624,9 @@ export function SecurityView({
               </label>
             </div>
 
-            {kind === 'agt' && (
+            {extraCapabilitiesFor(kind).length > 0 && (
               <div className="extra-cap-row">
-                {EXTRA_CAPABILITIES.map((cap) => (
+                {extraCapabilitiesFor(kind).map((cap) => (
                   <label key={cap.scope} className="extra-cap-check">
                     <input
                       type="checkbox"
@@ -826,7 +854,7 @@ export function SecurityView({
                           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12, flexWrap: 'wrap' }}>
                             <span className="meta-label" style={{ margin: 0 }}>写入模式</span>
                             <div className="prop-pills" style={{ paddingLeft: 0 }}>
-                              {(['direct_safe', 'propose_only', 'read_only'] as const).map((m) => (
+                              {(['direct_full', 'direct_safe', 'propose_only', 'read_only'] as const).map((m) => (
                                 <button
                                   key={m}
                                   type="button"
@@ -839,21 +867,23 @@ export function SecurityView({
                               ))}
                             </div>
                           </div>
-
-                          <div className="extra-cap-row">
-                            {EXTRA_CAPABILITIES.map((cap) => (
-                              <label key={cap.scope} className="extra-cap-check">
-                                <input
-                                  type="checkbox"
-                                  className="custom-check"
-                                  checked={editScopes.includes(cap.scope)}
-                                  onChange={() => toggleEditScope(cap.scope)}
-                                />
-                                <span>{cap.label}</span>
-                              </label>
-                            ))}
-                          </div>
                         </>
+                      )}
+
+                      {extraCapabilitiesFor(t.kind).length > 0 && (
+                        <div className="extra-cap-row">
+                          {extraCapabilitiesFor(t.kind).map((cap) => (
+                            <label key={cap.scope} className="extra-cap-check">
+                              <input
+                                type="checkbox"
+                                className="custom-check"
+                                checked={editScopes.includes(cap.scope)}
+                                onChange={() => toggleEditScope(cap.scope)}
+                              />
+                              <span>{cap.label}</span>
+                            </label>
+                          ))}
+                        </div>
                       )}
 
                       {(t.kind === 'agt' || t.kind === 'ro') && (
@@ -950,6 +980,82 @@ export function SecurityView({
           </div>
         </div>
 
+        <div className="rhythm-grid">
+          <label className="meta-field">
+            <span className="meta-label">开盘时间（早间简报与「下次开盘」基准）</span>
+            <input
+              type="time"
+              className="meta-input mono"
+              value={dayStartDraft}
+              onChange={(e) => setDayStartDraft(e.target.value)}
+              onBlur={() => {
+                if (/^([01]\d|2[0-3]):[0-5]\d$/.test(dayStartDraft) && dayStartDraft !== (settings.dayStartTime ?? '11:00')) {
+                  void onUpdateRhythm({ dayStartTime: dayStartDraft });
+                }
+              }}
+            />
+          </label>
+          <label className="meta-field">
+            <span className="meta-label">晚间时间（晚间简报与「今晚」推迟基准）</span>
+            <input
+              type="time"
+              className="meta-input mono"
+              value={eveningDraft}
+              onChange={(e) => setEveningDraft(e.target.value)}
+              onBlur={() => {
+                if (/^([01]\d|2[0-3]):[0-5]\d$/.test(eveningDraft) && eveningDraft !== (settings.eveningTime ?? '21:00')) {
+                  void onUpdateRhythm({ eveningTime: eveningDraft });
+                }
+              }}
+            />
+          </label>
+        </div>
+
+        <div className="rhythm-toggles">
+          <div className="rhythm-toggle-item">
+            <span>开盘简报</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.morningBriefingEnabled !== false}
+              className="mech-switch"
+              onClick={() => void onUpdateRhythm({ morningBriefingEnabled: settings.morningBriefingEnabled === false })}
+              aria-label="切换开盘简报"
+            >
+              <span className="mech-switch-thumb" />
+            </button>
+          </div>
+          <div className="rhythm-toggle-item">
+            <span>晚间简报</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.eveningBriefingEnabled !== false}
+              className="mech-switch"
+              onClick={() => void onUpdateRhythm({ eveningBriefingEnabled: settings.eveningBriefingEnabled === false })}
+              aria-label="切换晚间简报"
+            >
+              <span className="mech-switch-thumb" />
+            </button>
+          </div>
+          <div className="rhythm-toggle-item">
+            <span>简报渠道</span>
+            <div className="prop-pills" style={{ paddingLeft: 0 }}>
+              {(['both', 'telegram', 'ios', 'off'] as BriefingChannel[]).map((ch) => (
+                <button
+                  key={ch}
+                  type="button"
+                  className="prop-pill"
+                  aria-pressed={(settings.briefingChannel ?? 'both') === ch}
+                  onClick={() => void onUpdateRhythm({ briefingChannel: ch })}
+                >
+                  {BRIEFING_CHANNEL_LABELS[ch]}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
         <div className="push-status-row">
           <div className="push-status-meta">
             <span style={{ fontWeight: 500, color: 'var(--ink)' }}>Telegram Bot 推送与双向收件</span>
@@ -959,7 +1065,7 @@ export function SecurityView({
             >
               {pushStatus?.telegramConfigured && pushStatus?.telegramChatBound
                 ? pushStatus.webhookConfigured
-                  ? '已连通（支持双向收件）'
+                  ? '已连通（双向收件）'
                   : '已连通（单向推送）'
                 : pushStatus?.telegramConfigured
                   ? '待绑定本人 Chat ID'
@@ -967,28 +1073,96 @@ export function SecurityView({
             </span>
           </div>
           {pushStatus?.telegramConfigured && pushStatus?.telegramChatBound && (
-            <button
-              type="button"
-              className="btn-secondary btn-xs"
-              disabled={pushTestBusy}
-              onClick={async () => {
-                setPushTestBusy(true);
-                try {
-                  await api.testPush();
-                  onNotify('测试提醒已发往 Telegram', '请查看你的机器人聊天确认送达');
-                  await onRefreshPushStatus?.();
-                } catch (err) {
-                  onError(err);
-                } finally {
-                  setPushTestBusy(false);
-                }
-              }}
-            >
-              <Send size={12} strokeWidth={1.8} />
-              <span>{pushTestBusy ? '发送中…' : '发测试提醒'}</span>
-            </button>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={briefingTestBusy !== null}
+                onClick={async () => {
+                  setBriefingTestBusy('morning');
+                  try {
+                    await api.testBriefing('morning');
+                    onNotify('测试开盘简报已发往 Telegram');
+                    await onRefreshPushStatus?.();
+                  } catch (err) {
+                    onError(err);
+                  } finally {
+                    setBriefingTestBusy(null);
+                  }
+                }}
+              >
+                <span>{briefingTestBusy === 'morning' ? '发送中…' : '测试开盘简报'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={briefingTestBusy !== null}
+                onClick={async () => {
+                  setBriefingTestBusy('evening');
+                  try {
+                    await api.testBriefing('evening');
+                    onNotify('测试晚间简报已发往 Telegram');
+                    await onRefreshPushStatus?.();
+                  } catch (err) {
+                    onError(err);
+                  } finally {
+                    setBriefingTestBusy(null);
+                  }
+                }}
+              >
+                <span>{briefingTestBusy === 'evening' ? '发送中…' : '测试晚间简报'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={pushTestBusy}
+                onClick={async () => {
+                  setPushTestBusy(true);
+                  try {
+                    await api.testPush();
+                    onNotify('测试提醒已发往 Telegram');
+                    await onRefreshPushStatus?.();
+                  } catch (err) {
+                    onError(err);
+                  } finally {
+                    setPushTestBusy(false);
+                  }
+                }}
+              >
+                <Send size={12} strokeWidth={1.8} />
+                <span>{pushTestBusy ? '发送中…' : '测试提醒'}</span>
+              </button>
+            </div>
           )}
         </div>
+
+        {pushStatus?.recentBriefings && pushStatus.recentBriefings.length > 0 && (
+          <details className="tech-details" style={{ marginTop: 12 }}>
+            <summary>最近简报记录（{pushStatus.recentBriefings.length} 条）</summary>
+            <div style={{ marginTop: 8 }}>
+              {pushStatus.recentBriefings.slice(0, 8).map((b, idx) => (
+                <div key={`${b.workspaceDate}-${b.kind}-${idx}`} className="backup-row">
+                  <span>
+                    {b.workspaceDate} · {b.kind === 'morning' ? '开盘简报' : '晚间简报'}
+                  </span>
+                  <span data-tone={b.state === 'failed' ? 'danger' : undefined}>
+                    {b.state === 'sent'
+                      ? '已送达'
+                      : b.state === 'skipped'
+                        ? '无内容跳过'
+                        : b.state === 'claimed'
+                          ? '发送中'
+                          : b.state === 'failed'
+                            ? '失败'
+                            : b.state === 'unknown'
+                              ? '状态未知'
+                              : b.state}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
 
         {pushStatus && pushStatus.recentDeliveries.length > 0 && (
           <details className="tech-details" style={{ marginTop: 12 }}>

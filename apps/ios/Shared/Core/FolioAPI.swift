@@ -23,6 +23,14 @@ enum FolioAPIError: Error, Equatable, Sendable {
 
     var isConflict: Bool { status == 412 }
 
+    var renewalMessage: String {
+        switch status {
+        case 412: "这一期刚在别处改过，本次没有续费。请刷新后核对"
+        case 409: "这一期已经处理过了，请查看下一期"
+        default: message
+        }
+    }
+
     var isAlreadyTriaged: Bool {
         if case .server(_, "already_triaged", _) = self { return true }
         return false
@@ -51,8 +59,7 @@ enum FolioAPIError: Error, Equatable, Sendable {
         "telegram_unconfigured": "服务端还没有配置 Telegram",
         "telegram_unavailable": "Telegram 没有收下，稍后再试",
         "invalid_snooze": "提醒时间已过，或者这一条已经关闭",
-        "forbidden_scope": "这类令牌不能拿到所选权限",
-        "conflict": "操作冲突，请重试"
+        "forbidden_scope": "这类令牌不能拿到所选权限"
     ]
 
     var message: String {
@@ -67,7 +74,8 @@ enum FolioAPIError: Error, Equatable, Sendable {
             if status == 401 { return "登录已失效，请重新配对" }
             if status >= 500 { return "服务端出错，稍后再试" }
             let isChinese = message.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
-            return isChinese ? message : "没有成功，稍后再试"
+            if isChinese { return message }
+            return status == 409 ? "和别处的改动撞上了，刷新后再试" : "没有成功，稍后再试"
         }
     }
 
@@ -105,6 +113,18 @@ struct TriageResult: Decodable, Sendable {
 struct ItemEditReply: Decodable, Sendable {
     let item: FolioItem
     let nextOccurrenceItemId: String?
+}
+
+/// 续费之后，这一期已经完成。选了「不再续」就没有下一期。
+struct RenewResponse: Decodable, Sendable {
+    let completedItem: FolioItem
+    let nextItem: FolioItem?
+}
+
+/// 调整顺序后的整份清单和分组，不含已隐藏的。
+struct ListOrder: Decodable, Sendable {
+    let lists: [ListBucket]
+    let groups: [ListGroup]
 }
 
 struct ListMergeReceipt: Decodable, Sendable {
@@ -221,94 +241,18 @@ private final class UploadWatcher: NSObject, URLSessionTaskDelegate, @unchecked 
     }
 }
 
-/// 限制响应体大小的流式读取，超限时立刻取消，不把超大响应整份装进内存。同样不跟跳转。
-private final class BoundedTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let maxBytes: Int
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<HTTPReply, Error>?
-    private var settled: Result<HTTPReply, Error>?
-    private var response: HTTPURLResponse?
-    private var data = Data()
-
-    init(maxBytes: Int) { self.maxBytes = maxBytes }
-
-    func run(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> HTTPReply {
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let task = session.dataTask(with: request)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPReply, Error>) in
-                let early = lock.withLock { () -> Result<HTTPReply, Error>? in
-                    if settled == nil { self.continuation = continuation }
-                    return settled
-                }
-                if let early { continuation.resume(with: early) } else { task.resume() }
-            }
-        } onCancel: {
-            task.cancel()
-        }
+/// 更新清单复用日常请求的连接，读取过程中仍限制声明长度和实际长度。
+private func boundedReply(_ request: URLRequest, session: URLSession, maxBytes: Int) async throws -> HTTPReply {
+    let (bytes, response) = try await session.bytes(for: request, delegate: RedirectRefuser.shared)
+    defer { bytes.task.cancel() }
+    guard let http = response as? HTTPURLResponse else { throw FolioAPIError.unexpectedResponse(status: 0) }
+    guard http.expectedContentLength <= Int64(maxBytes) else { throw FolioAPIError.responseTooLarge }
+    var data = Data()
+    for try await byte in bytes {
+        guard data.count < maxBytes else { throw FolioAPIError.responseTooLarge }
+        data.append(byte)
     }
-
-    private func settle(_ result: Result<HTTPReply, Error>) {
-        let waiting = lock.withLock { () -> CheckedContinuation<HTTPReply, Error>? in
-            guard settled == nil else { return nil }
-            settled = result
-            defer { continuation = nil }
-            return continuation
-        }
-        waiting?.resume(with: result)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse else {
-            settle(.failure(FolioAPIError.unexpectedResponse(status: 0)))
-            return completionHandler(.cancel)
-        }
-        if http.expectedContentLength > Int64(maxBytes) {
-            settle(.failure(FolioAPIError.responseTooLarge))
-            return completionHandler(.cancel)
-        }
-        lock.withLock { self.response = http }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        let overflow = lock.withLock { () -> Bool in
-            guard settled == nil else { return false }
-            if data.count + chunk.count > maxBytes {
-                data.removeAll(keepingCapacity: false)
-                return true
-            }
-            data.append(chunk)
-            return false
-        }
-        if overflow {
-            settle(.failure(FolioAPIError.responseTooLarge))
-            dataTask.cancel()
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
-            if (error as? URLError)?.code == .cancelled { return settle(.failure(CancellationError())) }
-            return settle(.failure(error))
-        }
-        let reply = lock.withLock { () -> HTTPReply? in
-            guard let http = response else { return nil }
-            return HTTPReply(data: data, status: http.statusCode, etag: http.value(forHTTPHeaderField: "ETag"))
-        }
-        if let reply {
-            settle(.success(reply))
-        } else {
-            settle(.failure(FolioAPIError.unexpectedResponse(status: 0)))
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest) async -> URLRequest? {
-        nil
-    }
+    return HTTPReply(data: data, status: http.statusCode, etag: http.value(forHTTPHeaderField: "ETag"))
 }
 
 /// 多久没动静算断、总共最多等多久。所有请求共用一个会话，所以时限跟着请求走。
@@ -427,7 +371,7 @@ struct FolioAPI: Sendable {
             return try await withThrowingTaskGroup(of: HTTPReply.self) { group in
                 group.addTask {
                     if let maxBytes, body == nil {
-                        return try await BoundedTransfer(maxBytes: maxBytes).run(prepared, configuration: session.configuration)
+                        return try await boundedReply(prepared, session: session, maxBytes: maxBytes)
                     }
                     let data: Data, response: URLResponse
                     if let body {
@@ -494,7 +438,11 @@ struct FolioAPI: Sendable {
     }
 
     func editItem(_ id: String, patch: ItemPatch, etag: String) async throws -> ItemEditReply {
-        try await send("PATCH", "/items/" + Self.segment(id), body: patch.body, headers: ["If-Match": etag])
+        do {
+            return try await send("PATCH", "/items/" + Self.segment(id), body: patch.body, headers: ["If-Match": etag])
+        } catch let FolioAPIError.server(409, type, _) where patch.reopensItem {
+            throw FolioAPIError.server(status: 409, type: type, message: "这一系列已有下一期，不能重新打开本期。请查看下一期")
+        }
     }
 
     func addStep(to itemId: String, title: String, isStarter: Bool) async throws -> FolioItem {
@@ -523,13 +471,36 @@ struct FolioAPI: Sendable {
                        body: .object(["markState": .string(state.rawValue), "items": .array(items)]))
     }
 
-    func search(_ text: String) async throws -> SearchResult {
-        try await send("GET", "/search", query: [URLQueryItem(name: "q", value: text)])
+    func search(_ text: String, activeOnly: Bool = false) async throws -> SearchResult {
+        let query = [URLQueryItem(name: "q", value: text)] + (activeOnly ? [URLQueryItem(name: "activeOnly", value: "true")] : [])
+        let result: SearchResult = try await send("GET", "/search", query: query)
+        // 搜索结果可以跨越锁屏留在页面上，账单只从工作区当前版本读取。
+        return SearchResult(items: result.items.map(\.withoutBilling), captures: result.captures, softTimeHint: result.softTimeHint)
     }
 
-    func approve(_ proposalId: String) async throws {
-        struct Reply: Decodable { let proposal: ChangeProposal }
-        let _: Reply = try await send("POST", "/proposals/" + Self.segment(proposalId) + "/approve")
+    // MARK: 日程与续费
+
+    /// 今天之后 `days` 天里的日子，含按重复规则推算出来的。
+    func agenda(days: Int) async throws -> AgendaResponse {
+        try await send("GET", "/agenda", query: [URLQueryItem(name: "days", value: String(days))])
+    }
+
+    /// 结果只留在内存里，见 `BillingSummaryResponse`。
+    func billingSummary(days: Int) async throws -> BillingSummaryResponse {
+        try await send("GET", "/billing/summary", query: [URLQueryItem(name: "days", value: String(days))])
+    }
+
+    func renew(_ itemId: String, _ renewal: Renewal, etag: String) async throws -> RenewResponse {
+        try await send("POST", "/items/" + Self.segment(itemId) + "/renew", body: renewal.body(etag: etag))
+    }
+
+    struct ProposalApproveReply: Decodable, Sendable {
+        let proposal: ChangeProposal
+        let appliedItems: [FolioItem]?
+    }
+
+    func approve(_ proposalId: String) async throws -> ProposalApproveReply {
+        try await send("POST", "/proposals/" + Self.segment(proposalId) + "/approve")
     }
 
     func reject(_ proposalId: String) async throws {
@@ -560,7 +531,7 @@ struct FolioAPI: Sendable {
         return reply.record
     }
 
-    // MARK: 分组
+    // MARK: 清单与分组
 
     func lists(includeArchived: Bool = true) async throws -> [ListBucket] {
         struct Reply: Decodable { let lists: [ListBucket] }
@@ -584,6 +555,33 @@ struct FolioAPI: Sendable {
         try await send("POST", "/lists/" + Self.segment(slug) + "/merge",
                        body: .object(["targetSlug": .string(target), "archiveSource": .bool(true)]))
     }
+
+    func listGroups() async throws -> [ListGroup] {
+        struct Reply: Decodable { let groups: [ListGroup] }
+        let reply: Reply = try await send("GET", "/list-groups")
+        return reply.groups
+    }
+
+    func createListGroup(_ name: String) async throws -> ListGroup {
+        struct Reply: Decodable { let group: ListGroup }
+        let reply: Reply = try await send("POST", "/list-groups", body: .object(["name": .string(name)]))
+        return reply.group
+    }
+
+    func renameListGroup(_ group: ListGroup, to name: String) async throws -> ListGroup {
+        struct Reply: Decodable { let group: ListGroup }
+        let reply: Reply = try await send("PATCH", "/list-groups/" + Self.segment(group.id),
+                                          body: .object(["name": .string(name), "ifMatchVersion": .number(Double(group.version))]))
+        return reply.group
+    }
+
+    /// 只拆掉这一层，里面的清单和条目都回到最外层。
+    func dissolveListGroup(_ id: String) async throws {
+        struct Reply: Decodable { let deleted: Bool }
+        let _: Reply = try await send("DELETE", "/list-groups/" + Self.segment(id), query: [URLQueryItem(name: "dissolve", value: "true")])
+    }
+
+    func reorderLists(_ order: ListReorder) async throws -> ListOrder { try await send("POST", "/lists/reorder", body: order.body) }
 
     // MARK: 附件
 
@@ -645,6 +643,11 @@ struct FolioAPI: Sendable {
     }
 
     func pushStatus() async throws -> PushStatusResponse { try await send("GET", "/push/status") }
+
+    func sendTestBriefing(kind: String) async throws {
+        struct Reply: Decodable { let ok: Bool }
+        let _: Reply = try await send("POST", "/push/briefing/test", body: .object(["kind": .string(kind)]))
+    }
 
     func sendTestPush() async throws {
         struct Reply: Decodable { let ok: Bool }

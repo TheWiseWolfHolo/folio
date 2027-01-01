@@ -1,26 +1,44 @@
 use crate::{
-    bridge::{self, Bridge},
+    bridge::{self, Bridge, FloatCommand},
     native, outbox,
     pairing::{self, Config, Result, Session},
     updater,
 };
-use std::{fs, path::PathBuf, process::Command, sync::Mutex, thread, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    thread,
+    time::Duration,
+};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+const FLOAT_WIDTH: f64 = 320.;
+const FLOAT_HEIGHT_OPEN: f64 = 316.;
+const FLOAT_HEIGHT_COLLAPSED: f64 = 44.;
 
 struct Desktop {
     root: PathBuf,
     client: reqwest::Client,
     config: Mutex<Config>,
+    save_lock: Mutex<()>,
+    float_save_gen: AtomicU64,
     active: Mutex<Option<(Session, Bridge)>>,
     dialog: Mutex<()>,
     consumer: tokio::sync::Mutex<()>,
     updating: tokio::sync::Mutex<()>,
     quick: MenuItem<tauri::Wry>,
+    float_menu: CheckMenuItem<tauri::Wry>,
 }
 
 impl Desktop {
@@ -51,15 +69,187 @@ fn open(app: &AppHandle) {
     }
 }
 
+fn float_target_pos(app: &AppHandle, saved: (Option<i32>, Option<i32>)) -> Option<PhysicalPosition<i32>> {
+    if let (Some(x), Some(y)) = saved {
+        if let Ok(monitors) = app.available_monitors() {
+            let on_any = monitors.iter().any(|m| {
+                let a = m.work_area();
+                let right = a.position.x + a.size.width as i32;
+                let bottom = a.position.y + a.size.height as i32;
+                x >= a.position.x - 160 && x <= right - 80 && y >= a.position.y && y <= bottom - 40
+            });
+            if on_any {
+                return Some(PhysicalPosition::new(x, y));
+            }
+        }
+    }
+    let m = app.primary_monitor().ok().flatten()?;
+    let area = m.work_area();
+    let scale = m.scale_factor();
+    let w = (FLOAT_WIDTH * scale) as i32;
+    let margin = (20. * scale) as i32;
+    Some(PhysicalPosition::new(
+        area.position.x + area.size.width as i32 - w - margin,
+        area.position.y + margin,
+    ))
+}
+
+fn save_config_async(app: &AppHandle, delay_ms: u64, gen: Option<u64>) {
+    let app = app.clone();
+    thread::spawn(move || {
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let state = app.state::<Desktop>();
+        if let Some(expected) = gen {
+            if state.float_save_gen.load(Ordering::SeqCst) != expected {
+                return;
+            }
+        }
+        let _save = state.save_lock.lock().unwrap();
+        let snapshot = state.config.lock().unwrap().clone();
+        let _ = snapshot.save(&state.root);
+    });
+}
+
+fn ensure_float_window(app: &AppHandle, mini_url: url::Url, visible: bool, collapsed: bool) {
+    let height = if collapsed {
+        FLOAT_HEIGHT_COLLAPSED
+    } else {
+        FLOAT_HEIGHT_OPEN
+    };
+    let saved = {
+        let state = app.state::<Desktop>();
+        let cfg = state.config.lock().unwrap();
+        (cfg.float_x, cfg.float_y)
+    };
+    if let Some(w) = app.get_webview_window("today-float") {
+        let _ = w.set_size(LogicalSize::new(FLOAT_WIDTH, height));
+        let _ = w.navigate(mini_url);
+        if visible {
+            let _ = w.unminimize();
+            if let Some(pos) = float_target_pos(app, saved) {
+                let _ = w.set_position(pos);
+            }
+            let _ = w.show();
+        } else {
+            let _ = w.hide();
+        }
+        return;
+    }
+    let handle = app.clone();
+    let is_dark = native::dark();
+    if let Ok(w) = WebviewWindowBuilder::new(app, "today-float", WebviewUrl::External(mini_url))
+        .title("Folio 今日浮窗")
+        .inner_size(FLOAT_WIDTH, height)
+        .decorations(false)
+        .transparent(true)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(visible)
+        .focused(false)
+        .on_navigation(move |u| {
+            handle
+                .state::<Desktop>()
+                .url()
+                .is_some_and(|allowed| u.origin() == allowed.origin())
+        })
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .build()
+    {
+        if let Some(pos) = float_target_pos(app, saved) {
+            let _ = w.set_position(pos);
+        }
+        if let Ok(hwnd) = w.hwnd() {
+            native::backdrop(hwnd.0, true, is_dark);
+        }
+        let still_visible = app.state::<Desktop>().config.lock().unwrap().float_visible;
+        if !still_visible {
+            let _ = w.hide();
+        }
+    }
+}
+
+fn set_float_visible(app: &AppHandle, visible: bool) {
+    let state = app.state::<Desktop>();
+    let _ = state.float_menu.set_checked(visible);
+    let (saved, collapsed) = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.float_visible = visible;
+        ((cfg.float_x, cfg.float_y), cfg.float_collapsed)
+    };
+    save_config_async(app, 0, None);
+    if let Some(w) = app.get_webview_window("today-float") {
+        if visible {
+            let _ = w.unminimize();
+            if let Some(pos) = float_target_pos(app, saved) {
+                let _ = w.set_position(pos);
+            }
+            let _ = w.show();
+        } else {
+            let _ = w.hide();
+        }
+    } else if visible {
+        let urls = state
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, b)| (b.mini_url.clone(), b.mini_collapsed_url.clone()));
+        if let Some((open_url, collapsed_url)) = urls {
+            // Never construct a WebView synchronously inside a Windows tray event handler.
+            let handle = app.clone();
+            let target_url = if collapsed { collapsed_url } else { open_url };
+            thread::spawn(move || ensure_float_window(&handle, target_url, true, collapsed));
+        } else {
+            pair(app, None);
+        }
+    }
+}
+
+fn handle_float_command(app: &AppHandle, cmd: FloatCommand) {
+    match cmd {
+        FloatCommand::Drag => {
+            if let Some(w) = app.get_webview_window("today-float") {
+                let _ = w.start_dragging();
+            }
+        }
+        FloatCommand::Collapse(collapsed) => {
+            let state = app.state::<Desktop>();
+            {
+                let mut cfg = state.config.lock().unwrap();
+                cfg.float_collapsed = collapsed;
+            }
+            save_config_async(app, 0, None);
+            if let Some(w) = app.get_webview_window("today-float") {
+                let height = if collapsed {
+                    FLOAT_HEIGHT_COLLAPSED
+                } else {
+                    FLOAT_HEIGHT_OPEN
+                };
+                let _ = w.set_size(LogicalSize::new(FLOAT_WIDTH, height));
+            }
+        }
+        FloatCommand::OpenMain => open(app),
+        FloatCommand::Hide => set_float_visible(app, false),
+    }
+}
+
 fn activate(app: &AppHandle, s: Session, visible: bool) -> Result<()> {
     let state = app.state::<Desktop>();
     let handle = app.clone();
-    let bridge =
-        tauri::async_runtime::block_on(bridge::start(s.clone(), state.client.clone(), move || {
-            pair(&handle, None)
-        }))
-        .map_err(|_| "本地服务启动失败")?;
+    let float_handle = app.clone();
+    let bridge = tauri::async_runtime::block_on(bridge::start(
+        s.clone(),
+        state.client.clone(),
+        move || pair(&handle, None),
+        move |cmd| handle_float_command(&float_handle, cmd),
+    ))
+    .map_err(|_| "本地服务启动失败")?;
     let url = bridge.url.clone();
+    let mini_open = bridge.mini_url.clone();
+    let mini_collapsed = bridge.mini_collapsed_url.clone();
     *state.active.lock().unwrap() = Some((s, bridge));
     let error = "主窗口创建失败";
     if let Some(w) = app.get_webview_window("main") {
@@ -69,8 +259,10 @@ fn activate(app: &AppHandle, s: Session, visible: bool) -> Result<()> {
         }
     } else {
         let handle = app.clone();
+        let is_dark = native::dark();
         let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
             .title("Folio")
+            .background_color(native::background(is_dark))
             .inner_size(1200., 810.)
             .min_inner_size(760., 520.)
             .center()
@@ -86,9 +278,23 @@ fn activate(app: &AppHandle, s: Session, visible: bool) -> Result<()> {
             .build()
             .map_err(|_| error)?;
         if let Ok(hwnd) = w.hwnd() {
-            native::backdrop(hwnd.0, false)
+            native::backdrop(hwnd.0, false, is_dark)
         }
     }
+    let (float_visible, float_collapsed) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.float_visible, cfg.float_collapsed)
+    };
+    ensure_float_window(
+        app,
+        if float_collapsed {
+            mini_collapsed
+        } else {
+            mini_open
+        },
+        float_visible,
+        float_collapsed,
+    );
     sync(app, false);
     Ok(())
 }
@@ -122,11 +328,10 @@ fn pair(app: &AppHandle, link: Option<String>) {
                 return Err("需要有效的所有者设备令牌");
             }
             {
+                let _save = state.save_lock.lock().unwrap();
                 let mut config = state.config.lock().unwrap();
-                let next = Config {
-                    server_origin: session.origin.clone(),
-                    shortcut: config.shortcut.clone(),
-                };
+                let mut next = config.clone();
+                next.server_origin = session.origin.clone();
                 let old = Session::read().map_err(|_| "无法读取 Windows 凭据")?;
                 session.write().map_err(|_| "无法保存 Windows 凭据")?;
                 if next.save(&state.root).is_err() {
@@ -167,16 +372,22 @@ fn shortcut(app: &AppHandle) {
         if keys.register(next.as_str()).is_err() {
             return native::notice("快捷键无效或已被其他程序占用。原设置保持不变。");
         }
-        let mut config = state.config.lock().unwrap();
-        let new = Config {
-            shortcut: next.clone(),
-            server_origin: config.server_origin.clone(),
+        let save_ok = {
+            let _save = state.save_lock.lock().unwrap();
+            let mut config = state.config.lock().unwrap();
+            let mut new = config.clone();
+            new.shortcut = next.clone();
+            if new.save(&state.root).is_ok() {
+                *config = new;
+                true
+            } else {
+                false
+            }
         };
-        if new.save(&state.root).is_err() {
+        if !save_ok {
             let _ = keys.unregister(next.as_str());
             return native::notice("快捷键设置保存失败");
         }
-        *config = new;
         if old != next && keys.is_registered(old.as_str()) && keys.unregister(old.as_str()).is_err()
         {
             native::notice("旧快捷键未能释放，重启 Folio 后生效")
@@ -339,8 +550,17 @@ fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Er
     fs::create_dir_all(&root)?;
     let config = Config::load(&root)?;
     let hotkey = config.shortcut.clone();
+    let float_checked = config.float_visible;
     let item = |id: &str, name: &str| MenuItem::with_id(app, id, name, true, None::<&str>);
     let quick = item("quick", &format!("快速记录 ({hotkey})"))?;
+    let float_menu = CheckMenuItem::with_id(
+        app,
+        "float",
+        "今日浮窗（置顶）",
+        true,
+        float_checked,
+        None::<&str>,
+    )?;
     let auto = CheckMenuItem::with_id(
         app,
         "auto",
@@ -353,6 +573,7 @@ fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Er
         app,
         &[
             &quick,
+            &float_menu,
             &item("main", "打开 Folio 主窗口")?,
             &item("sync", "同步离线队列")?,
             &item("update", "检查更新")?,
@@ -366,11 +587,14 @@ fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Er
         root,
         client: pairing::client()?,
         config: Mutex::new(config),
+        save_lock: Mutex::new(()),
+        float_save_gen: AtomicU64::new(0),
         active: Mutex::new(None),
         dialog: Mutex::new(()),
         consumer: tokio::sync::Mutex::new(()),
         updating: tokio::sync::Mutex::new(()),
         quick,
+        float_menu: float_menu.clone(),
     });
     let w = WebviewWindowBuilder::new(
         app,
@@ -389,7 +613,7 @@ fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Er
     .on_navigation(|u| u.host_str() == Some("tauri.localhost") || u.scheme() == "tauri")
     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
     .build()?;
-    native::backdrop(w.hwnd()?.0, true);
+    native::backdrop(w.hwnd()?.0, true, native::dark());
     TrayIconBuilder::new()
         .icon(app.default_window_icon().ok_or("缺少图标")?.clone())
         .tooltip("Folio")
@@ -397,6 +621,10 @@ fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Er
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "quick" => toggle(app),
+            "float" => {
+                let checked = float_menu.is_checked().unwrap_or(false);
+                set_float_visible(app, checked);
+            }
             "main" => open(app),
             "sync" => sync(app, true),
             "update" => update(app),
@@ -466,11 +694,51 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![capture, dismiss, workspace])
         .setup(setup)
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "today-float" {
+                    set_float_visible(window.app_handle(), false);
+                } else {
+                    let _ = window.hide();
+                }
             }
+            WindowEvent::Moved(pos) if window.label() == "today-float" => {
+                if window.is_visible().unwrap_or(false)
+                    && !window.is_minimized().unwrap_or(false)
+                    && pos.x > -10_000
+                    && pos.y > -10_000
+                {
+                    let state = window.app_handle().state::<Desktop>();
+                    let changed = {
+                        let mut cfg = state.config.lock().unwrap();
+                        if cfg.float_x != Some(pos.x) || cfg.float_y != Some(pos.y) {
+                            cfg.float_x = Some(pos.x);
+                            cfg.float_y = Some(pos.y);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let gen = state.float_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        save_config_async(window.app_handle(), 400, Some(gen));
+                    }
+                }
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                let is_dark = *theme == tauri::Theme::Dark;
+                let overlay = matches!(window.label(), "quick-capture" | "today-float");
+                if let Ok(hwnd) = window.hwnd() {
+                    native::backdrop(hwnd.0, overlay, is_dark);
+                }
+                if !overlay {
+                    if let Some(main) = window.get_webview_window("main") {
+                        let _ = main.set_background_color(Some(native::background(is_dark)));
+                    }
+                }
+            }
+            _ => {}
         })
         .run(tauri::generate_context!());
     if result.is_err() {

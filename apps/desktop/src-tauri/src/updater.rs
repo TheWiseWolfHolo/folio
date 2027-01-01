@@ -204,7 +204,7 @@ mod tests {
         STANDARD.encode(spki)
     }
 
-    fn signed() -> (Manifest, String, String) {
+    fn signed(build: u64) -> (Manifest, String, String) {
         let rng = ring::rand::SystemRandom::new();
         let pair = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
         let other = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
@@ -214,11 +214,13 @@ mod tests {
             platform: "windows".into(),
             bundle_id,
             version_name: "1.2".into(),
-            build: 3,
+            build,
             sha256: "a".repeat(64),
             commit: "b".repeat(40),
             size_bytes: 123,
-            package_path: "/api/v1/updates/windows/packages/folio-windows-v1.2-b3.exe".into(),
+            package_path: format!(
+                "/api/v1/updates/windows/packages/folio-windows-v1.2-b{build}.exe"
+            ),
             signature_ed25519: String::new(),
             signature_mldsa65: STANDARD.encode(vec![1u8; 3309]),
         };
@@ -228,7 +230,7 @@ mod tests {
 
     #[test]
     fn signature_tamper_and_downgrade() {
-        let (m, k, wrong_k) = signed();
+        let (m, k, wrong_k) = signed(3);
         let bundle_id = configured_bundle_id();
         assert!(m.verify(&k, bundle_id, 2).unwrap());
         assert!(!m.verify(&k, bundle_id, 3).unwrap());
@@ -265,8 +267,18 @@ mod tests {
         }
     }
     #[test]
+    fn current_build_accepts_only_newer_updates() {
+        let current: u64 = env!("FOLIO_WINDOWS_BUILD").parse().unwrap();
+        let bundle_id = configured_bundle_id();
+        let (same, key, _) = signed(current);
+        assert!(!same.verify(&key, bundle_id, current).unwrap());
+        let (next, key, _) = signed(current + 1);
+        assert!(next.verify(&key, bundle_id, current).unwrap());
+    }
+
+    #[test]
     fn only_signed_path() {
-        let (m, k, _) = signed();
+        let (m, k, _) = signed(3);
         let bundle_id = configured_bundle_id();
         for suffix in [
             "../v1.2-b3.exe",

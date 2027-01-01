@@ -8,6 +8,9 @@ struct FolioWidgets: WidgetBundle {
         TodayWidget()
         InboxWidget()
         FocusActivityWidget()
+        #if canImport(AlarmKit)
+        AlarmActivityWidget()
+        #endif
         CaptureControl()
         DictateControl()
     }

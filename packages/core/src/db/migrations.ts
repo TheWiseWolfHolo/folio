@@ -1,6 +1,27 @@
+import { refreshItemIndex } from './item-index.js';
 import type { SqlAdapter } from './adapter.js';
-import { LIST_DEFAULT_SLUGS } from '../types.js';
+import { LIST_DEFAULT_SLUGS, RHYTHM_DEFAULTS, RHYTHM_KEYS } from '../types.js';
 import { initialRank, prefixedId } from '../ids.js';
+
+const tierColumn = "remind_tier TEXT NOT NULL DEFAULT 'standard' CHECK (remind_tier IN ('passive','standard','alarm'))";
+const currentChannels = "instr(sql,'telegram_nudge')>0 AND instr(sql,'''ios''')>0 AND instr(sql,'ios_local')>0";
+const cancelTelegram = `(NEW.visibility='private' AND OLD.visibility!='private') OR
+  (NEW.list_slug!=OLD.list_slug AND EXISTS (SELECT 1 FROM lists WHERE slug=NEW.list_slug AND ai_hidden=1)) OR
+  (NEW.remind_tier='passive' AND OLD.remind_tier!='passive')`;
+const reminderTable = `CREATE TABLE IF NOT EXISTS reminder_deliveries (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    remind_at TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK (channel IN ('telegram','telegram_nudge','ios','ios_local')),
+    state TEXT NOT NULL CHECK (state IN ('pending','claimed','sent','failed','unknown','cancelled','acked')),
+    lease_until TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    external_message_id TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(item_id, remind_at, channel)
+  )`;
 
 export const SCHEMA_STATEMENTS: string[] = [
   `CREATE TABLE IF NOT EXISTS actors (
@@ -21,6 +42,7 @@ export const SCHEMA_STATEMENTS: string[] = [
     token_hash TEXT NOT NULL UNIQUE,
     scopes_json TEXT NOT NULL,
     write_mode TEXT NOT NULL DEFAULT 'direct_safe' CHECK (write_mode IN ('direct_safe','propose_only','read_only')),
+    direct_full INTEGER NOT NULL DEFAULT 0 CHECK (direct_full IN (0,1)),
     allowed_lists_json TEXT NOT NULL DEFAULT '[]',
     daily_write_limit INTEGER NOT NULL DEFAULT 300,
     minute_write_limit INTEGER NOT NULL DEFAULT 30,
@@ -32,6 +54,11 @@ export const SCHEMA_STATEMENTS: string[] = [
     revoked_at TEXT,
     last_used_at TEXT,
     created_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS list_groups (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_rank TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   )`,
 
   `CREATE TABLE IF NOT EXISTS lists (
@@ -123,6 +150,7 @@ export const SCHEMA_STATEMENTS: string[] = [
     list_slug TEXT NOT NULL DEFAULT 'inbox',
     hard_deadline_at TEXT,
     remind_at TEXT,
+    ${tierColumn},
     snoozed_until TEXT,
     waiting_on TEXT,
     energy_level TEXT CHECK (energy_level IN ('low','medium','high') OR energy_level IS NULL),
@@ -151,25 +179,33 @@ export const SCHEMA_STATEMENTS: string[] = [
     completed_at TEXT
   )`,
 
+  `CREATE TABLE IF NOT EXISTS item_billing (
+    item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL, encrypted INTEGER NOT NULL DEFAULT 0 CHECK (encrypted IN (0,1)),
+    updated_at TEXT NOT NULL
+  )`,
+
   `CREATE INDEX IF NOT EXISTS idx_items_horizon ON items(status, horizon, sort_rank)`,
   `CREATE INDEX IF NOT EXISTS idx_items_list ON items(list_slug, status)`,
   `CREATE INDEX IF NOT EXISTS idx_items_capture ON items(source_capture_id) WHERE source_capture_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS idx_items_visibility ON items(visibility, updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_items_reminders ON items(remind_at) WHERE remind_at IS NOT NULL`,
 
-  `CREATE TABLE IF NOT EXISTS reminder_deliveries (
+  reminderTable,
+  `CREATE TABLE IF NOT EXISTS briefing_deliveries (
     id TEXT PRIMARY KEY,
-    item_id TEXT NOT NULL,
-    remind_at TEXT NOT NULL,
-    channel TEXT NOT NULL CHECK (channel IN ('telegram','ios_local')),
-    state TEXT NOT NULL CHECK (state IN ('pending','claimed','sent','failed','unknown','cancelled','acked')),
+    workspace_date TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('morning','evening')),
+    carry_items_json TEXT,
+    channel TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('claimed','sent','skipped','failed','unknown')),
+    external_message_id TEXT,
     lease_until TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
-    external_message_id TEXT,
     last_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE(item_id, remind_at, channel)
+    UNIQUE(workspace_date, kind, channel)
   )`,
   `CREATE TABLE IF NOT EXISTS device_reminder_acks (
     device_id TEXT NOT NULL,
@@ -300,21 +336,31 @@ export const SCHEMA_STATEMENTS: string[] = [
   )`,
 ];
 
-// Bump whenever DDL, additive columns or starter data changes. Only stamp a completed migration.
-const SCHEMA_VERSION = 1;
+// v2.1 keeps the v2 marker. The structural guard below checks additive migrations even on warm databases.
+export const SCHEMA_VERSION = 2;
 
 export async function runMigrations(db: SqlAdapter): Promise<void> {
-  const schemaGuard = `(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('items','lists','settings')) = 3
+  const schemaGuard = `(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('items','lists','settings','list_groups','item_billing','briefing_deliveries')) = 6
+       AND EXISTS (SELECT 1 FROM pragma_table_info('briefing_deliveries') WHERE name='carry_items_json')
+       AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='reminder_deliveries' AND ${currentChannels})
+       AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('trg_cancel_reminder_update','trg_cancel_reminder_delete','trg_cancel_telegram_update')) = 3
+       AND (SELECT count(*) FROM pragma_table_info('items')
+              WHERE name IN ('remind_origin','recurrence_rule','recurrence_series_id','recurrence_seq','schedule_json','remind_tier')) = 6
+       AND EXISTS (SELECT 1 FROM pragma_table_info('tokens') WHERE name='direct_full')
+       AND (SELECT count(*) FROM pragma_table_info('lists')
+              WHERE name IN ('icon','tone','kind','description','is_starter','pinned','archived_at','authored_by','group_id','version')) = 10
+       AND (SELECT count(*) FROM pragma_table_info('list_groups')
+              WHERE name IN ('id','name','sort_rank','version','created_at','updated_at')) = 6
+       AND (SELECT count(*) FROM pragma_table_info('item_billing')
+              WHERE name IN ('item_id','payload','encrypted','updated_at')) = 4
+       AND (SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN
+         ('idx_lists_group_rank','idx_items_deadline','idx_items_recurrence_series_seq','idx_items_reminders','idx_groups_rank')) = 5
        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_audit_reverts')
        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_audit_workspace_rev')`;
   const usePragma = db.dialect !== 'cloudflare-d1';
   if (usePragma) {
     const schema = await db.get<{ user_version: number }>(
-      `SELECT user_version FROM pragma_user_version WHERE ${schemaGuard}
-         AND (SELECT count(*) FROM pragma_table_info('items')
-              WHERE name IN ('remind_origin','recurrence_rule','recurrence_series_id','recurrence_seq')) = 4
-         AND (SELECT count(*) FROM pragma_table_info('lists')
-              WHERE name IN ('icon','tone','kind','description','is_starter','pinned','archived_at','authored_by')) = 8`
+      `SELECT user_version FROM pragma_user_version WHERE ${schemaGuard}`
     );
     if (schema?.user_version === SCHEMA_VERSION) return;
   } else {
@@ -334,6 +380,8 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
     ['timezone', 'Asia/Shanghai'],
     ['stale_days_threshold', 4],
     ['workspace_rev', 0],
+    ...Object.entries(RHYTHM_KEYS).map(([key, column]): [string, unknown] =>
+      [column, RHYTHM_DEFAULTS[key as keyof typeof RHYTHM_KEYS]]),
   ];
 
   const seedStatements: Array<{ sql: string; params: Array<string | number | null> }> = [
@@ -374,9 +422,12 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
   await db.batch(SCHEMA_STATEMENTS.map(sql => ({ sql })));
 
   // Additive schema evolution for existing SQLite / Cloudflare D1 databases
-  const [listCols, itemColumns] = await Promise.all([
+  const [listCols, itemColumns, briefingColumns, tokenColumns, legacyChannels] = await Promise.all([
     db.all<{ name: string }>('PRAGMA table_info(lists)'),
     db.all<{ name: string }>('PRAGMA table_info(items)'),
+    db.all<{ name: string }>('PRAGMA table_info(briefing_deliveries)'),
+    db.all<{ name: string }>('PRAGMA table_info(tokens)'),
+    db.get(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='reminder_deliveries' AND NOT (${currentChannels})`),
   ]);
   const existingColNames = new Set(listCols.map((c) => c.name));
   const listAlters: Array<{ sql: string }> = [];
@@ -404,14 +455,26 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
   if (!existingColNames.has('authored_by')) {
     listAlters.push({ sql: `ALTER TABLE lists ADD COLUMN authored_by TEXT NOT NULL DEFAULT 'system'` });
   }
+  if (!existingColNames.has('group_id')) {
+    listAlters.push({ sql: 'ALTER TABLE lists ADD COLUMN group_id TEXT REFERENCES list_groups(id) ON DELETE SET NULL' });
+  }
+  if (!existingColNames.has('version')) {
+    listAlters.push({ sql: 'ALTER TABLE lists ADD COLUMN version INTEGER NOT NULL DEFAULT 1' });
+  }
   const itemCols = new Set(itemColumns.map(c => c.name));
   const itemAlters = [
+    tierColumn,
     "remind_origin TEXT NOT NULL DEFAULT 'human' CHECK (remind_origin IN ('human','agent'))",
     'recurrence_rule TEXT',
     'recurrence_series_id TEXT',
     'recurrence_seq INTEGER',
+    'schedule_json TEXT',
   ].filter(def => !itemCols.has(def.split(' ')[0]!)).map(def => ({ sql: `ALTER TABLE items ADD COLUMN ${def}` }));
-  for (const alter of [...listAlters, ...itemAlters]) {
+  const briefingAlters = briefingColumns.some(col => col.name === 'carry_items_json') ? [] :
+    [{ sql: 'ALTER TABLE briefing_deliveries ADD COLUMN carry_items_json TEXT' }];
+  const tokenAlters = tokenColumns.some(col => col.name === 'direct_full') ? [] :
+    [{ sql: 'ALTER TABLE tokens ADD COLUMN direct_full INTEGER NOT NULL DEFAULT 0 CHECK (direct_full IN (0,1))' }];
+  for (const alter of [...listAlters, ...itemAlters, ...briefingAlters, ...tokenAlters]) {
     try {
       await db.run(alter.sql);
     } catch (err) {
@@ -419,6 +482,9 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
       if (!/duplicate column name/i.test(msg)) throw err;
     }
   }
+
+  const zone = await db.get<{ value_json: string }>("SELECT value_json FROM settings WHERE key='timezone'");
+  await refreshItemIndex(db, zone ? JSON.parse(zone.value_json) : 'Asia/Shanghai');
 
   // Idempotent starter seed & metadata backfill (only updates untouched system-authored starter rows)
   const backfillStatements: Array<{ sql: string; params: Array<string | number | null> }> =
@@ -444,8 +510,34 @@ export async function runMigrations(db: SqlAdapter): Promise<void> {
     }));
 
   await db.batch([
+    { sql: 'CREATE INDEX IF NOT EXISTS idx_lists_group_rank ON lists(group_id, sort_rank)' },
+    { sql: 'CREATE INDEX IF NOT EXISTS idx_groups_rank ON list_groups(sort_rank)' },
+    { sql: 'CREATE INDEX IF NOT EXISTS idx_items_deadline ON items(hard_deadline_at) WHERE hard_deadline_at IS NOT NULL' },
     { sql: `CREATE UNIQUE INDEX IF NOT EXISTS idx_items_recurrence_series_seq
             ON items(recurrence_series_id, recurrence_seq) WHERE recurrence_series_id IS NOT NULL` },
+    // SQLite cannot alter CHECK constraints. Copy every delivery and replace its triggers in one atomic batch.
+    ...(legacyChannels ? [
+      { sql: 'DROP TRIGGER IF EXISTS trg_cancel_telegram_update' },
+      { sql: 'DROP TRIGGER IF EXISTS trg_cancel_reminder_update' },
+      { sql: 'DROP TRIGGER IF EXISTS trg_cancel_reminder_delete' },
+      { sql: 'ALTER TABLE reminder_deliveries RENAME TO legacy_reminder_deliveries' },
+      { sql: reminderTable },
+      { sql: `INSERT INTO reminder_deliveries
+          SELECT id,item_id,remind_at,channel,state,lease_until,attempts,external_message_id,last_error,created_at,updated_at
+          FROM legacy_reminder_deliveries` },
+      { sql: 'DROP TABLE legacy_reminder_deliveries' },
+    ] : []),
+    // Cancel outstanding sends in the item transaction, including leases held by another worker.
+    { sql: `CREATE TRIGGER IF NOT EXISTS trg_cancel_telegram_update
+            AFTER UPDATE OF visibility, list_slug, remind_tier ON items
+            WHEN OLD.remind_at IS NOT NULL AND
+              (${cancelTelegram} OR (OLD.remind_tier='alarm' AND NEW.remind_tier='standard'))
+            BEGIN
+              UPDATE reminder_deliveries SET state='cancelled', lease_until=NULL,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+              WHERE item_id=OLD.id AND remind_at=OLD.remind_at AND state IN ('pending','claimed','failed','acked')
+                AND (channel='telegram_nudge' OR (channel='telegram' AND (${cancelTelegram})));
+            END` },
     ...['UPDATE OF remind_at, status', 'DELETE'].map(event => ({
       sql: `CREATE TRIGGER IF NOT EXISTS trg_cancel_reminder_${event === 'DELETE' ? 'delete' : 'update'}
             AFTER ${event} ON items

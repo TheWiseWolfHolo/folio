@@ -95,7 +95,7 @@ export class WorkspaceSyncDO {
     const task = this.scheduling.then(async () => {
       const db = new CloudflareD1Adapter(this.env.DB);
       await ensureMigrated(db);
-      const next = new TelegramBot(this.env).configured ? await nextWakeup(db) : null;
+      const next = await nextWakeup(db, Date.now(), new TelegramBot(this.env));
       if (next === null) return this.ctx.storage.deleteAlarm();
       const now = Date.now();
       await this.ctx.storage.setAlarm(next <= now + 10_000 ? now + 1000 : next);
@@ -203,6 +203,7 @@ async function buildWorkerRuntime(env: CloudflareWorkerEnv, ctx?: ExecutionConte
     archive,
     encryptionKey: env.FOLIO_ENCRYPTION_KEY ?? null,
     nodeId: 'cfw0',
+    waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,
     onSyncEvent: (ev) => {
       const p = realtime?.publish({ type: 'sync', ...ev, ts: new Date().toISOString() });
       if (p && ctx?.waitUntil) {

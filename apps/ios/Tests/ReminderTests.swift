@@ -83,7 +83,7 @@ final class ReminderTests: XCTestCase {
                           list: String = "inbox", rule: String? = nil) -> UpcomingReminderItem {
         UpcomingReminderItem(id: id, title: title, visibility: visibility, remindAt: WireDate.string(from: now.addingTimeInterval(seconds)),
                              remindOrigin: .human, recurrenceRule: rule, listSlug: list, etag: "\"\(id):v1\"",
-                             deliverySummary: .init(iosScheduled: false, telegramState: nil, telegramError: nil))
+                             deliverySummary: .init(iosScheduled: false, telegramState: nil, telegramError: nil), remindTier: nil, firstStep: nil)
     }
 
     // MARK: 排期
@@ -91,15 +91,15 @@ final class ReminderTests: XCTestCase {
     func testKeepsOnlyTheEarliestSixty() {
         let items = (1...64).map { upcoming(String(format: "itm_%02d", $0), after: Double($0) * 60) }
         let plan = ReminderPlan(items.shuffled(), workspace: home, now: now)
-        XCTAssertEqual(plan.entries.count, 60)
-        XCTAssertEqual(plan.entries.map(\.itemId), items.prefix(60).map(\.id))
+        XCTAssertEqual(plan.entries.count, 58)
+        XCTAssertEqual(plan.entries.map(\.itemId), items.prefix(58).map(\.id))
         XCTAssertEqual(plan.entries.first?.id, ReminderPlan.identifier(for: "itm_01", workspace: home))
     }
 
     func testSkipsPastAndUnreadableTimes() {
         let broken = UpcomingReminderItem(id: "itm_x", title: "坏", visibility: .standard, remindAt: "someday", remindOrigin: nil,
                                           recurrenceRule: nil, listSlug: "inbox", etag: "\"x\"",
-                                          deliverySummary: .init(iosScheduled: false, telegramState: nil, telegramError: nil))
+                                          deliverySummary: .init(iosScheduled: false, telegramState: nil, telegramError: nil), remindTier: nil, firstStep: nil)
         let plan = ReminderPlan([upcoming("itm_old", after: -60), broken, upcoming("itm_new", after: 60)], workspace: home, now: now)
         XCTAssertEqual(plan.entries.map(\.itemId), ["itm_new"])
     }
@@ -144,8 +144,8 @@ final class ReminderTests: XCTestCase {
         let afternoon = try XCTUnwrap(WireDate.parse("2026-12-30T15:00:00+08:00"))
         let late = try XCTUnwrap(WireDate.parse("2026-12-30T21:00:00+08:00"))
         XCTAssertEqual(ReminderPreset.oneHour.date(from: afternoon, in: zone), afternoon.addingTimeInterval(3600))
-        XCTAssertEqual(ReminderPreset.tonight.date(from: afternoon, in: zone), WireDate.parse("2026-12-30T20:00:00+08:00"))
-        XCTAssertEqual(ReminderPreset.tonight.date(from: late, in: zone), WireDate.parse("2026-12-31T20:00:00+08:00"))
+        XCTAssertEqual(ReminderPreset.tonight.date(from: afternoon, in: zone), WireDate.parse("2026-12-30T21:00:00+08:00"))
+        XCTAssertEqual(ReminderPreset.tonight.date(from: late, in: zone), WireDate.parse("2026-12-31T21:00:00+08:00"))
         XCTAssertEqual(ReminderPreset.tomorrowMorning.date(from: late, in: zone), WireDate.parse("2026-12-31T09:00:00+08:00"))
         XCTAssertEqual(ReminderSnooze.preset(.tomorrowMorning).body, .object(["preset": .string("tomorrow_9am")]))
     }
@@ -245,17 +245,17 @@ final class ReminderTests: XCTestCase {
         XCTAssertFalse(mine.contains("folio.example.com"), "编号里不写工作区地址")
     }
 
-    // MARK: 推迟和六十条上限
+    // MARK: 推迟和 58 条上限
 
     func testPendingSnoozeSharesTheCapAndKeepsItsTarget() {
         let items = (1...60).map { upcoming(String(format: "itm_%02d", $0), after: Double($0) * 60) }
         let snooze = QueuedReminderAction.snooze("itm_01", to: now.addingTimeInterval(90), workspace: home, sourceRemindAt: time(60), now: now)
         let plan = ReminderPlan(items, workspace: home, snoozes: [snooze], now: now)
-        XCTAssertEqual(plan.entries.count, 60)
+        XCTAssertEqual(plan.entries.count, 58)
         let moved = plan.entries.first { $0.itemId == "itm_01" }
         XCTAssertEqual(moved?.remindAt, time(90), "普通同步不能把它改回原来的时间")
         XCTAssertEqual(moved?.isAwaiting, true)
-        XCTAssertEqual(plan.confirmed.count, 59, "服务器还不知道的推迟不报成已排好")
+        XCTAssertEqual(plan.confirmed.count, 57, "服务器还不知道的推迟不报成已排好")
         XCTAssertFalse(plan.confirmed.contains { $0.itemId == "itm_01" })
     }
 
@@ -284,11 +284,12 @@ final class ReminderTests: XCTestCase {
     func testPlacingOneMoreDropsTheLatest() {
         let scheduled = (1...60).map { entry(String(format: "itm_%02d", $0), after: Double($0) * 60) }
         let added = ReminderPlan.placing(entry("itm_new", after: 30), among: scheduled)
-        XCTAssertEqual(added.count, 60)
+        XCTAssertEqual(added.count, 58)
         XCTAssertEqual(added.first?.itemId, "itm_new")
         XCTAssertFalse(added.contains { $0.itemId == "itm_60" })
+        XCTAssertEqual(added.last?.itemId, "itm_57")
         let moved = ReminderPlan.placing(entry("itm_01", after: 90), among: scheduled)
-        XCTAssertEqual(moved.count, 60)
+        XCTAssertEqual(moved.count, 58)
         XCTAssertEqual(moved.filter { $0.itemId == "itm_01" }.map(\.remindAt), [time(90)])
         XCTAssertFalse(ReminderPlan.placing(entry("itm_far", after: 99_999), among: scheduled).contains { $0.itemId == "itm_far" })
     }
@@ -534,7 +535,7 @@ final class ReminderTests: XCTestCase {
     func testEntriesKeepingPreservedRespectsSixtyCap() {
         let items = (1...60).map { entry(String(format: "itm_%02d", $0), after: Double($0) * 60) }
         let kept = ReminderPlan.entriesKeepingPreserved(from: items, excludedItemIds: ["itm_01"], preservedCount: 2)
-        XCTAssertEqual(kept.count, 58)
+        XCTAssertEqual(kept.count, 56)
         XCTAssertFalse(kept.contains { $0.itemId == "itm_01" })
         XCTAssertEqual(kept.first?.itemId, "itm_02")
     }

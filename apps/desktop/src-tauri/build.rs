@@ -22,7 +22,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FOLIO_UPDATE_PUBKEY");
     println!("cargo:rerun-if-env-changed=FOLIO_BUNDLE_ID");
     let build: u64 = env::var("FOLIO_WINDOWS_BUILD")
-        .unwrap_or_else(|_| "2".into())
+        .unwrap_or_else(|_| "7".into())
         .parse()
         .expect("invalid build number");
     println!("cargo:rustc-env=FOLIO_WINDOWS_BUILD={build}");

@@ -1,10 +1,16 @@
 import type {
+  AgendaResponse,
+  BillingSummaryResponse,
   CapabilityTokenRecord,
   ChangeProposal,
   FolioItem,
+  ListBucket,
+  ListGroup,
   RawCapture,
+  RenewChoice,
   WorkspaceSettings,
   WorkspaceSnapshot,
+  WriteMode,
 } from './types';
 
 export class ApiError extends Error {
@@ -27,11 +33,22 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
     credentials: 'same-origin',
   });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    error?: { type?: string; message?: string };
-  } & T;
-  if (!res.ok) {
+  let data: ({ ok?: boolean; error?: { type?: string; message?: string } } & T) | undefined;
+  try {
+    data = (await res.json()) as {
+      ok?: boolean;
+      error?: { type?: string; message?: string };
+    } & T;
+  } catch (err) {
+    if (init.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw err;
+    }
+    if (res.ok) {
+      throw new ApiError(res.status, 'invalid_json', '服务器返回了无法解析的内容');
+    }
+    data = {} as { ok?: boolean; error?: { type?: string; message?: string } } & T;
+  }
+  if (!res.ok || data.ok === false) {
     throw new ApiError(res.status, data.error?.type || 'http_error', data.error?.message || `请求失败（${res.status}）`);
   }
   return data;
@@ -128,10 +145,59 @@ export const api = {
 
   getSnapshot: () => apiFetch<{ ok: boolean } & WorkspaceSnapshot>('/api/v1/snapshot'),
 
-  search: (q: string, signal?: AbortSignal) =>
+  getSnapshotConditional: async (
+    ifNoneMatch?: string | null
+  ): Promise<
+    | { status: 'fresh'; data: { ok: boolean } & WorkspaceSnapshot; etag: string | null }
+    | { status: 'not_modified' }
+  > => {
+    const headers = new Headers();
+    if (ifNoneMatch) headers.set('If-None-Match', ifNoneMatch);
+    const res = await fetch('/api/v1/snapshot', {
+      headers,
+      credentials: 'same-origin',
+    });
+    if (res.status === 304) {
+      return { status: 'not_modified' };
+    }
+    let data: ({ ok?: boolean; error?: { type?: string; message?: string } } & { ok: boolean } & WorkspaceSnapshot) | undefined;
+    try {
+      data = (await res.json()) as { ok?: boolean; error?: { type?: string; message?: string } } & {
+        ok: boolean;
+      } & WorkspaceSnapshot;
+    } catch {
+      if (res.ok) {
+        throw new ApiError(res.status, 'invalid_json', '服务器返回了无法解析的内容');
+      }
+      data = {} as { ok: boolean } & WorkspaceSnapshot;
+    }
+    if (!res.ok || data.ok === false) {
+      throw new ApiError(res.status, data.error?.type || 'http_error', data.error?.message || `请求失败（${res.status}）`);
+    }
+    return { status: 'fresh', data, etag: res.headers.get('ETag') };
+  },
+
+  getAgenda: (days: number, signal?: AbortSignal) =>
+    apiFetch<AgendaResponse>(`/api/v1/agenda?days=${days}`, { signal }),
+
+  getBillingSummary: (days: 30 | 90, signal?: AbortSignal) =>
+    apiFetch<BillingSummaryResponse>(`/api/v1/billing/summary?days=${days}`, { signal }),
+
+  getItem: (itemId: string) =>
+    apiFetch<{ ok: boolean; item: FolioItem }>(`/api/v1/items/${encodeURIComponent(itemId)}`),
+
+  renewItem: (itemId: string, ifMatchEtag: string, choice: RenewChoice) => {
+    const body = 'followCycle' in choice ? { ifMatchEtag } : { ifMatchEtag, ...choice };
+    return apiFetch<{ ok: boolean; completedItem: FolioItem; nextItem: FolioItem | null }>(
+      `/api/v1/items/${encodeURIComponent(itemId)}/renew`,
+      { method: 'POST', body: JSON.stringify(body) }
+    );
+  },
+
+  search: (q: string, opts: { activeOnly?: boolean; signal?: AbortSignal } = {}) =>
     apiFetch<{ ok: boolean; items: FolioItem[]; captures: RawCapture[]; softTimeHint: string | null }>(
-      `/api/v1/search?q=${encodeURIComponent(q)}`,
-      { signal }
+      `/api/v1/search?q=${encodeURIComponent(q)}${opts.activeOnly ? '&activeOnly=true' : ''}`,
+      { signal: opts.signal }
     ),
 
   appendCapture: (input: {
@@ -221,6 +287,8 @@ export const api = {
       description?: string;
       pinned?: boolean;
       archived?: boolean;
+      groupId?: string | null;
+      ifMatchVersion?: number;
     }
   ) =>
     apiFetch<{ ok: boolean; list: import('./types').ListBucket; runId: string }>(
@@ -234,8 +302,36 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ targetSlug, archiveSource }) }
     ),
 
+  createListGroup: (name: string) =>
+    apiFetch<{ ok: boolean; group: ListGroup }>('/api/v1/list-groups', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+
+  updateListGroup: (id: string, name: string, ifMatchVersion: number) =>
+    apiFetch<{ ok: boolean; group: ListGroup }>(`/api/v1/list-groups/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name, ifMatchVersion }),
+    }),
+
+  /** Its lists return to the directory root. No item is touched. */
+  dissolveListGroup: (id: string) =>
+    apiFetch<{ ok: boolean; deleted: boolean }>(`/api/v1/list-groups/${encodeURIComponent(id)}?dissolve=true`, {
+      method: 'DELETE',
+    }),
+
+  reorderLists: (body: {
+    orderedSlugs?: string[];
+    orderedGroupIds?: string[];
+    moves?: Array<{ slug: string; groupId: string | null }>;
+  }) =>
+    apiFetch<{ ok: boolean; lists: ListBucket[]; groups: ListGroup[] }>('/api/v1/lists/reorder', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
   approveProposal: (id: string) =>
-    apiFetch<{ ok: boolean; proposal: ChangeProposal }>(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {
+    apiFetch<{ ok: boolean; proposal: ChangeProposal; appliedItems?: FolioItem[] }>(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {
       method: 'POST',
     }),
 
@@ -256,7 +352,7 @@ export const api = {
     name: string;
     kind: 'cap' | 'ro' | 'agt' | 'pat';
     scopes: string[];
-    writeMode: 'direct_safe' | 'propose_only' | 'read_only';
+    writeMode: WriteMode;
     allowedLists: string[];
     dailyWriteLimit: number;
     minuteWriteLimit: number;
@@ -272,7 +368,7 @@ export const api = {
     patch: {
       name?: string;
       scopes?: string[];
-      writeMode?: 'direct_safe' | 'propose_only' | 'read_only';
+      writeMode?: WriteMode;
       dailyWriteLimit?: number;
       minuteWriteLimit?: number;
       ttlDays?: number | null;
@@ -288,7 +384,19 @@ export const api = {
 
   updateSettings: (
     patch: Partial<
-      Pick<WorkspaceSettings, 'agentWritesEnabled' | 'todayCapacityLimit' | 'focusMode' | 'staleDaysThreshold' | 'timezone'>
+      Pick<
+        WorkspaceSettings,
+        | 'agentWritesEnabled'
+        | 'todayCapacityLimit'
+        | 'focusMode'
+        | 'staleDaysThreshold'
+        | 'timezone'
+        | 'dayStartTime'
+        | 'eveningTime'
+        | 'morningBriefingEnabled'
+        | 'eveningBriefingEnabled'
+        | 'briefingChannel'
+      >
     >
   ) =>
     apiFetch<{ ok: boolean; settings: WorkspaceSettings }>('/api/v1/settings', {
@@ -363,14 +471,14 @@ export const api = {
 
   snoozeReminder: (
     itemId: string,
-    body: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }
+    body: { preset: '15m' | '1h' | 'tonight' | 'next_start' | 'tomorrow_9am' } | { remindAt: string }
   ) =>
     apiFetch<{ ok: boolean; item: FolioItem }>(`/api/v1/reminders/${encodeURIComponent(itemId)}/snooze`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
 
-  resolveCarryover: (action: 'keep_today' | 'defer_soon' | 'defer_someday', itemIds?: string[]) =>
+  resolveCarryover: (action: 'keep_today' | 'defer_soon' | 'defer_someday' | 'tomorrow', itemIds?: string[]) =>
     apiFetch<{ ok: boolean; count: number; items: FolioItem[] }>('/api/v1/items/carryover', {
       method: 'POST',
       body: JSON.stringify({ action, ...(itemIds ? { itemIds } : {}) }),
@@ -379,4 +487,10 @@ export const api = {
   getPushStatus: () => apiFetch<import('./types').PushStatusResponse>('/api/v1/push/status'),
 
   testPush: () => apiFetch<{ ok: boolean }>('/api/v1/push/test', { method: 'POST' }),
+
+  testBriefing: (kind: 'morning' | 'evening') =>
+    apiFetch<{ ok: boolean }>('/api/v1/push/briefing/test', {
+      method: 'POST',
+      body: JSON.stringify({ kind }),
+    }),
 };

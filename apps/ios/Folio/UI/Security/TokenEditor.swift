@@ -13,6 +13,8 @@ enum AgentScope: String, CaseIterable, Sendable {
     case tasksComplete = "tasks:complete"
     case tasksArchive = "tasks:archive"
     case listsManage = "lists:manage"
+    case billingRead = "billing:read"
+    case billingWrite = "billing:write"
     case proposalsCreate = "proposals:create"
     case proposalsRead = "proposals:read"
     case runsRollback = "runs:rollback"
@@ -29,12 +31,17 @@ enum AgentScope: String, CaseIterable, Sendable {
         case .tasksOrganize: "整理待办"
         case .tasksComplete: "完成待办"
         case .tasksArchive: "归档待办"
-        case .listsManage: "管理分组"
+        case .listsManage: "管理清单和分组"
+        case .billingRead: "看续费账单"
+        case .billingWrite: "改续费账单"
         case .proposalsCreate: "提交修改建议"
         case .proposalsRead: "读修改建议"
         case .runsRollback: "撤销自己的批次"
         }
     }
+
+    /// 金额和付款方式要单独打开，任何预设都不带。
+    static let billing: Set<AgentScope> = [.billingRead, .billingWrite]
 
     var isReadOnly: Bool { rawValue.hasSuffix(":read") }
 }
@@ -49,8 +56,10 @@ struct TokenPreset: Identifiable, Sendable {
     let dailyLimit: Int
 
     static let all: [TokenPreset] = [
-        TokenPreset(id: "steward", name: "全权管家", note: "可主动建组、改名、归并、分类整理与批注。私密清单仍完全隔离，所有批次可一键撤销。",
-                    writeMode: .directSafe, scopes: Set(AgentScope.allCases), dailyLimit: 1000),
+        TokenPreset(id: "steward", name: "直接整理", note: "可管理清单、分类和批注，部分修改需要确认。",
+                    writeMode: .directSafe, scopes: Set(AgentScope.allCases).subtracting(AgentScope.billing), dailyLimit: 1000),
+        TokenPreset(id: "full", name: "全权直写", note: "在授权范围内直接修改、完成或归档条目，无需逐条确认。",
+                    writeMode: .directFull, scopes: Set(AgentScope.allCases).subtracting(AgentScope.billing), dailyLimit: 1000),
         TokenPreset(id: "assistant", name: "云端助手", note: "能记录、新建和批注，改动已有条目要先提建议。", writeMode: .directSafe,
                     scopes: [.captureAppend, .captureRead, .inboxRead, .tasksRead, .tasksCreate, .tasksAnnotate, .proposalsCreate, .proposalsRead, .runsRollback],
                     dailyLimit: 300),
@@ -184,7 +193,7 @@ struct TokenEditor: View {
         Section {
             if token.kind == .agt {
                 Picker("写入方式", selection: $draft.writeMode) {
-                    ForEach([WriteMode.directSafe, .proposeOnly, .readOnly], id: \.self) { Text($0.label).tag($0) }
+                    ForEach(WriteMode.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
             }
             ForEach(AgentScope.allCases.filter { token.kind == .agt || $0.isReadOnly }, id: \.self) { scope in
@@ -193,7 +202,7 @@ struct TokenEditor: View {
                 }))
                 .tint(Palette.sage)
             }
-        } header: { Text("权限") } footer: { Text("私密条目对所有 Agent 都不可见，这里开什么都一样。") }
+        } header: { Text("权限") } footer: { Text("Agent 无法查看私密条目。账单权限需单独开启。") }
     }
 
     private var fixedNote: some View {

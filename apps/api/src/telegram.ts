@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
   FolioEngine, FolioError, MAX_ATTACHMENT_BYTES, OWNER_PRINCIPAL, snoozeTime, timingSafeEqualStr,
-  type AuthPrincipal, type ReminderChange,
+  atLocalTime, localDate, shiftDate, type AuthPrincipal, type ReminderChange, type RemindTier, type SnoozePreset,
 } from '@folio/core';
 
 export interface TelegramEnv {
@@ -50,34 +50,54 @@ export class TelegramHttpError extends Error {
   }
 }
 
+export function deliveryFailure(err: unknown, attempts: number, now: number): [string, string | null, string] {
+  if (!(err instanceof TelegramHttpError)) return ['unknown', null, 'outcome_unknown'];
+  const retryable = (err.status === 429 || (err.status >= 500 && err.status < 600)) && attempts < 3;
+  const delay = err.retryAfterSec ? Math.min(600, Math.max(5, err.retryAfterSec)) * 1000 : 60_000 * 2 ** (attempts - 1);
+  return ['failed', retryable ? new Date(now + delay).toISOString() : null, 'HTTP ' + err.status];
+}
+
+export const BRIEFING_WINDOW_MS = 30 * 60_000;
+export const openFolioButton = (publicUrl?: string | null) => {
+  const safeUrl = normalizePublicUrl(publicUrl);
+  return safeUrl ? { text: '打开 Folio', url: safeUrl } : null;
+};
+export const telegramTitle = (title: string) => [...title.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()].slice(0, 100).join('');
+
 export function reminderMessage(item: {
   id: string; title: string; visibility: string; aiHidden: boolean; remindAt: string;
-}, timezone: string, publicUrl?: string | null): { text: string; markup?: Markup } {
+  remindTier: RemindTier;
+}, timezone: string, dayStartTime: string, nudge = false, publicUrl?: string | null): { text: string; markup?: Markup } {
   if (item.visibility === 'private' || item.aiHidden) {
-    const safeUrl = normalizePublicUrl(publicUrl);
+    const btn = openFolioButton(publicUrl);
     return {
-      text: '有一项私密提醒到了时间',
-      ...(safeUrl ? { markup: { inline_keyboard: [[{ text: '打开 Folio', url: safeUrl }]] } } : {}),
+      text: nudge ? '⏰ 有一项私密强提醒仍未处理' :
+        item.remindTier === 'alarm' ? '🔔 有一项私密强提醒到了时间' : '有一项私密提醒到了时间',
+      ...(btn ? { markup: { inline_keyboard: [[btn]] } } : {}),
     };
   }
-  const title = [...item.title.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()].slice(0, 100).join('');
+  const title = telegramTitle(item.title);
+  const prefix = nudge ? '⏰ 跟进提醒（仍未处理）\n' : item.remindTier === 'alarm' ? '🔔 强提醒\n' : '';
   const time = new Intl.DateTimeFormat('zh-CN', {
     timeZone: timezone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).format(Date.parse(item.remindAt));
   return {
-    text: title + '\n' + time,
+    text: prefix + title + '\n' + time,
     markup: { inline_keyboard: [[
       { text: '完成', callback_data: 'rem:done:' + item.id },
-      { text: '1 小时后', callback_data: 'rem:s1h:' + item.id },
-      { text: '明早 9:00', callback_data: 'rem:stmr:' + item.id },
+      { text: '15 分钟', callback_data: 'rem:s15m:' + item.id },
+      { text: '1 小时', callback_data: 'rem:s1h:' + item.id },
+    ], [
+      { text: '下次开盘 ' + dayStartTime, callback_data: 'rem:snext:' + item.id },
     ]] },
   };
 }
 
 export async function snooze(engine: FolioEngine, principal: AuthPrincipal, itemId: string,
-  input: { preset: '1h' | 'tonight' | 'tomorrow_9am' } | { remindAt: string }, etag?: string) {
+  input: { preset: SnoozePreset } | { remindAt: string }, etag?: string) {
   const item = await engine.getItemDetail(principal, itemId);
-  const remindAt = 'preset' in input ? snoozeTime(input.preset, (await engine.getSettings()).timezone) : input.remindAt;
+  const settings = await engine.getSettings();
+  const remindAt = 'preset' in input ? snoozeTime(input.preset, settings.timezone, Date.now(), settings) : input.remindAt;
   if (['done', 'archived', 'wont_do'].includes(item.status) || Date.parse(remindAt) <= Date.now()) {
     throw new FolioError({ type: 'invalid_snooze', message: 'An open item and a future time are required.', httpStatus: 400, exitCode: 2 });
   }
@@ -227,9 +247,26 @@ export class TelegramBot {
 
   private async callback(engine: FolioEngine, cb: Callback) {
     const id = String(cb.message.message_id);
-    const match = /^(rem:(?:done|s1h|stmr)|cap:(?:today|park)):([A-Za-z0-9_-]+)$/.exec(cb.data);
+    const match = /^(rem:(?:done|s15m|s1h|snext|stmr)|brf:carry|cap:(?:today|park)):([A-Za-z0-9_-]+)$/.exec(cb.data);
     if (!match) return false;
     const action = match[1], target = match[2]!;
+    if (action === 'brf:carry') {
+      const { timezone, eveningTime } = await engine.getSettings();
+      const now = Date.now();
+      const today = localDate(timezone, now);
+      if (target !== today && (target !== shiftDate(today, -1) ||
+          now > Date.parse(atLocalTime(target, timezone, eveningTime)) + BRIEFING_WINDOW_MS)) return false;
+      const row = await engine.db.get<{ carry_items_json: string }>(
+        `SELECT carry_items_json FROM briefing_deliveries WHERE workspace_date=?1 AND kind='evening'
+         AND channel='telegram' AND state='sent' AND external_message_id=?2 AND carry_items_json IS NOT NULL`, [target, id]);
+      if (!row) return false;
+      const versions = new Map(z.array(z.tuple([z.string(), z.string()])).parse(JSON.parse(row.carry_items_json)));
+      const items = await engine.carryover(OWNER_PRINCIPAL, 'tomorrow', undefined, versions);
+      await engine.db.run(`UPDATE briefing_deliveries SET carry_items_json=NULL WHERE workspace_date=?1
+        AND kind='evening' AND channel='telegram' AND external_message_id=?2`, [target, id]);
+      await this.edit(id, items.length ? `已将 ${items.length} 项顺延到明天` : '没有可顺延的事项');
+      return true;
+    }
     if (action?.startsWith('cap:')) {
       const cap = await engine.getCaptureById(OWNER_PRINCIPAL, target);
       if (cap.sourceChannel !== 'telegram' || cap.triageState !== 'raw' || cap.visibility !== 'standard') return false;
@@ -244,14 +281,17 @@ export class TelegramBot {
     // Bind the button to the currently active delivery so old messages cannot change a new schedule.
     const active = await engine.db.get<{ etag: string }>(
       `SELECT i.etag FROM items i JOIN reminder_deliveries d ON i.id=d.item_id AND i.remind_at=d.remind_at
-       JOIN lists l ON i.list_slug=l.slug WHERE i.id=?1 AND d.channel='telegram' AND d.state='sent'
+       JOIN lists l ON i.list_slug=l.slug WHERE i.id=?1 AND d.channel IN ('telegram','telegram_nudge') AND d.state='sent'
+       AND i.remind_tier!='passive' AND (d.channel='telegram' OR i.remind_tier='alarm')
        AND d.external_message_id=?2 AND i.status NOT IN ('done','archived','wont_do')
        AND i.visibility='standard' AND l.ai_hidden=0`, [target, id]);
     if (!active) return false;
     if (action === 'rem:done') {
       await engine.updateItem(OWNER_PRINCIPAL, target, { status: 'done', ifMatchEtag: active.etag });
     } else {
-      await snooze(engine, OWNER_PRINCIPAL, target, { preset: action === 'rem:s1h' ? '1h' : 'tomorrow_9am' }, active.etag);
+      const preset = action === 'rem:s15m' ? '15m' : action === 'rem:snext' ? 'next_start' :
+        action === 'rem:s1h' ? '1h' : 'tomorrow_9am';
+      await snooze(engine, OWNER_PRINCIPAL, target, { preset }, active.etag);
     }
     return true;
   }

@@ -115,6 +115,22 @@ final class ResumePoint: @unchecked Sendable {
         lock.withLock { if ticket == self.ticket { self.data = data } }
     }
 
+    func isCurrent(_ ticket: Int) -> Bool { lock.withLock { self.ticket == ticket } }
+
+    func saved(ticket: Int) throws -> Data? {
+        try lock.withLock {
+            guard self.ticket == ticket else { throw CancellationError() }
+            return data
+        }
+    }
+
+    func discard(ticket: Int) throws {
+        try lock.withLock {
+            guard self.ticket == ticket else { throw CancellationError() }
+            data = nil
+        }
+    }
+
     func clear() {
         lock.withLock {
             key = nil
@@ -123,6 +139,57 @@ final class ResumePoint: @unchecked Sendable {
             epoch += 1
         }
     }
+}
+
+/// 每次尝试仍由系统下载任务负责续传。只在本次下载内保留最高进度。
+@MainActor
+final class PackageProgress {
+    private var received: Int64 = 0
+    private var verifying = false
+
+    func accept(_ value: DownloadProgress) -> Bool {
+        guard !verifying, value.receivedBytes >= received else { return false }
+        received = value.receivedBytes
+        verifying = value.isVerifying
+        return true
+    }
+}
+
+enum PackageRetry {
+    private static let transient: Set<URLError.Code> = [
+        .timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed
+    ]
+
+    static func run(point: ResumePoint, ticket: Int, saved: Data?,
+                    wait: (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+                    transfer: (Data?) async throws -> Void) async throws {
+        var data = saved
+        var retries = 0
+        var restarted = false
+        while true {
+            try Task.checkCancellation()
+            _ = try point.saved(ticket: ticket)
+            do {
+                try await transfer(data)
+                try Task.checkCancellation()
+                try point.discard(ticket: ticket)
+                return
+            } catch let error as URLError where transient.contains(error.code) {
+                try Task.checkCancellation()
+                data = try point.saved(ticket: ticket) ?? data
+                guard retries < 3 else { throw UpdateFailure.interrupted }
+                try await wait(1 << retries)
+                retries += 1
+            } catch let error where data != nil && !restarted && PackageTransfer.isRefusal(error) {
+                // 服务器拒绝旧断点时，仅允许一次完整下载。
+                try point.discard(ticket: ticket)
+                data = nil
+                restarted = true
+            }
+        }
+    }
+
+    static func canRetry(_ code: URLError.Code) -> Bool { transient.contains(code) }
 }
 
 enum UpdateFailure: Error, Equatable {
@@ -246,6 +313,7 @@ enum AppUpdater {
     static func downloadVerifiedIpa(_ manifest: FolioReleaseManifest, using api: FolioAPI, expectedEpoch: Int? = nil,
                                     onProgress: @escaping @MainActor @Sendable (DownloadProgress) -> Void) async throws -> URL {
         try Task.checkCancellation()
+        if let expectedEpoch, expectedEpoch != resumePoint.currentEpoch { throw CancellationError() }
         try verifyManifest(manifest)
         await removeDownloads()
         try Task.checkCancellation()
@@ -260,20 +328,18 @@ enum AppUpdater {
         try Task.checkCancellation()
         let (ticket, saved) = try resumePoint.begin(ResumePoint.Key(server: api.server, token: api.token, sha256: manifest.sha256),
                                                     expectedEpoch: expectedEpoch)
-        func transfer(resuming data: Data?) async throws {
-            try await PackageTransfer(size: Int64(manifest.sizeBytes), part: part, resuming: data, onProgress: onProgress,
+        let meter = await PackageProgress()
+        let report: @MainActor @Sendable (DownloadProgress) -> Void = { progress in
+            guard resumePoint.isCurrent(ticket), meter.accept(progress) else { return }
+            onProgress(progress)
+        }
+        try await PackageRetry.run(point: resumePoint, ticket: ticket, saved: saved) { data in
+            try await PackageTransfer(size: Int64(manifest.sizeBytes), part: part, resuming: data, onProgress: report,
                                       onInterrupted: { AppUpdater.resumePoint.keep($0, ticket: ticket) }).run(request)
         }
-        do {
-            try await transfer(resuming: saved)
-        } catch let error where saved != nil && PackageTransfer.isRefusal(error) {
-            // 服务器不认这份续传数据，从头再下一遍。
-            try await transfer(resuming: nil)
-        }
-
         try Task.checkCancellation()
-        await onProgress(DownloadProgress(receivedBytes: Int64(manifest.sizeBytes), totalBytes: Int64(manifest.sizeBytes),
-                                          isVerifying: true))
+        await report(DownloadProgress(receivedBytes: Int64(manifest.sizeBytes), totalBytes: Int64(manifest.sizeBytes),
+                                      isVerifying: true))
         let file = packageFile(manifest)
         try await Task.detached(priority: .userInitiated) {
             do {
@@ -285,8 +351,14 @@ enum AppUpdater {
                 throw UpdateFailure.storage
             }
         }.value
-        try Task.checkCancellation()
-        return file
+        do {
+            try Task.checkCancellation()
+            _ = try resumePoint.saved(ticket: ticket)
+            return file
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
     }
 
     static func verifyPackage(at file: URL, expectedSize: Int, expectedSha256: String) throws {
@@ -337,12 +409,6 @@ private final class PackageTransfer: NSObject, URLSessionDownloadDelegate, @unch
     /// 安装包比普通请求大得多，总时长单独放宽。
     private static let limit = RequestLimit(idle: 30, total: 30 * 60)
     private static let maxErrorBytes: Int64 = 128 * 1024
-    /// 断网这类情况，原来那份续传数据还能用。
-    private static let recoverable: Set<URLError.Code> = [
-        .cancelled, .timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost,
-        .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff, .secureConnectionFailed
-    ]
-
     private let size: Int64
     private let part: URL
     private let saved: Data?
@@ -474,8 +540,17 @@ private final class PackageTransfer: NSObject, URLSessionDownloadDelegate, @unch
         guard let error else { return settle(.failure(UpdateFailure.interrupted)) }
         let code = (error as? URLError)?.code
         let fresh = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-        onInterrupted(fresh ?? code.flatMap { Self.recoverable.contains($0) ? saved : nil })
-        if code == .cancelled { return settle(.failure(CancellationError())) }
+        if code == .cancelled {
+            onInterrupted(fresh ?? saved)
+            return settle(.failure(CancellationError()))
+        }
+        if let code, PackageRetry.canRetry(code) {
+            onInterrupted(fresh ?? saved)
+            if fresh != nil || saved != nil || hasReceived { return settle(.failure(URLError(code))) }
+        } else if fresh != nil || saved != nil {
+            // 漫游受限、移动网络禁用或证书错误等不自动重试的失败，也保留断点数据供手动重试续传。
+            onInterrupted(fresh ?? saved)
+        }
         settle(.failure(hasReceived ? UpdateFailure.interrupted : FolioAPIError.offline))
     }
 
