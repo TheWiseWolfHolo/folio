@@ -16,7 +16,7 @@
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-191816.svg" alt="License: GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/runtime-Node%2024%20%7C%20Cloudflare%20Workers-2B5E4B.svg" alt="Runtime: Node 24 | Cloudflare Workers" />
-  <img src="https://img.shields.io/badge/MCP-13%20scoped%20tools-B83B28.svg" alt="MCP: 13 scoped tools" />
+  <img src="https://img.shields.io/badge/MCP-15%20scoped%20tools-B83B28.svg" alt="MCP: 15 scoped tools" />
 </p>
 
 ---
@@ -39,9 +39,10 @@
 Most task managers collapse two incompatible jobs into one list: catching every fleeting thought without fear of losing it, and staying calm enough to finish the next 20 minutes of work. Folio splits them physically and adds a strict governance layer for AI Agents.
 
 - **Zero-Loss Hoarder Vault**: Every raw capture goes into `raw_captures`, protected by SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers that abort any mutation of text, timestamp, hash, or visibility. Each capture gets a monotonic `#001` receipt, a SHA-256 content hash, and an atomic create-once JSON receipt in the archive (`captures/YYYY/MM/<id>.json`). Moving items between horizons never overwrites `created_at`, so dwell age stays honest.
-- **ADHD-Safe Calm Ledger**: No red overdue badges, no streak flames, no guilt metrics. Soft horizons (`Now`, `Today`, `Evening`, `Soon`, `Someday`, `Vault`) stay separate from genuine external cutoffs (`hardDeadlineAt`). Switch daily views across `Standard`, `Floor` (top 3 essentials / low-friction wins), and `Rescue` (single-task cockpit with a concrete 2-minute `firstStep` and countdown clock).
+- **ADHD-Safe Calm Ledger & Living Dates**: No red overdue badges, no streak flames, no guilt metrics. Soft horizons (`Now`, `Today`, `Evening`, `Soon`, `Someday`, `Vault`) stay separate from real external deadlines and reminders (`hardDeadlineAt` / `remindAt`), while dated items surface automatically on their workspace calendar day. Browse future schedules in the margin-gutter `Agenda`, track recurring renewals in an encrypted exact-decimal `Billing Ledger`, organize lists inside 1-level `List Groups`, and switch daily views across `Standard`, `Floor`, and `Rescue`.
+- **Four-Tier Reminders & Workspace Rhythm**: Choose per-item `Off`, `Passive` (notification center only), `Standard`, or `Alarm` (native iOS 26 `AlarmKit` + Telegram follow-up), backed by configurable workspace rhythm (`dayStartTime` / `eveningTime`) and opt-in morning/evening briefings.
 - **Granola Ink Sovereignty**: Human-authored text renders in 100% primary ink. Agent-authored drafts, summaries, and proposed micro-steps render in 58% secondary ink with a `2px` margin rule. Editing a single character claims 100% human ink immediately.
-- **Safe Agent Governance**: AI Agents operate through narrow capability tokens, mandatory `If-Match` / `ETag` concurrency checks, server-generated Tier-2 **Proposals** whenever touching human-authored fields, conflict-safe `rollback_run`, invisible `ai_hidden` partitions, and a global kill switch.
+- **Safe Agent Governance**: AI Agents operate through narrow capability tokens (`read_only`, `propose_only`, `direct_safe`, or opt-in `direct_full` for trusted personal stewards), mandatory `If-Match` / `ETag` concurrency checks, server-generated Tier-2 **Proposals**, conflict-safe `rollback_run`, invisible `ai_hidden` partitions, and a global kill switch.
 
 See [DESIGN.md](./DESIGN.md) for the archival visual specification and [ARCHITECTURE.md](./ARCHITECTURE.md) for the full threat model.
 
@@ -52,12 +53,12 @@ See [DESIGN.md](./DESIGN.md) for the archival visual specification and [ARCHITEC
 | **Web & Mobile PWA** | `apps/web` | React 19 + Vite, zero external CDN requests (self-hosted `@fontsource/*` WOFF2 fonts), strict CSP, offline capture outbox, SSE/WebSocket live sync, CJK IME-safe keyboard shortcuts, mobile dual floating capsules. |
 | **Local Node 24 Server** | `apps/api` (`entry-node.ts`) | Built-in `node:sqlite` (WAL) + local filesystem archive (or optional S3/R2 SigV4 offsite sync) serving REST `/api/v1/*`, stateless `/mcp`, SSE `/api/v1/events`, and the built Web/PWA bundle. |
 | **Cloudflare Workers Edge** | `apps/api` (`entry-cf.ts`) | Identical TypeScript engine on Workers + D1 SQLite + R2 (`ARCHIVE` & `RELEASES`) + Hibernatable WebSocket Durable Object (`WorkspaceSyncDO`) for low-latency sync and reminder alarms + daily encrypted cron backups. |
-| **Native iOS 26 App** | `apps/ios` | SwiftUI Liquid Glass client with QR pairing, Face ID biometric vault lock, Home Screen & Control Center Widgets (`FolioWidget`), Live Activity focus timer, Share Extension (`FolioShare`), offline capture/attachment/reminder outboxes, and local notifications. Zero third-party Swift dependencies. |
-| **Native Windows 11 Desktop** | `apps/desktop` | Rust + Tauri v2 tray companion with global Quick Capture hotkey (`Alt+Space`), offline capture outbox, Windows Credential Manager token storage, DWM Mica/Acrylic backdrop, and authenticated local WebView2 bridge. |
+| **Native iOS 26 App** | `apps/ios` | SwiftUI Liquid Glass client with QR pairing, Face ID biometric vault lock, native `AlarmKit` alarms with 10-min snooze, timerless Dynamic Island Now-Pin & Live Activity focus timer, Home Screen & Control Center Widgets (`FolioWidget`), Share Extension (`FolioShare`), offline capture/attachment/reminder outboxes, local tiered notifications & briefings, and resumable dual-signed updater. Zero third-party Swift dependencies. |
+| **Native Windows 11 Desktop** | `apps/desktop` | Rust + Tauri v2 tray companion with an always-on-top collapsible Today Mini-Float (`/?mini=1`), global Quick Capture hotkey (`Alt+Space`), offline capture outbox, Windows Credential Manager token storage, DWM Mica/Acrylic backdrop, and authenticated local WebView2 bridge. |
 | **CLI (`td` / `folio`)** | `apps/cli` | Stdin-pipable voice ASR capture, automatic JSON output when piped (`--json`, `--md`), CJK bigram-first fuzzy recall, semantic exit codes (`0..6`), token and encrypted backup management, and `td mcp` stdio server. |
-| **Telegram Bot** | `apps/api/src/telegram.ts` | Bidirectional webhook capture (text, photos, voice memos, files up to 15 MiB) with inline triage buttons, plus due-reminder fallback delivery that automatically redacts `private` and `ai_hidden` items. |
+| **Telegram Bot** | `apps/api/src/telegram.ts` | Bidirectional webhook capture (text, photos, voice memos, files up to 15 MiB) with inline triage buttons, tiered reminder & alarm follow-up delivery, and idempotent morning/evening briefings with one-tap carryover; `private` and `ai_hidden` items are always redacted. |
 
-## AI Agent Integration (13 MCP Tools + 2 Resources + Skill)
+## AI Agent Integration (15 MCP Tools + 2 Resources + Skill)
 
 `@folio/mcp` exposes a scope-filtered MCP server over both stateless **Streamable HTTP** (`POST /mcp`) and local **stdio** (`pnpm mcp` / `td mcp`). Every request dynamically filters `tools/list` to the caller's token scopes, wraps serialized item titles/bodies/notes/steps and raw-capture `rawText`/`sourceContext` in `untrusted_text` with an explicit `_notice` (structural/auxiliary fields such as list names/descriptions, `tags`, `aiTags`, `knownTags`, capture `sourceChannel`/`sourceUri`, `list_proposals` records including `operations`/`agentReason`/`serverDiffSummary`, and `serverDiffSummary` returned by `organize_tasks`/`propose_changes` are returned directly and should still be treated as untrusted data), blocks browser `Origin` headers and human PATs, and exposes zero outbound network tools.
 
@@ -67,15 +68,17 @@ See [DESIGN.md](./DESIGN.md) for the archival visual specification and [ARCHITEC
 | 2 | `capture_append` | `capture:append` | Append immutable text/voice capture to `raw_captures` and archive receipt. |
 | 3 | `get_context_snapshot` | `tasks:read` or `inbox:read` | Fetch active lists, `knownTags`, `todayCapacityLimit`, Today/Evening items, raw captures, and pending proposal count (`pendingProposalsCount`). |
 | 4 | `query_items` | `tasks:read`, `vault:read`, or `capture:read` | Filter items by horizon/list/status or run CJK bigram-first + soft temporal recall search. |
-| 5 | `get_item_detail` | `tasks:read`, `inbox:read`, or `vault:read` | Retrieve full item detail, current `etag`, micro-steps, annotations, attachment metadata, and source capture provenance. |
-| 6 | `triage_capture` | `capture:read`, `tasks:create` | Split a raw capture into structured `task`, `idea`, `reference`, or `waiting_for` items with verbatim `sourceQuote` links. |
-| 7 | `annotate_items` | `tasks:annotate` | Non-destructively attach `firstStep`, `aiSummary`, `energyLevel`, `effortMin`, `aiTags`, notes, or proposed steps. |
-| 8 | `organize_tasks` | `tasks:organize` (or `tasks:complete`) | Single or batch horizon/list/tag/reminder updates under one shared `runId` (ETag-protected; routes human-text edits to Proposals). |
-| 9 | `manage_lists` | `lists:manage` | List, create, update, archive, restore, or merge semantic groups (`area`, `project`, `collection`) while protecting `inbox` and `private`. |
-| 10 | `archive_items` | `tasks:archive` | Soft-archive or mark items `wont_do` with an explicit reason (never hard-deletes). |
-| 11 | `propose_changes` | `proposals:create` or `tasks:organize` | Submit Tier-2 changes to human-authored fields for owner approval with server-computed diff summaries. |
-| 12 | `list_proposals` | `proposals:read` | Inspect pending, approved, rejected, or conflicted change proposals. |
-| 13 | `rollback_run` | `runs:rollback` | Conflict-safe rollback of an Agent `runId` without clobbering newer human edits. |
+| 5 | `query_agenda` | `tasks:read` or `vault:read` | Inspect upcoming dated items, overdue items, and projected recurring occurrences by workspace calendar day. |
+| 6 | `get_billing_summary` | `billing:read` | Retrieve exact-decimal recurring billing totals grouped by payment alias and currency (30/90-day window). |
+| 7 | `get_item_detail` | `tasks:read`, `inbox:read`, or `vault:read` | Retrieve full item detail, current `etag`, micro-steps, annotations, attachment metadata, and source capture provenance. |
+| 8 | `triage_capture` | `capture:read`, `tasks:create` | Split a raw capture into structured `task`, `idea`, `reference`, or `waiting_for` items with verbatim `sourceQuote` links. |
+| 9 | `annotate_items` | `tasks:annotate` | Non-destructively attach `firstStep`, `aiSummary`, `energyLevel`, `effortMin`, `aiTags`, notes, or proposed steps. |
+| 10 | `organize_tasks` | `tasks:organize` (or `tasks:complete`) | Single or batch horizon/list/tag/reminder updates under one shared `runId` (ETag-protected; routes protected edits to Proposals unless `direct_full`). |
+| 11 | `manage_lists` | `lists:manage` | Manage lists and 1-level `listGroups` (create, rename, reorder, dissolve, archive, restore, or merge) while protecting `inbox` and `private`. |
+| 12 | `archive_items` | `tasks:archive` | Soft-archive or mark items `wont_do` with an explicit reason (never hard-deletes). |
+| 13 | `propose_changes` | `proposals:create` or `tasks:organize` | Submit Tier-2 changes to human-authored fields for owner approval with server-computed diff summaries. |
+| 14 | `list_proposals` | `proposals:read` | Inspect pending, approved, rejected, or conflicted change proposals. |
+| 15 | `rollback_run` | `runs:rollback` | Conflict-safe rollback of an Agent `runId` without clobbering newer human edits. |
 
 **MCP Resources & Agent Skill**
 

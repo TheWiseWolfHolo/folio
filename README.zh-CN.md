@@ -16,7 +16,7 @@
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-191816.svg" alt="License: GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/runtime-Node%2024%20%7C%20Cloudflare%20Workers-2B5E4B.svg" alt="Runtime: Node 24 | Cloudflare Workers" />
-  <img src="https://img.shields.io/badge/MCP-13%20scoped%20tools-B83B28.svg" alt="MCP: 13 scoped tools" />
+  <img src="https://img.shields.io/badge/MCP-15%20scoped%20tools-B83B28.svg" alt="MCP: 15 scoped tools" />
 </p>
 
 ---
@@ -39,9 +39,10 @@
 大多数待办工具把两件互相冲突的事硬塞进同一张列表：既要毫无心理负担地接住所有零碎念头，又要让眼前的执行清单足够安静。Folio 把这两层物理隔离，并为 AI Agent 划出清晰的权限与回滚边界。
 
 - **零丢失原文保险库**：所有原始语音转写与随手记录写入 `raw_captures`，由 SQLite `BEFORE UPDATE` / `BEFORE DELETE` 触发器物理锁死正文、时间戳、哈希和可见性，只允许推进分拣状态与归档键。每条记录分配递增回执号 `#001`、SHA-256 摘要，并原子写入一次性的归档凭证（`captures/YYYY/MM/<id>.json`）。挪动条目视野时保留原始 `created_at`，真实记录停留天数。
-- **ADHD 友好低焦虑专注账本**：没有红色逾期羞辱、没有连胜火焰、没有惩罚音效。软视野（`此刻 Now`、`今日 Today`、`今晚 Evening`、`近期 Soon`、`以后 Someday`、`资料库 Vault`）与真实外部硬截止时间（`hardDeadlineAt`）严格分离。日常视图支持三种能量模式：`标准 Standard`、`低耗保底 Floor`（仅挑出最多 3 项核心或低摩擦起步任务）和 `救急单任务 Rescue`（单任务专注舱、2 分钟物理起步动作 `firstStep` 与倒计时表盘）。
+- **ADHD 友好低焦虑专注账本与自动浮现日期**：没有红色逾期羞辱、没有连胜火焰、没有惩罚音效。软视野（`此刻 Now`、`今日 Today`、`今晚 Evening`、`近期 Soon`、`以后 Someday`、`资料库 Vault`）与外部截止日和提醒（`hardDeadlineAt` / `remindAt`）严格分离，到日期自动按工作区自然日浮现。支持「接下来」时间轴日程、逐条加密的精确小数「续费账页」与一键续期、一层目录分组（`List Groups`），以及 `标准 Standard`、`低耗保底 Floor`、`救急单任务 Rescue` 三种视图。
+- **四层提醒与作息简报**：单条提醒支持关闭、`静默`（仅进通知中心）、`提醒` 与 `闹钟`（iOS 26 原生 `AlarmKit` 与 Telegram 跟进），支持自定义工作区开盘/晚间时间与可选的早晚简报。
 - **Granola 墨色主权**：用户亲手写下的文字始终以 100% 主墨色呈现；Agent 起草的摘要、建议步骤与旁注使用 58% 次级墨色并带 `2px` 页边标记。只要用户修改其中任意一个字，立刻接管为 100% 主墨色。
-- **可审计、可回滚的 Agent 治理**：Agent 仅持有细粒度前缀能力令牌，所有写操作受 `If-Match` / `ETag` 乐观并发保护。只要触碰人类撰写的标题、正文、硬截止时间或提醒，服务端自动转入二级审批 **Proposal** 并由服务端确定性生成差异摘要；所有批次支持无冲突 `rollback_run` 一键回滚，私密分区（`ai_hidden`）完全不可见，并配有全局写入急停开关。
+- **可审计、可回滚的 Agent 治理**：Agent 仅持有细粒度前缀能力令牌（支持 `read_only`、`propose_only`、`direct_safe` 以及面向个人受信任管家的可选 `direct_full` 全权直写），所有写操作受 `If-Match` / `ETag` 乐观并发保护，所有批次支持无冲突 `rollback_run` 一键回滚，私密分区（`ai_hidden`）与独立账单权限始终严格隔离，并配有全局写入急停开关。
 
 视觉规范见 [DESIGN.md](./DESIGN.md)，安全模型与威胁分析见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
 
@@ -52,12 +53,12 @@
 | **Web 与移动端 PWA** | `apps/web` | React 19 + Vite，零外部 CDN 请求（自托管 `@fontsource/*` WOFF2 字体），严格 CSP，本地离线收件箱，SSE/WebSocket 实时同步，中文输入法安全快捷键，移动端双浮动胶囊栏。 |
 | **本地 Node 24 服务** | `apps/api` (`entry-node.ts`) | 内置 `node:sqlite`（WAL）与本地文件归档（可选 S3/R2 SigV4 异地同步），单进程同时提供 REST `/api/v1/*`、无状态 `/mcp`、SSE `/api/v1/events` 与 Web/PWA 静态页面。 |
 | **Cloudflare Workers 边缘部署** | `apps/api` (`entry-cf.ts`) | 与 Node 端 100% 共用领域核心，接入 D1 SQLite、R2（`ARCHIVE` 归档与 `RELEASES` 发布桶）、可休眠 WebSocket Durable Object（`WorkspaceSyncDO`，负责实时推送与到期提醒闹钟）以及每日定时加密备份。 |
-| **原生 iOS 26 客户端** | `apps/ios` | SwiftUI Liquid Glass 界面，支持扫码配对、Face ID 私密保险库解锁、桌面与控制中心小组件（`FolioWidget`）、灵动岛专注实时活动、系统分享扩展（`FolioShare`）、离线捕获/附件/提醒重传队列及本地通知。零第三方 Swift 依赖。 |
-| **原生 Windows 11 桌面端** | `apps/desktop` | Rust + Tauri v2 系统托盘常驻伴侣，支持全局快速捕获热键（默认 `Alt+Space`）、离线捕获队列、Windows 凭据管理器存放设备令牌、DWM Mica/Acrylic 背景以及本地鉴权 WebView2 桥接。 |
+| **原生 iOS 26 客户端** | `apps/ios` | SwiftUI Liquid Glass 界面，支持扫码配对、Face ID 私密保险库解锁、iOS 26 原生 `AlarmKit` 系统闹钟（10 分钟贪睡与灵动岛倒计时）、无倒计时「钉上灵动岛」与专注实时活动、桌面与控制中心小组件（`FolioWidget`）、系统分享扩展（`FolioShare`）、分级本地通知与早晚简报、离线队列以及断点续传更新器。零第三方 Swift 依赖。 |
+| **原生 Windows 11 桌面端** | `apps/desktop` | Rust + Tauri v2 系统托盘常驻伴侣，支持置顶可折叠「今日浮窗」（`/?mini=1`）、全局快速捕获热键（默认 `Alt+Space`）、离线捕获队列、Windows 凭据管理器存放设备令牌、DWM Mica/Acrylic 背景以及本地鉴权 WebView2 桥接。 |
 | **命令行工具（`td` / `folio`）** | `apps/cli` | 支持 stdin 管道接入语音 ASR 文本、管道模式下自动输出 JSON（`--json` / `--md`）、中文双字优先模糊召回、语义退出码（`0..6`）、令牌与加密备份管理以及 `td mcp` stdio 启动入口。 |
-| **Telegram Bot** | `apps/api/src/telegram.ts` | 支持 Webhook 双向收件（文本、图片、语音、文件，单附件上限 15 MiB）与内联分拣按钮，并承担到期提醒兜底推送；私密与 `ai_hidden` 条目强制脱敏，绝不泄漏标题或条目 ID。 |
+| **Telegram Bot** | `apps/api/src/telegram.ts` | 支持 Webhook 双向收件（文本、图片、语音、文件，单附件上限 15 MiB）与内联分拣按钮，承担分级提醒/闹钟跟进与幂等早晚简报（含一键顺延明日）；私密与 `ai_hidden` 条目强制脱敏，绝不泄漏标题或条目 ID。 |
 
-## AI Agent 接入（13 个 MCP 工具 + 2 项资源 + Skill）
+## AI Agent 接入（15 个 MCP 工具 + 2 项资源 + Skill）
 
 `@folio/mcp` 同时提供无状态 **Streamable HTTP**（`POST /mcp`）与本地 **stdio**（`pnpm mcp` / `td mcp`）两种传输方式。每次请求按令牌权限动态过滤 `tools/list`，条目正文/标题/备注/步骤与原文捕获的 `rawText`/`sourceContext` 均隔离在 `untrusted_text` 字段并附带 `_notice` 提示注入警示（分组名称/描述、`tags`、`aiTags`、`knownTags`、捕获 `sourceChannel`/`sourceUri`、`list_proposals` 返回的 `operations`/`agentReason`/`serverDiffSummary` 以及 `organize_tasks`/`propose_changes` 返回的 `serverDiffSummary` 等结构与辅助字段直接返回，Agent 仍应按不可信数据处理）；`/mcp` 拒绝浏览器 `Origin` 头、拒绝人类 PAT，且不暴露任何外发网络工具。
 
@@ -67,15 +68,17 @@
 | 2 | `capture_append` | `capture:append` | 向不可变 `raw_captures` 追加原文或语音捕获记录并写入归档凭证。 |
 | 3 | `get_context_snapshot` | `tasks:read` 或 `inbox:read` | 获取活跃分组、已有标签、`todayCapacityLimit`、今日/今晚列表、未分拣原文及待审提案数量（`pendingProposalsCount`）。 |
 | 4 | `query_items` | `tasks:read`、`vault:read` 或 `capture:read` | 按视野/分组/状态筛选条目，或执行中文双字优先 + 模糊时间召回搜索。 |
-| 5 | `get_item_detail` | `tasks:read`、`inbox:read` 或 `vault:read` | 获取条目完整详情、当前 `etag`、子步骤、旁注、附件元数据及来源原文回执。 |
-| 6 | `triage_capture` | `capture:read`, `tasks:create` | 将一条原始捕获无损拆分为 `task`、`idea`、`reference` 或 `waiting_for`，并附带原话 `sourceQuote`。 |
-| 7 | `annotate_items` | `tasks:annotate` | 非破坏性补充 `firstStep`、`aiSummary`、`energyLevel`、`effortMin`、`aiTags`、备注或建议步骤。 |
-| 8 | `organize_tasks` | `tasks:organize`（或 `tasks:complete`） | 单条或批量调整视野/分组/标签/提醒并共享同一 `runId`（受 ETag 保护，改动人类原文自动转提案）。 |
-| 9 | `manage_lists` | `lists:manage` | 列举、新建、更新、归档、恢复或合并语义分组（`area` / `project` / `collection`），保护 `inbox` 与 `private`。 |
-| 10 | `archive_items` | `tasks:archive` | 软归档或标记为无愧疚放弃 `wont_do` 并记录原因（绝不硬删除）。 |
-| 11 | `propose_changes` | `proposals:create` 或 `tasks:organize` | 提交涉及人类原文或硬截止时间的二级变更提案，由服务端生成确定性差异供确认。 |
-| 12 | `list_proposals` | `proposals:read` | 查看待审、已批准、已拒绝或冲突的变更提案。 |
-| 13 | `rollback_run` | `runs:rollback` | 按 `runId` 执行冲突安全回滚，逐字段校验避免覆盖更新的人类修改。 |
+| 5 | `query_agenda` | `tasks:read` 或 `vault:read` | 按工作区自然日查询未来到期、逾期及周期预告日程。 |
+| 6 | `get_billing_summary` | `billing:read` | 按付款方式与币种输出精确小数续费汇总（支持 30/90 天窗口）。 |
+| 7 | `get_item_detail` | `tasks:read`、`inbox:read` 或 `vault:read` | 获取条目完整详情、当前 `etag`、子步骤、旁注、附件元数据及来源原文回执。 |
+| 8 | `triage_capture` | `capture:read`, `tasks:create` | 将一条原始捕获无损拆分为 `task`、`idea`、`reference` 或 `waiting_for`，并附带原话 `sourceQuote`。 |
+| 9 | `annotate_items` | `tasks:annotate` | 非破坏性补充 `firstStep`、`aiSummary`、`energyLevel`、`effortMin`、`aiTags`、备注或建议步骤。 |
+| 10 | `organize_tasks` | `tasks:organize`（或 `tasks:complete`） | 单条或批量调整视野/分组/标签/提醒并共享同一 `runId`（受 ETag 保护，非 `direct_full` 时改动受保护字段自动转提案）。 |
+| 11 | `manage_lists` | `lists:manage` | 管理清单与一层分组（新建、重命名、排序、解散、归档、恢复或合并），保护 `inbox` 与 `private`。 |
+| 12 | `archive_items` | `tasks:archive` | 软归档或标记为无愧疚放弃 `wont_do` 并记录原因（绝不硬删除）。 |
+| 13 | `propose_changes` | `proposals:create` 或 `tasks:organize` | 提交涉及人类原文或硬截止时间的二级变更提案，由服务端生成确定性差异供确认。 |
+| 14 | `list_proposals` | `proposals:read` | 查看待审、已批准、已拒绝或冲突的变更提案。 |
+| 15 | `rollback_run` | `runs:rollback` | 按 `runId` 执行冲突安全回滚，逐字段校验避免覆盖更新的人类修改。 |
 
 **MCP 资源与 Agent Skill**
 
